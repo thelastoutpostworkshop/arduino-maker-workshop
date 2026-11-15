@@ -12,7 +12,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 5. Library installation (completed)
 - [ ] 6. Firmware upload (implemented; hardware validation pending)
 - [ ] 7. Serial capture (implemented and committed; hardware validation pending)
-- [ ] 7a. Firmware restart and startup capture (implemented; hardware validation pending)
+- [ ] 7a. Firmware restart and startup capture (startup workflow verified; hardware edge cases pending)
 - [ ] 8. Reproducible build profile creation
 - [ ] 9. Board-platform discovery and installation
 - [ ] 10. Serial command and response
@@ -158,9 +158,9 @@ Initial support targets native ESP32 USB Serial/JTAG ports (VID 303A, PID 1001).
 - [x] Return captured text, reset-signal outcome, readiness timing and reconnection details, stop reason, truncation, and known startup gaps without claiming firmware initialization or identity from reset success alone.
 - [x] Run automated protocol, readiness, reset-once, cancellation, reconnect, identity, redaction, output-limit, target, packaging, and lifecycle checks (493 AI tests passed; extension/bridge build and typechecking passed).
 - [x] Update `AI_ASSISTANTS.md`, `AI_PROMPTS.md`, and `README.md` with implemented support, prerequisites, and expected outcomes.
-- [ ] Verify the restart-and-startup prompt with the physical ESP32 in an AI client; inspect startup logs and reset outcome, including USB reconnection and port reuse afterward.
-- [ ] Verify cancellation during reset/capture, silent firmware, output limits, disconnection, unsupported adapters, and changed-device rejection in an AI client; confirm no repeated reset and that Serial Monitor can reopen.
-- [ ] Commit this step.
+- [x] Verify the restart-and-startup prompt with the physical ESP32 in an AI client; the user confirmed that firmware restart, startup capture, and analysis worked successfully.
+- [ ] Verify cancellation during reset/capture, silent firmware, output limits, disconnection and USB reconnection, unsupported adapters, and changed-device rejection in an AI client; confirm no repeated reset and that Serial Monitor can reopen.
+- [x] Commit the implementation (`338fa61`).
 
 Suggested commit: `Add ESP32 reset and startup capture`
 
