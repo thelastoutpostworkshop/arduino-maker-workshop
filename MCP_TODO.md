@@ -10,7 +10,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 3. Better compile results (completed)
 - [x] 4. ESP32 crash decoding (completed)
 - [x] 5. Library installation (completed)
-- [ ] 6. Firmware upload
+- [ ] 6. Firmware upload (implemented; hardware validation pending)
 - [ ] 7. Serial capture (implemented and committed; hardware validation pending)
 - [ ] 8. Reproducible build profile creation
 - [ ] 9. Board-platform discovery and installation
@@ -112,13 +112,16 @@ Suggested commit: `Add MCP library installation`
 
 ## 6. Firmware upload
 
-- [ ] Add `upload_sketch` with explicit sketch, profile where applicable, and port targeting.
-- [ ] Require a successful current build matching the requested target.
-- [ ] Return the uploaded build/artifact identity and explicit target in the structured result so subsequent runtime checks can correlate firmware telemetry; distinguish a successful upload record from proof of the firmware currently running.
-- [ ] Coordinate with compilation and serial operations; return progress and structured results.
-- [ ] Test stale builds, target mismatches, unavailable ports, upload failures, and cancellation.
-- [ ] Add an upload prompt in `AI_PROMPTS.md` with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
-- [ ] Validate a hardware upload, update documentation, and commit.
+- [x] Add `upload_sketch` with explicit sketch, profile where applicable, and a detected local serial port. Keep programmer, OTA/network, authenticated, and arbitrary-binary uploads outside this tool's initial scope.
+- [x] Require a successful current AI build matching the requested target and Arduino CLI; verify source and artifact hashes and reject missing, changed, or mismatched builds without compiling automatically. Compare source hashes before and after compilation before recording upload provenance.
+- [x] Return the uploaded build/artifact identity and explicit target in the structured result so subsequent runtime checks can correlate firmware telemetry; distinguish a successful upload record from proof of the firmware currently running.
+- [x] Coordinate with compilation and serial operations; return progress and structured results.
+- [x] Run automated tests for stale builds, changed artifacts, target/toolchain mismatches, unavailable ports, unsupported upload modes, upload failures, cancellation, concurrency, bounded logs, and port release (441 AI tests, typecheck, lint, and extension/bridge builds pass; lint retains 52 existing warnings). Windows process-tree tests required execution outside the sandbox because sandboxed `taskkill` was denied access.
+- [x] Add an upload prompt in `AI_PROMPTS.md` with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
+- [x] Update `AI_ASSISTANTS.md` and `README.md` with upload behavior and limitations, including build identity, monitor handling, and partial writes after interruption.
+- [ ] Verify the upload prompt with a physical board in an AI client, including an explicitly named profile and port differing from Home/profile defaults; confirm progress, build identity, and unchanged selections.
+- [ ] Verify stale source/artifact and target-mismatch rejection, an unavailable port, an upload failure, and cancellation in an AI client. Check Serial Monitor reuse and that interrupted uploads are not automatically retried.
+- [ ] Commit this step.
 
 Suggested commit: `Add MCP firmware upload`
 

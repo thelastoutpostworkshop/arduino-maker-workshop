@@ -342,6 +342,9 @@ test('ready state and setup guide explain automatic compilation without an appro
     assert.equal(f.hasCommand('setAiCompileApproval'), false);
     assert.match(f.setups[0], /Compilation starts without an extension approval prompt/);
     assert.match(f.setups[0], /Your AI client controls its own tool permissions/);
+    assert.match(f.setups[0], /Firmware upload requires an explicit discovered local serial port and a successful current AI compilation/);
+    assert.match(f.setups[0], /interrupted uploads are never automatically retried/);
+    assert.doesNotMatch(f.setups[0], /Firmware upload and serial-write tools are unavailable/);
     assert.doesNotMatch(f.setups[0], /Ask before AI compilation|ai\.confirmCompile|time for approval/);
     assert.equal(f.counts().warnings, 0);
     assert.equal(f.preferences.length, 0);

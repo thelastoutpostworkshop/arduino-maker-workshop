@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest } from './contracts';
+import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type UploadRequest } from './contracts';
 
 export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'get_project_context', 'list_dependencies', 'list_boards', 'list_ports',
@@ -7,6 +7,7 @@ export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'decode_esp32_backtrace',
     'install_library',
     'capture_serial_output',
+    'upload_sketch',
 ];
 
 export const SERIAL_CAPTURE_PORT_PATTERN = '^(?:[Cc][Oo][Mm][1-9][0-9]*|/dev/(?:tty[A-Za-z0-9._-]+|cu\\.[A-Za-z0-9._-]+|serial/(?:[A-Za-z0-9_-][A-Za-z0-9._:+-]*/)*[A-Za-z0-9_-][A-Za-z0-9._:+-]*))$(?![\\s\\S])';
@@ -16,6 +17,14 @@ export const SERIAL_CAPTURE_MIN_DURATION_MS = 1000;
 export const SERIAL_CAPTURE_MAX_DURATION_MS = 60000;
 export const SERIAL_CAPTURE_MIN_OUTPUT_BYTES = 1024;
 export const SERIAL_CAPTURE_MAX_OUTPUT_BYTES = 65536;
+
+/** Upload accepts a discovered local serial port, never network addresses or CLI flags. */
+export function validateUploadRequest(port: unknown): UploadRequest {
+    if (typeof port !== 'string' || port.length > 256 || !new RegExp(SERIAL_CAPTURE_PORT_PATTERN).test(port)) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Firmware upload requires an explicit local serial port returned by list_ports.');
+    }
+    return { port };
+}
 
 /** Restrict capture to an explicit local serial address and bounded numeric settings. */
 export function validateSerialCapture(port: unknown, baudRate: unknown, durationMs: unknown, maxOutputBytes: unknown): SerialCaptureRequest {
@@ -70,6 +79,7 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     }
     const allowed = name === 'capture_serial_output' ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
         ['sketchPath', 'profile', ...(name === 'compile_sketch' ? ['clean'] :
+        name === 'upload_sketch' ? ['port'] :
         name === 'install_library' ? ['library', 'version'] :
         name === 'decode_esp32_backtrace' ? ['log'] :
         name === 'search_libraries' ? ['query', 'limit'] : name === 'list_examples' ? ['source', 'library', 'limit'] : [])];
@@ -85,9 +95,10 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     }
     const installation = name === 'install_library' ? validateLibraryInstall(input.library, input.version) : {};
     const capture = name === 'capture_serial_output' ? validateSerialCapture(input.port, input.baudRate, input.durationMs, input.maxOutputBytes) : {};
+    const upload = name === 'upload_sketch' ? validateUploadRequest(input.port) : {};
     return {
         name: name as AiToolName,
         input: { ...input, ...(typeof input.query === 'string' ? { query: input.query.trim() } : {}),
-            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...capture } as unknown as AiToolInput,
+            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...capture, ...upload } as unknown as AiToolInput,
     };
 }

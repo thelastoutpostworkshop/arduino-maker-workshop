@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest } from './contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, UploadRequest, UploadResult } from './contracts';
 import { collectSensitiveValues, redactForAssistant } from './redaction';
 import { buildDependencyReport } from './dependencies';
 import { buildBoardDetails, buildLibrarySearch, buildExamples } from './discovery';
@@ -25,6 +25,8 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<LibraryInstallationResult>;
     capture(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult>;
+    upload(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     discover(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
     query(query: AiDiscoveryQuery, signal: AbortSignal): Promise<unknown>;
     invalidateBuild(target: ProjectInspection): void;
@@ -104,6 +106,61 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                     redacted.truncated = true;
                 }
                 redacted.returnedBytes = Buffer.byteLength(redacted.output, 'utf8');
+                return redacted;
+            } finally { discoveryPending = false; }
+        }
+        if (name === 'upload_sketch') {
+            if (compilePending || discoveryPending) {
+                throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
+            }
+            if (!target.canCompile || !target.fqbn) {
+                throw new AiBridgeError('INVALID_TARGET', 'Resolve project context issues and select a valid board or profile before uploading.');
+            }
+            discoveryPending = true;
+            try {
+                const revision = dependencies.revision();
+                const toolchain = JSON.stringify(dependencies.cliInfo());
+                const assertCurrent = () => {
+                    assertAvailable();
+                    if (!dependencies.isReady()) {
+                        throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is no longer ready. Resolve its setup before uploading.');
+                    }
+                    if (dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
+                        throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch documents and compile the current target before uploading.');
+                    }
+                    const currentPath = dependencies.activeSketchPath();
+                    let current: ProjectInspection | undefined;
+                    try { current = currentPath ? dependencies.inspect(inspectionInput, currentPath) : undefined; } catch { /* Changed or removed inputs are stale. */ }
+                    if (currentPath !== activePath || !current || current.fingerprint !== target.fingerprint ||
+                        dependencies.revision() !== revision || JSON.stringify(dependencies.cliInfo()) !== toolchain) {
+                        throw new AiBridgeError('STALE_INPUT', 'The sketch, profile or toolchain changed during upload. Request fresh context before another operation.');
+                    }
+                };
+                progress({ message: 'Checking the matching build and selected upload port...' });
+                assertCurrent();
+                const result = await dependencies.upload(target, { port: input.port! }, signal, progress, assertCurrent);
+                // Upload is not transactional. Retain the device operation's evidence
+                // even if source, targeting, or cancellation changes at completion.
+                if (result.status === 'success') {
+                    try { assertCurrent(); } catch (error) {
+                        const issue = error instanceof AiBridgeError ? error : new AiBridgeError('STALE_INPUT', 'The upload context changed. Request fresh context before another operation.');
+                        result.status = issue.code === 'CANCELED' ? 'canceled' : 'failed';
+                        result.error = { code: issue.code, message: issue.message };
+                        result.notes.push('The board may already have been programmed. Completed writes are not rolled back and this operation is never automatically retried.');
+                    }
+                }
+                const redacted = redactForAssistant(result, sensitiveValues) as UploadResult;
+                // Final credential filtering can expand already bounded process logs.
+                // Retain a valid UTF-8 tail within the same per-stream budget.
+                for (const field of ['stdout', 'stderr'] as const) {
+                    const bytes = Buffer.from(redacted[field], 'utf8');
+                    if (bytes.length > 64 * 1024) {
+                        let start = bytes.length - 64 * 1024;
+                        while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) { start++; }
+                        redacted[field] = bytes.subarray(start).toString('utf8');
+                        redacted.truncated = true;
+                    }
+                }
                 return redacted;
             } finally { discoveryPending = false; }
         }

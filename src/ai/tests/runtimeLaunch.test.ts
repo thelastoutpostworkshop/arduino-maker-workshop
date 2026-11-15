@@ -159,7 +159,7 @@ for (const client of ['codex', 'claude'] as const) {
         const tools = await request('tools/list');
         assert.deepEqual(tools.result?.tools?.map(tool => tool.name).sort(), [
             'capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards', 'list_connected_sketches',
-            'list_dependencies', 'list_examples', 'list_ports', 'search_libraries',
+            'list_dependencies', 'list_examples', 'list_ports', 'search_libraries', 'upload_sketch',
         ]);
         const discovery = await request('tools/call', { name: 'list_connected_sketches', arguments: {} });
         assert.notEqual(discovery.result?.isError, true, JSON.stringify(discovery));

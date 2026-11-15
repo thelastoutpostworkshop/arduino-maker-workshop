@@ -128,7 +128,7 @@ test('IPC rejects bad credentials, session identity, foreign sketch, disallowed 
         await assert.rejects(client.call('get_project_context', { sketchPath: context.root }, new AbortController().signal, () => {}), { code: 'WRONG_WORKSPACE' });
         await assert.rejects(client.call('list_dependencies', { sketchPath: context.root }, new AbortController().signal, () => {}), { code: 'WRONG_WORKSPACE' });
         await assert.rejects(client.call('list_dependencies', { sketchPath: context.sketchPath, clean: true }, new AbortController().signal, () => {}), { code: 'INVALID_ARGUMENTS' });
-        await assert.rejects(client.call('upload_sketch' as AiToolName, { sketchPath: context.sketchPath }, new AbortController().signal, () => {}), { code: 'UNKNOWN_TOOL' });
+        await assert.rejects(client.call('erase_sketch' as AiToolName, { sketchPath: context.sketchPath }, new AbortController().signal, () => {}), { code: 'UNKNOWN_TOOL' });
         trusted = false;
         await assert.rejects(client.call('compile_sketch', { sketchPath: context.sketchPath }, new AbortController().signal, () => {}), { code: 'WORKSPACE_UNTRUSTED' });
         await assert.rejects(client.call('list_dependencies', { sketchPath: context.sketchPath }, new AbortController().signal, () => {}), { code: 'WORKSPACE_UNTRUSTED' });
@@ -188,7 +188,7 @@ test('descriptor validation refuses endpoint substitution without revealing its 
     } finally { await context.dispose(); }
 });
 
-test('MCP negotiates supported versions and offers discovery plus eleven explicitly targeted tools', async () => {
+test('MCP negotiates supported versions and offers discovery plus twelve explicitly targeted tools', async () => {
     const context = await fixture(async () => ({}));
     try {
         for (const version of ['2024-11-05', '2025-03-26', '2025-06-18', 'unsupported-version']) {
@@ -202,26 +202,131 @@ test('MCP negotiates supported versions and offers discovery plus eleven explici
                 const listed = await bridge.waitFor(message => message.id === 1);
                 assert.deepEqual(listed.result.tools.map((tool: Record<string, unknown>) => tool.name).sort(), [
                     'capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards',
-                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'search_libraries'
+                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'search_libraries', 'upload_sketch'
                 ]);
                 for (const tool of listed.result.tools) {
                     assert.deepEqual(tool.inputSchema.required, tool.name === 'list_connected_sketches' ? undefined
                         : tool.name === 'search_libraries' ? ['sketchPath', 'query']
                         : tool.name === 'install_library' ? ['sketchPath', 'library', 'version']
+                        : tool.name === 'upload_sketch' ? ['sketchPath', 'port']
                         : tool.name === 'capture_serial_output' ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']
                         : tool.name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath']);
                     assert.equal(tool.inputSchema.additionalProperties, false);
-                    const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output'].includes(tool.name);
+                    const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'upload_sketch'].includes(tool.name);
                     assert.equal(tool.annotations.readOnlyHint, !initializesCli);
                     assert.equal(tool.annotations.idempotentHint, !initializesCli);
                     assert.equal(tool.annotations.openWorldHint, initializesCli);
-                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'capture_serial_output'].includes(tool.name));
+                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'capture_serial_output', 'upload_sketch'].includes(tool.name));
                     assert.equal('clean' in tool.inputSchema.properties, tool.name === 'compile_sketch');
                 }
             } finally { await bridge.dispose(); }
         }
-        assert.equal(getMcpTools().length, 12);
+        assert.equal(getMcpTools().length, 13);
     } finally { await context.dispose(); }
+});
+
+test('MCP upload exposes only an explicit local port and optional existing profile', () => {
+    const tool = (getMcpTools() as Record<string, any>[]).find(value => value.name === 'upload_sketch');
+    assert.ok(tool);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['port', 'profile', 'sketchPath']);
+    assert.deepEqual(tool.inputSchema.required, ['sketchPath', 'port']);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.deepEqual(tool.annotations, { title: 'Upload Arduino Sketch', readOnlyHint: false,
+        destructiveHint: true, idempotentHint: false, openWorldHint: true });
+    assert.match(tool.description, /successful current AI compilation/);
+    assert.match(tool.description, /Replaces firmware/);
+    assert.match(tool.description, /unchanged verified build artifacts/);
+    assert.match(tool.description, /Does not compile/);
+});
+
+test('MCP and IPC reject unsafe upload ports and unsupported inputs before dispatch', async () => {
+    let calls = 0;
+    const context = await fixture(async () => { calls++; return {}; });
+    const bridge = await harness(context.sessionDirectory);
+    const client = await AiIpcClient.connect(context.server.sessionFile);
+    try {
+        await bridge.initialize();
+        const valid = { sketchPath: context.sketchPath, port: 'COM7' };
+        const cases: Record<string, unknown>[] = [
+            ...[undefined, null, 7, [], '', ' ', 'COM0', 'COM01', 'COM7\n', ' COM7', 'COM7 ', '--port',
+                'COM7;command', 'COM7\x00', '192.168.1.1', 'tcp://localhost:1234', '\\\\.\\COM7',
+                '/tmp/ttyUSB0', '/dev/ttyUSB0/child', '/dev/serial/../ttyUSB0', '/dev/serial/./ttyUSB0',
+                '/dev/serial/by-id/', '/dev/cu.', '/dev/tty', 'COM' + '1'.repeat(254)].map(port => ({ port })),
+            ...[{ clean: true }, { file: '/tmp/firmware.bin' }, { inputFile: '/tmp/firmware.bin' },
+                { args: ['--erase'] }, { executable: 'shell' }, { programmer: 'usbasp' }, { protocol: 'network' },
+                { erase: true }, { reset: true }, { baudRate: 115200 }, { profile: '../release' }],
+        ];
+        let id = 1;
+        for (const override of cases) {
+            const args = { ...valid, ...override };
+            const requestId = id++;
+            bridge.send({ jsonrpc: '2.0', id: requestId, method: 'tools/call', params: { name: 'upload_sketch', arguments: args } });
+            assert.equal((await bridge.waitFor(message => message.id === requestId)).error?.code, -32602, JSON.stringify(override));
+            await assert.rejects(client.call('upload_sketch', args as Parameters<AiIpcClient['call']>[1],
+                new AbortController().signal, () => {}), { code: 'INVALID_ARGUMENTS' });
+        }
+        assert.equal(calls, 0);
+    } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
+});
+
+test('MCP upload preserves explicit local ports and profiles and returns build identity with progress', async () => {
+    const received: unknown[] = [];
+    const context = await fixture(async (name, input, _signal, progress) => {
+        assert.equal(name, 'upload_sketch'); received.push(input);
+        progress({ message: 'Uploading verified firmware.' });
+        return { schemaVersion: 1, status: 'success', target: input, build: { id: 'a'.repeat(64) }, exitCode: 0 };
+    });
+    const bridge = await harness(context.sessionDirectory);
+    try {
+        const initialized = await bridge.initialize();
+        assert.match(initialized.result.instructions, /Firmware upload requires an explicit discovered local serial port/);
+        const ports = ['COM7', 'com12', '/dev/ttyUSB0', '/dev/ttyACM0', '/dev/tty.usbmodem1101', '/dev/cu.usbmodem1101', '/dev/serial/by-id/usb-Sensor_123-if00-port0'];
+        for (let id = 0; id < ports.length; id++) {
+            const args = { sketchPath: context.sketchPath, port: ports[id], ...(id ? { profile: 'release' } : {}) };
+            bridge.send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'upload_sketch', arguments: args,
+                _meta: { progressToken: `upload-${id}` } } });
+            const response = await bridge.waitFor(message => message.id === id);
+            assert.equal(response.error, undefined);
+            assert.equal(response.result.isError, false);
+            assert.equal(response.result.structuredContent.build.id, 'a'.repeat(64));
+            assert.deepEqual(JSON.parse(response.result.content[0].text), response.result.structuredContent);
+            assert.deepEqual(received[id], args);
+            assert.ok(bridge.messages.some(message => message.method === 'notifications/progress' && message.params.progressToken === `upload-${id}`));
+        }
+    } finally { await bridge.dispose(); await context.dispose(); }
+});
+
+test('upload retains workspace and trust guards and aborts on client cancel, disconnect or session loss without replay', async () => {
+    for (const mode of ['cancel', 'disconnect', 'session-stop']) {
+        let calls = 0, trusted = true;
+        const started = deferred<void>(), aborted = deferred<void>();
+        const context = await fixture(async (_name, _input, signal) => {
+            calls++; started.resolve();
+            await new Promise<void>((_resolve, reject) => signal.addEventListener('abort', () => {
+                aborted.resolve(); reject(new AiBridgeError('CANCELED', 'Canceled'));
+            }, { once: true }));
+        }, () => trusted);
+        const client = await AiIpcClient.connect(context.server.sessionFile);
+        const bridge = await harness(context.sessionDirectory);
+        try {
+            const args = { sketchPath: context.sketchPath, port: 'COM7' };
+            await assert.rejects(client.call('upload_sketch', { ...args, sketchPath: context.root },
+                new AbortController().signal, () => {}), { code: 'WRONG_WORKSPACE' });
+            trusted = false;
+            await assert.rejects(client.call('upload_sketch', args, new AbortController().signal, () => {}), { code: 'WORKSPACE_UNTRUSTED' });
+            assert.equal(calls, 0); trusted = true;
+            await bridge.initialize();
+            bridge.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'upload_sketch', arguments: args } });
+            await started.promise;
+            if (mode === 'cancel') {
+                bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });
+                assert.equal((await bridge.waitFor(message => message.id === 1)).error?.code, -32800);
+            } else if (mode === 'disconnect') { await bridge.dispose(); }
+            else { await context.server.dispose(); }
+            await aborted.promise;
+            assert.equal(calls, 1, 'Interrupted uploads are never replayed.');
+        } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
+    }
 });
 
 test('MCP serial capture requires explicit bounded settings without a profile or serial writes', () => {

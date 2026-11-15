@@ -10,7 +10,7 @@ import { createAiOperationHandler } from '../operations';
 import { inspectProject } from '../projectInspection';
 import { runProcess } from '../processRunner';
 import { collectSensitiveValues } from '../redaction';
-import { AiBridgeError, type AiDiscoveryQuery, type ProjectInspection, type SerialCaptureRequest } from '../contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type ProjectInspection, type SerialCaptureRequest, type UploadRequest, type UploadResult } from '../contracts';
 import type { BacktraceDecodeResult } from '../backtrace';
 import type { LibraryInstallationResult } from '../libraryInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
@@ -32,6 +32,7 @@ async function fixture() {
     const decodes: { target: ProjectInspection; log: string }[] = [];
     const installations: { target: ProjectInspection; library: string; version: string }[] = [];
     const captures: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
+    const uploads: { target: ProjectInspection; request: UploadRequest }[] = [];
     let partialDecode = false;
     let started!: () => void;
     const startedPromise = new Promise<void>(resolve => { started = resolve; });
@@ -108,6 +109,25 @@ async function fixture() {
                 completedAt: '2026-01-01T00:00:10.000Z', durationMs: 10000, exitCode: null, signal: null,
                 notes: ['The running firmware is not verified against this sketch.'] };
         },
+        upload: async (target, request, signal, progress, assertCurrent): Promise<UploadResult> => {
+            assertCurrent();
+            uploads.push({ target, request });
+            progress({ message: 'Uploading fixture firmware to the selected port.' });
+            if (mode === 'waiting') {
+                started();
+                await new Promise<void>((_resolve, reject) => signal.addEventListener('abort', () => {
+                    reject(new AiBridgeError('CANCELED', 'Upload canceled'));
+                }, { once: true }));
+            }
+            return { schemaVersion: 1, operationId: 'simulated-upload', status: mode === 'failure' ? 'failed' : 'success',
+                target: { sketchPath: target.sketchPath, ...(target.resolvedProfile ? { profile: target.resolvedProfile } : {}),
+                    fqbn: target.fqbn!, port: request.port, protocol: 'serial', buildPath: target.buildPath },
+                build: { id: 'a'.repeat(64), compiledAt: '2026-01-01T00:00:00.000Z',
+                    artifacts: [{ name: 'Blink.ino.hex', size: 16, sha256: 'b'.repeat(64) }] },
+                exitCode: mode === 'failure' ? 1 : 0, stdout: 'Upload transcript.', stderr: '', truncated: false,
+                durationMs: 100, cliVersion: 'test', notes: ['The currently running firmware is not verified.'],
+                ...(mode === 'failure' ? { error: { code: 'UPLOAD_FAILED', message: 'Fixture upload failed.' } } : {}) };
+        },
         compile: async (target, signal, progress) => {
             compiles++;
             progress({ message: 'Simulated extension compiler starting.' });
@@ -172,7 +192,7 @@ async function fixture() {
     await request(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'simulated-client', version: 'test' } });
     send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     return {
-        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, input: child.stdin,
+        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, uploads, input: child.stdin,
         addProfile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  release:\n    fqbn: arduino:avr:uno\n    platforms:\n      - platform: arduino:avr (1.8.6)\n    libraries:\n      - Missing (1.0.0)\n'),
         addEsp32Profile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  debug:\n    fqbn: esp32:esp32:esp32\n    platforms:\n      - platform: esp32:esp32 (3.3.2)\n'),
         mode: (value: typeof mode) => { mode = value; },
@@ -203,7 +223,7 @@ test('standalone packaged bridge reaches extension operations and reports compil
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 12);
+        assert.equal(tools.result.tools.length, 13);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });
@@ -368,6 +388,50 @@ test('standalone packaged bridge routes exact library installation, profile and 
         assert.equal(f.installations.length, 1, 'Unsupported source options never reach the installer.');
         assert.equal(f.compiles(), 0);
         assert.equal(f.decodes.length, 0);
+    } finally { await f.close(); }
+});
+
+test('standalone packaged bridge routes profile upload and returns its exact target, build identity and progress', async () => {
+    const f = await fixture();
+    try {
+        await f.addProfile();
+        const args = { sketchPath: f.sketchPath, profile: 'release', port: 'COM7' };
+        const response = await f.request(2, 'tools/call', { name: 'upload_sketch', arguments: args,
+            _meta: { progressToken: 'upload-progress' } });
+        assert.equal(response.error, undefined, JSON.stringify(response));
+        assert.equal(response.result.isError, false);
+        const upload = response.result.structuredContent;
+        assert.equal(upload.status, 'success');
+        assert.deepEqual(upload.target, { ...args, fqbn: 'arduino:avr:uno', protocol: 'serial', buildPath: path.join(f.sketchPath, 'build', 'build_release') });
+        assert.equal(upload.build.id, 'a'.repeat(64));
+        assert.equal(upload.build.artifacts[0].sha256, 'b'.repeat(64));
+        assert.deepEqual(JSON.parse(response.result.content[0].text), upload);
+        assert.ok(f.notifications.some(frame => frame.method === 'notifications/progress' && frame.params.progressToken === 'upload-progress'));
+        assert.equal(f.uploads.length, 1);
+        assert.equal(f.uploads[0].target.resolvedProfile, 'release');
+        assert.deepEqual(f.uploads[0].request, { port: 'COM7' });
+        assert.equal(f.compiles(), 0, 'Upload does not implicitly compile a new build.');
+        const invalid = await f.request(3, 'tools/call', { name: 'upload_sketch', arguments: { ...args, inputFile: '/tmp/arbitrary.bin' } });
+        assert.equal(invalid.error?.code, -32602);
+        assert.equal(f.uploads.length, 1);
+        f.mode('failure');
+        const failed = await f.request(4, 'tools/call', { name: 'upload_sketch', arguments: args });
+        assert.equal(failed.result.isError, true);
+        assert.equal(failed.result.structuredContent.error.code, 'UPLOAD_FAILED');
+        assert.equal(failed.result.structuredContent.build.id, 'a'.repeat(64));
+    } finally { await f.close(); }
+});
+
+test('packaged bridge forwards upload cancellation without retrying or compiling', async () => {
+    const f = await fixture();
+    try {
+        f.mode('waiting');
+        const upload = f.request(2, 'tools/call', { name: 'upload_sketch', arguments: { sketchPath: f.sketchPath, port: 'COM7' } });
+        await f.startedPromise;
+        f.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+        assert.equal((await upload).error.code, -32800);
+        assert.equal(f.uploads.length, 1);
+        assert.equal(f.compiles(), 0);
     } finally { await f.close(); }
 });
 

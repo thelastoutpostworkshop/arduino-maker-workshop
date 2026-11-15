@@ -33,6 +33,7 @@ const descriptions: Record<AiToolName, string> = {
     search_libraries: 'Search the Arduino library index and return bounded results with available versions. May refresh the library index; does not install libraries or change profile declarations.',
     list_examples: 'List example locations from the selected board platform and/or standard installed libraries. Supports an exact library-name filter. Does not read, open, copy or run examples, install dependencies, or inspect isolated profile caches. CLI initialization may download indexes and built-in tools.',
     compile_sketch: 'Compile the connected Arduino sketch automatically while AI integration is enabled in its trusted VS Code window. Returns bounded logs, errors/warnings/notes with source locations when recognized, flash/RAM usage, the known Arduino CLI version, and used libraries and board platforms with versions and installation paths when reported by this compilation. Successful builds generally require the user to enable Verbose Compile to report used dependencies. Returns new or changed artifact paths only for a successful current build. Reports unavailable or partial details. Runs board-package build tools and may download profile dependencies. Does not upload firmware or open a serial monitor.',
+    upload_sketch: 'Upload the connected Arduino sketch to an explicit local serial port returned by list_ports, using the specified or selected profile. Requires a successful current AI compilation matching this sketch, target and toolchain, with unchanged verified build artifacts. Replaces firmware on the selected board and may reset it. Stops the VS Code Serial Monitor on that port and leaves it stopped. Returns progress, bounded logs, the upload outcome and build/artifact identity; success does not prove which firmware is currently running. Does not compile, change Home selections, use network/OTA ports or programmers, erase separately, burn bootloaders, accept arbitrary binaries/CLI arguments, or retry interrupted uploads automatically.',
     decode_esp32_backtrace: 'Decode a pasted ESP32 crash log against the selected sketch/profile\'s matching ELF from a successful current AI compilation. Returns addresses, functions, source files and line numbers when resolvable, and reports unresolved frames. The user must ensure that the ELF matches the firmware that produced the crash; do not rebuild an earlier crash and assume it matches. Uses the installed addr2line tool. Does not compile, download tools, upload firmware or open a serial port. Accepts no caller-supplied executable or ELF path.',
     install_library: 'Install one Arduino library at an exact indexed version in the connected toolchain\'s shared user libraries. Search libraries first to obtain the exact name and available version. Downloads dependencies and may replace an installed version used by other sketches. For a selected or requested profile, the library must be an indexed declaration and the version must match any pin; incomplete or conflicting declarations are rejected. Does not edit sketch.yaml or populate isolated profile caches. Does not accept URLs, Git repositories, ZIP files, paths, arbitrary CLI options, version ranges or latest. Does not install board platforms, compile, upload firmware or open a serial port.',
     capture_serial_output: 'Capture bounded UTF-8 serial text from an explicit local serial port returned by list_ports, with the firmware\'s baud rate, duration and output limit. Uses 8-N-1; firmware should print newline-terminated text. Returns captured output, timing, stop reason and truncation information; an unfinished final line may be omitted. The duration includes CLI startup and output may include CLI startup messages. Empty output does not establish that the port opened successfully. Stops the existing VS Code Serial Monitor on that port first and leaves it stopped. Opening a serial port can reset some boards. Other programs may keep the port busy. Does not send serial commands, intentionally reset a board, upload firmware, or verify that the running firmware matches this sketch. No profile argument is accepted.'
@@ -45,11 +46,12 @@ const titles: Record<AiToolName, string> = {
     decode_esp32_backtrace: 'Decode ESP32 Crash Backtrace',
     install_library: 'Install Arduino Library',
     capture_serial_output: 'Capture Arduino Serial Output',
+    upload_sketch: 'Upload Arduino Sketch',
 };
 
-const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output'];
+const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'upload_sketch'];
 
-/** The complete intentionally small MCP surface. No generic command or upload tool exists. */
+/** The complete intentionally small MCP surface. No generic command execution is exposed. */
 export function getMcpTools(): unknown[] {
     const tools: unknown[] = (Object.keys(descriptions) as AiToolName[]).map(name => ({
         name,
@@ -59,6 +61,9 @@ export function getMcpTools(): unknown[] {
             properties: {
                 sketchPath: { type: 'string', description: 'Absolute path of the sketch connected by the user in VS Code.', minLength: 1, maxLength: 32768 },
                 ...(name !== 'capture_serial_output' ? { profile: { type: 'string', description: 'Optional existing sketch.yaml profile name.', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' } } : {}),
+                ...(name === 'upload_sketch' ? {
+                    port: { type: 'string', description: 'Exact local serial port returned by list_ports. Explicitly targets this upload without changing the saved port.', minLength: 1, maxLength: 256, pattern: SERIAL_CAPTURE_PORT_PATTERN },
+                } : {}),
                 ...(name === 'capture_serial_output' ? {
                     port: { type: 'string', description: 'Exact local serial port returned by list_ports, such as COM5, /dev/ttyUSB0 or /dev/cu.usbmodem1101.', minLength: 1, maxLength: 256, pattern: SERIAL_CAPTURE_PORT_PATTERN },
                     baudRate: { type: 'integer', description: 'Baud rate configured by the running firmware; the installed serial monitor must support this value.', minimum: SERIAL_CAPTURE_MIN_BAUD_RATE, maximum: SERIAL_CAPTURE_MAX_BAUD_RATE },
@@ -84,6 +89,7 @@ export function getMcpTools(): unknown[] {
                 } : {})
             },
             required: name === 'search_libraries' ? ['sketchPath', 'query']
+                : name === 'upload_sketch' ? ['sketchPath', 'port']
                 : name === 'capture_serial_output' ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']
                 : name === 'install_library' ? ['sketchPath', 'library', 'version']
                 : name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath'],
@@ -93,7 +99,7 @@ export function getMcpTools(): unknown[] {
             title: titles[name],
             // Inventory queries may initialize CLI indexes and built-in tools.
             readOnlyHint: !initializingTools.includes(name),
-            destructiveHint: name === 'compile_sketch' || name === 'install_library' || name === 'capture_serial_output',
+            destructiveHint: name === 'compile_sketch' || name === 'install_library' || name === 'capture_serial_output' || name === 'upload_sketch',
             idempotentHint: !initializingTools.includes(name),
             openWorldHint: initializingTools.includes(name)
         }
@@ -187,7 +193,7 @@ export async function runMcpBridge(input: Readable, output: Writable, resolver: 
                 }
                 initializationRequested = true;
                 const version = PROTOCOL_VERSIONS.find(value => value === params.protocolVersion) ?? PROTOCOL_VERSIONS[0];
-                const instructions = 'Arduino Maker Workshop connects to enabled, trusted VS Code sketch windows. Call list_connected_sketches first, then pass the selected absolute sketchPath to other tools. Use the project requested by the user; ask if the target is unclear. If none are listed, enable AI integration in VS Code. AI operations run without extension approval dialogs. Interrupted operations are never replayed. Serial capture requires an explicit discovered port, baud rate, duration and output limit; opening a port can reset some boards. Upload, intentional reset, erase and serial-write tools are unavailable.';
+                const instructions = 'Arduino Maker Workshop connects to enabled, trusted VS Code sketch windows. Call list_connected_sketches first, then pass the selected absolute sketchPath to other tools. Use the project requested by the user; ask if the target is unclear. If none are listed, enable AI integration in VS Code. AI operations run without extension approval dialogs. Interrupted operations are never replayed. Firmware upload requires an explicit discovered local serial port and a successful current AI build matching the sketch/profile; it replaces the board firmware and may reset the board. Serial capture requires an explicit discovered port, baud rate, duration and output limit; opening a port can reset some boards. Network/OTA upload, programmer upload, standalone reset, erase, bootloader flashing and serial-write tools are unavailable.';
                 result(id, { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'arduino-maker-workshop-local', version: '1.0.0' }, instructions });
                 return;
             }

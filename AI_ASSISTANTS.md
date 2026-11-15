@@ -2,8 +2,9 @@
 
 Connect Codex, Claude Code, or Copilot to inspect your Arduino projects, discover
 boards, libraries, and examples, check dependencies, install indexed libraries,
-compile sketches, capture serial output, and decode ESP32 crash logs.
-Compile progress appears in VS Code's Arduino CLI Output panel and status bar,
+compile sketches, upload firmware over a local serial connection, capture serial
+output, and decode ESP32 crash logs.
+Compile and upload progress appears in VS Code's Arduino CLI Output panel and status bar,
 with the usual cancel control.
 
 For copyable prompts organized around project goals, see
@@ -71,7 +72,7 @@ your VS Code installation path changes.
 When several sketches are available, tell your assistant which one to use. If the
 same sketch is connected in more than one VS Code window, close its extra windows
 before requesting an operation. After a VS Code restart, your client reconnects
-on its next request once the extension is ready. If compilation was interrupted,
+on its next request once the extension is ready. If compilation or upload was interrupted,
 request it again; interrupted operations are never retried automatically.
 
 ## Compilation
@@ -98,10 +99,12 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `install_library` | Installs an exact indexed library version and its dependencies in the shared user libraries. Checks any selected profile's declaration first and reports the outcome. |
 | `list_examples` | Lists names and paths of board and installed-library examples, optionally filtered by library name. It does not open, copy, or run them. |
 | `compile_sketch` | Compiles the requested sketch and profile, returning errors and warnings with source locations, flash/RAM usage, libraries and board platforms used with their versions and paths, the Arduino CLI version, and build artifact paths when available. You can also request a clean build. |
+| `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. It does not compile or change selections. |
 | `decode_esp32_backtrace` | Decodes a pasted ESP32 crash log using the matching sketch/profile build, returning functions, files, and line numbers where available. It does not compile or access your board. |
 | `capture_serial_output` | Captures serial text from an explicit port at a specified baud rate, for a limited duration and output size. Returns the text, timing, stop reason, and any truncation. |
 
-This integration does not currently provide firmware upload, board reset or erase,
+This integration does not currently provide OTA/network uploads, uploads through
+a programmer or requiring authentication fields, standalone board reset or erase,
 bootloader flashing, continuous serial monitoring, sending serial commands,
 board-platform installation, or library
 installation from Git repositories, ZIP files, URLs, or local paths.
@@ -120,6 +123,55 @@ CLI report the used libraries and platforms after successful builds. Versions an
 installation paths are included when reported; unsupported or incomplete output
 can leave these details unavailable or partial.
 
+### Firmware upload
+
+Compile through your assistant first, then upload that successful current build.
+Save the sketch and keep its sources, board configuration, profile, and build files
+unchanged between compilation and upload. Upload compares the requested target and
+Arduino CLI with the build record and verifies source and artifact hashes.
+A missing, changed, or mismatched build is rejected; upload does not rebuild it or
+accept an arbitrary firmware file.
+Source-content checks cover the sketch's source files and its root `partitions.csv`.
+Recompile after changing external libraries, installed board packages, or custom
+build assets; their contents are not included in these checks.
+
+The build must contain a sketch-named `.bin`, `.hex`, or `.uf2` file directly in
+its build output folder. ELF-only builds, unrecognized firmware formats, and
+nested artifact layouts are not supported by this tool. The upload identity
+describes the verified build files; it does not insert an identifier into firmware.
+
+List connected ports and specify the exact local serial address, such as `COM5`,
+`/dev/ttyUSB0`, or `/dev/cu.usbmodem1101`. The port must be detected when the request
+runs. The optional profile name selects an existing profile for this request;
+otherwise the sketch's current board or resolved profile is used. The explicit
+port applies to this upload, even when a profile declares a different port.
+Selections in Home and profile declarations stay unchanged.
+
+This tool supports ordinary local serial uploads. Use the extension's normal
+upload workflow for OTA/network uploads, programmers, or authentication fields.
+The installed board platform's upload process may reset the board as part of
+flashing. A detected port does not prove the connected hardware matches the
+sketch's board configuration.
+
+Wait for other compilation, upload, library installation, or serial capture
+operations to finish. If VS Code's Serial Monitor is using the requested port,
+upload stops it and leaves it stopped. Reopen it afterward if needed; another
+application can still keep the port busy.
+
+Preparation has a 30-second limit, and the complete request has a 10-minute limit.
+The result retains up to 64 KiB each of standard output and error output and reports
+truncation when either limit is exceeded.
+
+The result includes the requested target, upload outcome, elapsed time, bounded
+logs, and the verified build/artifact identity when available. A successful result
+records what was uploaded; it does not prove which firmware is currently running
+or that the firmware behaves correctly. Use serial output or your own tests to
+check its behavior.
+
+Cancel in VS Code or your AI client. A failed or canceled upload may have partially
+changed the device's firmware. Interrupted uploads are never retried automatically;
+check the result and board state before requesting another upload.
+
 ### ESP32 crash decoding
 
 Use a successful AI compilation for the same sketch, board, and profile as the
@@ -136,7 +188,8 @@ addresses and reports unresolved frames when symbols or
 source locations are unavailable. Unsupported boards, missing tools, and missing,
 changed, or mismatched builds are reported without substituting another build.
 Paste a log you recorded yourself, or ask the assistant to capture serial output
-first. Firmware upload is not available through this integration.
+first. If the assistant uploaded the firmware, retain that matching compilation
+for decoding; do not compile again merely to decode its crash.
 
 ### Serial capture
 
@@ -391,6 +444,12 @@ newly generated setup document, including `command`, `args`, and `env`.
   or profile, and wait for any other compilation or upload to finish. Build output
   must stay inside the sketch folder. Linked source folders and very large source
   trees can prevent AI compilation; follow the reported error.
+- **Upload rejects the build:** Compile the same sketch and profile through your
+  assistant, then upload without changing its sources, board settings, or build
+  files. A normal extension build alone does not provide the AI upload record.
+- **Upload cannot use the port:** Refresh the connected ports and use the exact
+  detected local serial address. Close other applications using it. Uploads through
+  programmers, network ports, or authentication fields need the normal extension workflow.
 
 ## Privacy
 

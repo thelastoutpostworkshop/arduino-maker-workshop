@@ -79,6 +79,37 @@ export interface SerialCaptureRequest {
     maxOutputBytes: number;
 }
 
+export interface UploadRequest {
+    port: string;
+}
+
+export interface UploadResult {
+    schemaVersion: 1;
+    operationId: string;
+    status: OperationStatus;
+    target: {
+        sketchPath: string;
+        profile?: string;
+        fqbn: string;
+        port: string;
+        protocol: 'serial';
+        buildPath: string;
+    };
+    build: null | {
+        id: string;
+        compiledAt: string;
+        artifacts: { name: string; size: number; sha256: string }[];
+    };
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    truncated: boolean;
+    durationMs: number;
+    cliVersion: string | null;
+    error?: AiIssue;
+    notes: string[];
+}
+
 export interface AiToolInput extends InspectionInput {
     query?: string;
     limit?: number;
@@ -125,7 +156,7 @@ export interface OperationProgress {
 
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'decode_esp32_backtrace' | 'install_library' |
-    'capture_serial_output';
+    'capture_serial_output' | 'upload_sketch';
 
 export type AiToolHandler = (
     name: AiToolName,

@@ -61,7 +61,8 @@ Home shows a short status summary and a link to the AI integration page. Turn
 revoke access across windows in the same profile; saved client entries stay intact.
 
 Ask your assistant to inspect projects and board options, find libraries and examples,
-check dependencies, compile sketches, or capture serial output. See the
+check dependencies, compile sketches, upload a matching build to a local serial
+port, or capture serial output. See the
 [AI assistant guide](AI_ASSISTANTS.md) for setup and limitations, and
 [AI prompts for your Arduino projects](AI_PROMPTS.md) for practical goals and copyable prompts.
 

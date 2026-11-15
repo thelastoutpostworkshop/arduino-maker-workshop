@@ -6,8 +6,8 @@ values. You can describe your goal in your own words; you do not need to know to
 
 First complete the [AI assistant setup](AI_ASSISTANTS.md#enable-use-and-disable).
 Keep your sketch open in a trusted local VS Code window with AI integration enabled.
-These examples use capabilities available in the current preview. The bridge does
-not edit source files, upload firmware, or send commands to your board.
+These examples use capabilities available in the current preview, including local
+serial firmware upload. The bridge does not edit source files or send serial commands.
 
 ## Get oriented in a project
 
@@ -37,7 +37,7 @@ platform; install missing platforms through Board Manager first.
 **What you get:** Available board entries, detected ports, and the selected board's
 current options and defaults. The assistant can highlight a configuration mismatch
 or ambiguity; it does not change your selections or prove which physical board is
-attached. Use the exact detected port address for serial capture below.
+attached. Use the exact detected port address for upload or serial capture below.
 
 ## Find a library for a feature I want to add
 
@@ -107,6 +107,32 @@ If you need to rule out old build output, use this follow-up:
 This requests a clean compilation. Artifact paths cover newly produced or changed
 files from a successful current build; unchanged cached files can be omitted.
 
+## Try my changes on the board
+
+Save your sketch and connect the board through a local serial connection. List
+connected ports first and replace `[port]` with its exact detected address, such
+as `COM5`, `/dev/ttyUSB0`, or `/dev/cu.usbmodem1101`. Confirm the sketch's board
+configuration matches your hardware and wait for other Arduino operations to finish.
+
+> Compile my current sketch, then upload the successful build to [port]. If either
+> step fails, explain the problem and stop. Report the upload result and the build
+> that was sent to the board.
+
+**What you get:** A compilation followed by upload of its matching current build,
+with progress in VS Code and a result identifying the target, build files, and any
+errors. A stale or changed build is rejected. The upload does not change your
+selected port or profile, and it does not verify the firmware's runtime behavior.
+
+For an existing profile, add "using the [profile name] profile for both compilation
+and upload" and replace `[profile name]` with its exact name. The port you specify
+is used for this upload even if the profile declares another port.
+
+An existing Serial Monitor on that port is stopped and left stopped. Uploading may
+reset the board, and a failed or canceled upload may leave firmware partially
+written. Interrupted uploads are not automatically repeated. See
+[firmware upload requirements](AI_ASSISTANTS.md#firmware-upload) for supported
+targets and build requirements.
+
 ## Find out which dependency versions my build actually uses
 
 Enable **Verbose Compile** in VS Code settings and save the sketch first. This is
@@ -136,8 +162,9 @@ installed normally, even when compilation can use a profile's separate installat
 
 ## Understand what my running board is reporting
 
-Upload firmware normally before trying this prompt; it must print serial text
-lines. Replace `[port]` with a detected serial address, such as `COM5`, `/dev/ttyUSB0`,
+Upload firmware using the prompt above or the extension's normal upload workflow
+before trying this prompt; it must print serial text lines. Replace `[port]` with
+a detected serial address, such as `COM5`, `/dev/ttyUSB0`,
 or `/dev/cu.usbmodem1101`. Replace `115200` with your firmware's baud rate and wait
 for other Arduino operations to finish.
 
@@ -159,6 +186,8 @@ if you need a different duration or output size.
 Keep the unchanged successful AI compilation that matches the firmware producing
 the crash, including its ELF file and source. Do not rebuild before decoding an
 earlier crash. The ESP32 decoding toolchain must already be installed.
+If the assistant uploaded the firmware, keep the compilation identified by that
+upload result and confirm the crash came from that firmware.
 
 Replace `[paste crash log here]` with the actual crash section, up to 8 KiB of text,
 including its backtrace or exception program-counter lines.

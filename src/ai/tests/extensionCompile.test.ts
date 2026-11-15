@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as vm from 'node:vm';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest } from '../contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type UploadRequest, type UploadResult } from '../contracts';
 import { inspectProject } from '../projectInspection';
 import { runProcess, type ProcessOptions, type ProcessResult } from '../processRunner';
 import * as redaction from '../redaction';
@@ -14,6 +14,7 @@ import * as backtrace from '../backtrace';
 import * as libraryInstallation from '../libraryInstallation';
 import * as serialCapture from '../serialCapture';
 import * as toolInputs from '../toolInputs';
+import * as uploadArtifacts from '../uploadArtifacts';
 
 interface TestedCli {
     arduinoCLIPath: string;
@@ -33,6 +34,8 @@ interface TestedCli {
     getUploadFieldsForUpload(profile: boolean): Promise<Record<string, string>>;
     captureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<serialCapture.SerialCaptureResult>;
+    uploadForAssistant(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
 }
 
 const filename = path.resolve(__dirname, '../../../src/cli.ts');
@@ -76,7 +79,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     let invalidations = 0;
     let saves = 0;
     let onViewText: ((text: string) => void) | undefined;
-    let onPrepare: (() => void) | undefined;
+    let onPrepare: (() => void | Promise<void>) | undefined;
     let onDiscovery: (() => void) | undefined;
     let onDecode = backtrace.decodeEsp32Backtrace;
     let onCapture: typeof serialCapture.captureSerialOutput = async () => { throw new Error('Unexpected serial capture.'); };
@@ -92,7 +95,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     };
     const outputChannel = { append: (text: string) => channel.push(text), appendLine: (text: string) => channel.push(text + '\n'), show() {} };
     const outputView = {
-        prepare: async () => { onPrepare?.(); },
+        prepare: async () => { await onPrepare?.(); },
         setStatus: (state: string, message: string) => statuses.push({ state, message }),
         append: (text: string) => { displayed.push(text); onViewText?.(text); },
         appendInfo: (text: string) => displayed.push(text),
@@ -152,11 +155,13 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/compileOutput': compileOutput, './ai/compileArtifacts': compileArtifacts,
         './ai/backtrace': { ...backtrace, decodeEsp32Backtrace: (options: Parameters<typeof backtrace.decodeEsp32Backtrace>[0]) => onDecode(options) },
         './ai/libraryInstallation': libraryInstallation,
+        './ai/uploadArtifacts': uploadArtifacts,
         './ai/toolInputs': toolInputs,
         './ai/serialCapture': { captureSerialOutput: (options: Parameters<typeof serialCapture.captureSerialOutput>[0]) => onCapture(options) },
         './ai/processRunner': {
             runProcess: (executable: string, args: string[], options: ProcessOptions) => {
                 calls.push({ executable, args: [...args], options });
+                if (args[0] === 'upload' && processHandler) { return processHandler(args, options); }
                 if (['board', 'core', 'lib', 'config', 'outdated'].includes(args[0])) {
                     onDiscovery?.();
                     if (processHandler) { return processHandler(args, options); }
@@ -187,7 +192,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         marker: (selected = target()) => JSON.parse(fs.readFileSync(path.join(selected.buildPath, 'compile_result.json'), 'utf8')) as { result: boolean; fingerprint: string },
         invalidations: () => invalidations, saves: () => saves,
         onViewText: (callback: (text: string) => void) => { onViewText = callback; },
-        onPrepare: (callback: () => void) => { onPrepare = callback; },
+        onPrepare: (callback: () => void | Promise<void>) => { onPrepare = callback; },
         setVerboseCompile: (value: boolean | undefined) => { verboseCompile = value; },
         setDiscovery: (result: Partial<ProcessResult>) => { discovery = { ...discovery, ...result }; },
         onDiscovery: (callback: () => void) => { onDiscovery = callback; },
@@ -198,6 +203,9 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         stoppedMonitorPorts,
         capture: (request: SerialCaptureRequest = serialRequest, signal = new AbortController().signal, guard = () => {}) =>
             cli.captureSerialForAssistant(target(), request, signal, value => progress.push(value), guard),
+        assistantUpload: (request: UploadRequest = { port: 'COM7' }, signal = new AbortController().signal,
+            selected = target(), guard = () => {}) =>
+            cli.uploadForAssistant(selected, request, signal, value => progress.push(value), guard),
         onProcess: (callback: (args: string[], options: ProcessOptions) => Promise<ProcessResult>) => { processHandler = callback; },
         cancelUi: () => { cancellationRequested = true; for (const listener of [...cancelListeners]) { listener(); } }
     };
@@ -218,6 +226,399 @@ function serialResult(status: serialCapture.SerialCaptureResult['status'] = 'suc
         exitCode: null, signal: null, notes: [] };
 }
 const serialDiscovery = { detected_ports: [{ port: { address: serialRequest.port, protocol: 'serial' } }] };
+
+const uploadCompiler = `
+    const fs = require('node:fs'), path = require('node:path');
+    const output = process.argv[process.argv.indexOf('--build-path') + 1];
+    fs.writeFileSync(path.join(output, 'Blink.ino.hex'), ':00000001FF\\n');
+    console.log('compiled firmware');
+`;
+
+function uploadHost(t: TestContext, uploader = 'console.log("Upload finished");') {
+    const fixture = host(t, uploadCompiler);
+    fs.writeFileSync(path.join(fixture.sketch, 'upload'), uploader);
+    fixture.setDiscovery({ stdout: JSON.stringify(serialDiscovery) });
+    return fixture;
+}
+
+test('assistant upload uses a successful current AI build, reports hashes, and leaves project state unchanged', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    const target = f.target();
+    const markerPath = path.join(target.buildPath, 'compile_result.json');
+    const before = fs.readFileSync(markerPath, 'utf8');
+    const verified = await uploadArtifacts.requireMatchingUploadBuild(target,
+        { executable: process.execPath, cliVersion: '1.5.1' }, new AbortController().signal);
+    f.calls.length = 0;
+    let monitorStarts = 0;
+    f.onStopMonitor(async () => true);
+    f.onStartMonitor(async () => { monitorStarts++; return {}; });
+    const result = await f.assistantUpload();
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.deepEqual(f.calls.map(call => call.args), [
+        ['board', 'list', '--json'],
+        ['upload', '--fqbn', 'arduino:avr:uno', '--port', 'COM7', '--protocol', 'serial',
+            '--input-dir', target.buildPath, '--no-color', f.sketch],
+    ]);
+    assert.equal(result.build?.id, verified.buildId);
+    assert.deepEqual(result.build?.artifacts, verified.record.artifacts.map(file =>
+        ({ name: file.name, size: file.sizeBytes, sha256: file.sha256 })));
+    assert.equal(result.build?.compiledAt, verified.compiledAt);
+    assert.equal(result.target.fqbn, 'arduino:avr:uno');
+    assert.equal(result.target.port, 'COM7');
+    assert.equal(result.cliVersion, '1.5.1');
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /Upload finished/);
+    assert.match(result.notes.join(' '), /do not prove.*currently running/);
+    assert.match(result.notes.join(' '), /Serial Monitor was stopped.*remains stopped/);
+    assert.deepEqual(f.stoppedMonitorPorts, ['COM7']);
+    assert.equal(monitorStarts, 0);
+    assert.ok(f.progress.some(value => /Uploading the verified build/.test(value.message)));
+    assert.equal(f.statuses.at(-1)?.state, 'success');
+    assert.equal(f.cli.compileOrUploadRunning, false);
+    assert.equal(f.saves(), 0);
+    assert.equal(f.invalidations(), 0);
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+    assert.equal(fs.readFileSync(markerPath, 'utf8'), before);
+});
+
+test('assistant upload uses an explicit nonselected profile and canonical requested port instead of saved defaults', async t => {
+    const f = uploadHost(t);
+    const yamlPath = path.join(f.sketch, 'sketch.yaml');
+    const yaml = 'profiles:\n  uno:\n    fqbn: arduino:avr:uno\n    port: COM7\n  nano:\n    fqbn: arduino:avr:nano:cpu=atmega328old\n    port: COM4\ndefault_profile: uno\n';
+    fs.writeFileSync(yamlPath, yaml);
+    const target = inspectProject({ sketchPath: f.sketch, profile: 'nano' }, f.sketch);
+    assert.equal((await f.compile(undefined, target)).status, 'success');
+    f.calls.length = 0;
+    f.setDiscovery({ stdout: JSON.stringify({ detected_ports: [{ port: { address: 'COM9', protocol: 'serial' } }] }) });
+    const result = await f.assistantUpload({ port: 'com9' }, undefined, target);
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.equal(result.target.profile, 'nano');
+    assert.equal(result.target.port, 'COM9');
+    assert.equal(result.target.fqbn, 'arduino:avr:nano:cpu=atmega328old');
+    assert.deepEqual(f.calls.at(-1)?.args, ['upload', '--profile', 'nano', '--port', 'COM9', '--protocol', 'serial',
+        '--input-dir', target.buildPath, '--no-color', f.sketch]);
+    assert.deepEqual(f.stoppedMonitorPorts, ['COM9']);
+    assert.equal(fs.readFileSync(yamlPath, 'utf8'), yaml);
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+    assert.equal(f.saves(), 0);
+    assert.equal(f.invalidations(), 0);
+    assert.equal(f.calls.filter(call => call.args[0] === 'compile').length, 0);
+});
+
+test('assistant upload rejects missing, invalidated, changed and mismatched builds before port access', async t => {
+    for (const change of ['missing', 'invalidated', 'artifact', 'source', 'board', 'profile', 'cli-version', 'cli-path']) {
+        const f = uploadHost(t);
+        if (change === 'profile') {
+            fs.writeFileSync(path.join(f.sketch, 'sketch.yaml'), 'profiles:\n  uno:\n    fqbn: arduino:avr:uno\n  nano:\n    fqbn: arduino:avr:nano\n');
+        }
+        assert.equal((await f.compile()).status, 'success');
+        let target = f.target();
+        if (change === 'missing') { fs.unlinkSync(path.join(target.buildPath, 'compile_result.json')); }
+        if (change === 'invalidated') { f.cli.invalidateAssistantBuild(target); }
+        if (change === 'artifact') { fs.writeFileSync(path.join(target.buildPath, 'Blink.ino.hex'), 'different firmware'); }
+        if (change === 'source') { fs.appendFileSync(path.join(f.sketch, 'Blink.ino'), '// changed source\n'); target = f.target(); }
+        if (change === 'board') { fs.writeFileSync(f.configurationPath, JSON.stringify({ board: 'arduino:avr:nano' })); target = f.target(); }
+        if (change === 'profile') {
+            const other = inspectProject({ sketchPath: f.sketch, profile: 'nano' }, f.sketch);
+            fs.mkdirSync(other.buildPath, { recursive: true });
+            for (const name of ['Blink.ino.hex', 'compile_result.json']) {
+                fs.copyFileSync(path.join(target.buildPath, name), path.join(other.buildPath, name));
+            }
+            target = other;
+        }
+        if (change === 'cli-version') { f.cli.getCLIStatus().VersionString = '9.9.9'; }
+        if (change === 'cli-path') { f.cli.arduinoCLIPath = path.join(f.sketch, 'different-cli'); }
+        f.calls.length = 0;
+        const result = await f.assistantUpload(undefined, undefined, target);
+        assert.equal(result.status, 'failed', `${change}: ${JSON.stringify(result)}`);
+        assert.equal(result.error?.code, ['missing', 'invalidated'].includes(change) ? 'BUILD_REQUIRED' : 'STALE_BUILD', change);
+        assert.equal(result.build, null, change);
+        assert.deepEqual(f.calls, [], change);
+        assert.deepEqual(f.stoppedMonitorPorts, [], change);
+        assert.equal(f.cli.compileOrUploadRunning, false, change);
+    }
+});
+
+test('assistant upload rejects invalid arguments, unsupported targets and unavailable discovery before serial ownership', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    await assert.rejects(f.assistantUpload({ port: '--help' }), { code: 'INVALID_ARGUMENTS' });
+    for (const target of [{ ...f.target(), programmer: 'usbasp' }, { ...f.target(), protocol: 'network' }]) {
+        assert.equal((await f.assistantUpload(undefined, undefined, target)).error?.code, 'UNSUPPORTED_UPLOAD_TARGET');
+    }
+    assert.equal(f.calls.length, 0);
+    for (const discovery of [{ detected_ports: [] }, { detected_ports: [{ port: { address: 'COM70', protocol: 'serial' } }] },
+        { detected_ports: [{ port: { address: 'COM7', protocol: 'network' } }] }, {}]) {
+        f.setDiscovery({ stdout: JSON.stringify(discovery) });
+        const result = await f.assistantUpload();
+        assert.equal(result.status, 'failed');
+        assert.equal(result.error?.code, 'detected_ports' in discovery ? 'SERIAL_PORT_NOT_FOUND' : 'INVALID_CLI_OUTPUT');
+        assert.equal(f.cli.compileOrUploadRunning, false);
+    }
+    assert.ok(f.calls.every(call => call.args[0] === 'board'));
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+});
+
+test('assistant upload refuses dirty files, revoked trust, and cancellation before touching the port', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    f.workspace.textDocuments.push({ isDirty: true, uri: { scheme: 'file', fsPath: path.join(f.sketch, 'Blink.ino') } });
+    assert.equal((await f.assistantUpload()).error?.code, 'UNSAVED_DOCUMENTS');
+    f.workspace.textDocuments.length = 0;
+    f.workspace.isTrusted = false;
+    assert.equal((await f.assistantUpload()).error?.code, 'WORKSPACE_UNTRUSTED');
+    f.workspace.isTrusted = true;
+    const controller = new AbortController();
+    controller.abort();
+    assert.equal((await f.assistantUpload(undefined, controller.signal)).status, 'canceled');
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('assistant upload rechecks files, trust, dirty documents and cancellation after output preparation', async t => {
+    for (const change of ['artifact', 'trust', 'dirty', 'cancel']) {
+        const f = uploadHost(t);
+        assert.equal((await f.compile()).status, 'success');
+        f.calls.length = 0;
+        f.onStopMonitor(async () => true);
+        f.onPrepare(() => {
+            if (change === 'artifact') { fs.writeFileSync(path.join(f.target().buildPath, 'Blink.ino.hex'), 'changed'); }
+            if (change === 'trust') { f.workspace.isTrusted = false; }
+            if (change === 'dirty') { f.workspace.textDocuments.push({ isDirty: true, uri: { scheme: 'file', fsPath: path.join(f.sketch, 'Blink.ino') } }); }
+            if (change === 'cancel') { f.cancelUi(); }
+        });
+        const result = await f.assistantUpload();
+        assert.equal(result.status, change === 'cancel' ? 'canceled' : 'failed', change);
+        assert.equal(result.error?.code, { artifact: 'STALE_BUILD', trust: 'WORKSPACE_UNTRUSTED', dirty: 'UNSAVED_DOCUMENTS', cancel: 'CANCELED' }[change], change);
+        assert.ok(f.calls.every(call => call.args[0] === 'board'), change);
+        assert.match(result.notes.join(' '), /Serial Monitor was stopped/, change);
+        assert.equal(f.cli.compileOrUploadRunning, false, change);
+    }
+});
+
+test('assistant upload reports a failed monitor stop without starting an uploader', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    f.onStopMonitor(async () => { throw new Error('Serial Monitor busy; password=private-monitor-secret'); });
+    const result = await f.assistantUpload();
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'SERIAL_MONITOR_BUSY');
+    assert.doesNotMatch(JSON.stringify(result), /private-monitor-secret/);
+    assert.ok(f.calls.every(call => call.args[0] === 'board'));
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('assistant upload cancellation does not wait indefinitely for output panel preparation', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    let entered!: () => void;
+    const preparing = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const prepared = new Promise<void>(resolve => { release = resolve; });
+    f.onPrepare(async () => { entered(); await prepared; });
+    const controller = new AbortController();
+    const pending = f.assistantUpload(undefined, controller.signal);
+    await preparing;
+    controller.abort();
+    let timeout: NodeJS.Timeout | undefined;
+    let completedBeforeRelease = false;
+    try {
+        completedBeforeRelease = await Promise.race([
+            pending.then(() => true),
+            new Promise<boolean>(resolve => { timeout = setTimeout(() => resolve(false), 1000); }),
+        ]);
+    } finally {
+        if (timeout) { clearTimeout(timeout); }
+        release();
+    }
+    const result = await pending;
+    assert.equal(completedBeforeRelease, true, 'cancellation must settle while output preparation is still pending');
+    assert.equal(result.status, 'canceled');
+    assert.ok(f.calls.every(call => call.args[0] === 'board'));
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('assistant upload waits for monitor release and cancels a delayed stop without starting or replaying firmware writes', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    let entered!: () => void;
+    const stopping = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const monitorRelease = new Promise<void>(resolve => { release = resolve; });
+    f.onStopMonitor(async () => { entered(); await monitorRelease; return true; });
+    let starts = 0;
+    f.onStartMonitor(async () => { starts++; return {}; });
+    const controller = new AbortController();
+    const pending = f.assistantUpload(undefined, controller.signal);
+    await stopping;
+    assert.equal(f.cli.compileOrUploadRunning, true);
+    assert.equal((await f.compile()).status, 'busy');
+    controller.abort();
+    const result = await pending;
+    assert.equal(result.status, 'canceled');
+    assert.match(result.notes.join(' '), /Serial Monitor may have been stopped/);
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(f.calls.every(call => call.args[0] === 'board'));
+    assert.equal(starts, 0);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('assistant upload reports uploader failure and partial-write uncertainty without retrying', async t => {
+    const f = uploadHost(t, 'console.error("Upload failed: password=private-upload-secret"); process.exitCode = 2;');
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    const result = await f.assistantUpload();
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'CLI_FAILED');
+    assert.equal(result.exitCode, 2);
+    assert.ok(result.build);
+    assert.match(result.stderr, /Upload failed/);
+    assert.doesNotMatch(JSON.stringify(result) + f.displayed.join(''), /private-upload-secret/);
+    assert.match(result.notes.join(' '), /partially or fully written.*not retried/);
+    assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('assistant upload cancels its actual uploader from either the client or VS Code without retrying', async t => {
+    for (const cancelFrom of ['client', 'vscode']) {
+        const f = uploadHost(t, 'console.log("Flashing active"); setInterval(() => {}, 1000);');
+        assert.equal((await f.compile()).status, 'success');
+        f.calls.length = 0;
+        const controller = new AbortController();
+        t.after(() => controller.abort());
+        f.onViewText(text => {
+            if (text.includes('Flashing active')) {
+                if (cancelFrom === 'client') { controller.abort(); } else { f.cancelUi(); }
+            }
+        });
+        const result = await f.assistantUpload(undefined, controller.signal);
+        assert.equal(result.status, 'canceled', `${cancelFrom}: ${JSON.stringify(result)}`);
+        assert.equal(result.error?.code, 'CANCELED');
+        assert.match(result.notes.join(' '), /partially or fully written.*not retried/);
+        assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
+        assert.equal(f.cli.compileOrUploadRunning, false);
+    }
+});
+
+test('source changes during compilation never produce a usable assistant upload record', async t => {
+    const f = host(t, uploadCompiler + "fs.appendFileSync(path.join(process.cwd(), 'Blink.ino'), '// changed during compilation\\n');");
+    const target = f.target();
+    await f.compile(undefined, target);
+    const marker = JSON.parse(fs.readFileSync(path.join(target.buildPath, 'compile_result.json'), 'utf8'));
+    assert.equal(marker.upload, undefined);
+    f.calls.length = 0;
+    const result = await f.assistantUpload();
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'BUILD_REQUIRED');
+    assert.equal(result.build, null);
+    assert.equal(f.calls.length, 0);
+});
+
+test('assistant upload rejects artifact changes during flashing and preserves the submitted build identity', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    f.onProcess(async args => {
+        if (args[0] === 'board') { return libraryProcessResult(serialDiscovery); }
+        fs.writeFileSync(path.join(f.target().buildPath, 'Blink.ino.hex'), 'different during upload');
+        return libraryProcessResult(null, { stdout: 'Uploader reported success\n' });
+    });
+    const result = await f.assistantUpload();
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'STALE_BUILD');
+    assert.ok(result.build);
+    assert.equal(result.exitCode, 0);
+    assert.match(result.notes.join(' '), /partially or fully written.*not retried/);
+    assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
+});
+
+test('assistant upload returns bounded redacted logs and visible progress from the actual process runner', async t => {
+    const f = uploadHost(t, `
+        process.stdout.write('password=private-output-secret\\n');
+        for (let i = 0; i < 5000; i++) process.stdout.write('Writing firmware block ' + i + '\\n');
+        process.stderr.write('api_key=private-error-secret\\n');
+        for (let i = 0; i < 5000; i++) process.stderr.write('Checking firmware block ' + i + '\\n');
+    `);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    const result = await f.assistantUpload();
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.truncated, true);
+    assert.ok(Buffer.byteLength(result.stdout) <= 64 * 1024);
+    assert.ok(Buffer.byteLength(result.stderr) <= 64 * 1024);
+    assert.doesNotMatch(JSON.stringify(result) + f.displayed.join('') + JSON.stringify(f.progress), /private-output-secret|private-error-secret/);
+    assert.match(f.displayed.join(''), /Upload display limit reached/);
+    assert.ok(f.progress.some(item => /Writing firmware block|password=<redacted>/.test(item.message)));
+    assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
+});
+
+test('assistant upload shares locks until canceled uploader termination and never restarts Serial Monitor', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    let entered!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    let aborted!: () => void;
+    const stopping = new Promise<void>(resolve => { aborted = resolve; });
+    let release!: () => void;
+    const stopped = new Promise<void>(resolve => { release = resolve; });
+    let starts = 0;
+    f.onStartMonitor(async () => { starts++; return {}; });
+    f.onProcess(async (args, options) => {
+        if (args[0] === 'board') { return libraryProcessResult(serialDiscovery); }
+        assert.equal(args[0], 'upload');
+        entered();
+        await new Promise<void>(resolve => options.signal!.addEventListener('abort', () => { aborted(); resolve(); }, { once: true }));
+        await stopped;
+        return libraryProcessResult(null, { canceled: true, exitCode: null, stdout: '', stderr: '' });
+    });
+    const pending = f.assistantUpload();
+    await writing;
+    assert.equal((await f.compile()).status, 'busy');
+    assert.equal((await f.assistantUpload()).status, 'busy');
+    await assert.rejects(f.install(), { code: 'BUSY' });
+    await assert.rejects(f.capture(), { code: 'BUSY' });
+    await f.cli.upload();
+    for (const args of [['core', 'install', 'arduino:avr'], ['lib', 'install', 'Other@1.0.0'], ['config', 'set', 'directories.user', 'elsewhere']]) {
+        await assert.rejects(f.cli.runArduinoCommand(() => args, 'Operation failed', { caching: 1, ttl: 0 }), { code: 'BUSY' });
+    }
+    f.cancelUi();
+    await stopping;
+    assert.equal(f.cli.compileOrUploadRunning, true, 'lock remains held until uploader process termination');
+    release();
+    const result = await pending;
+    assert.equal(result.status, 'canceled');
+    assert.match(result.notes.join(' '), /partially or fully written.*not retried/);
+    assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
+    assert.equal(starts, 0);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('existing manual package operations block assistant upload until completion', async t => {
+    const f = uploadHost(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    let release!: () => void;
+    const finished = new Promise<void>(resolve => { release = resolve; });
+    f.onProcess(async args => {
+        if (args[0] === 'lib') { await finished; return libraryProcessResult(null, { output: 'installed' }); }
+        return libraryProcessResult(args[0] === 'board' ? serialDiscovery : null);
+    });
+    const manual = f.cli.runArduinoCommand(() => ['lib', 'install', 'Other@1.0.0'], 'Install failed', { caching: 1, ttl: 0 });
+    assert.equal((await f.assistantUpload()).status, 'busy');
+    assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 0);
+    release();
+    await manual;
+    assert.equal((await f.assistantUpload()).status, 'success');
+});
 
 test('assistant capture verifies the physical port, waits for Serial Monitor, and leaves build and Home selections unchanged', async t => {
     const f = host(t);

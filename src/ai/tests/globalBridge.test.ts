@@ -149,7 +149,7 @@ test('global packaged bridge lists and routes changing connected sketches withou
     const f = await fixture(t);
     const tools = await f.request('tools/list');
     assert.deepEqual(tools.result.tools.map((tool: any) => tool.name).sort(),
-        ['capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'search_libraries']);
+        ['capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'search_libraries', 'upload_sketch']);
     assertSketches(await f.list(), []);
     assertSketches(await f.request('tools/call', { name: 'list_connected_sketches' }), []);
 
@@ -292,6 +292,27 @@ test('global packaged installation stays on its sketch and never replays after s
     assert.deepEqual(retried.result.structuredContent.input, { sketchPath: f.alpha, ...args });
     assert.deepEqual(alpha.calls, ['install_library']);
     assert.deepEqual(replacement.calls, ['install_library']);
+    assert.deepEqual(beta.calls, ['get_project_context']);
+});
+
+test('global packaged upload aborts with its session without replaying firmware writes in a replacement session', { timeout: 25000 }, async t => {
+    const f = await fixture(t);
+    const alpha = await f.connect(f.alpha, 'uploading-alpha', 'upload_sketch');
+    const beta = await f.connect(f.beta, 'beta');
+    const args = { port: 'COM7', profile: 'release' };
+    const pending = f.call(f.alpha, 'upload_sketch', args);
+    await bounded(alpha.started, 'Upload never reached its selected window');
+    assert.equal((await f.call(f.beta)).result.structuredContent.session, 'beta');
+    const replacement = await f.connect(f.alpha, 'replacement-alpha');
+    await alpha.server.dispose();
+    await bounded(alpha.aborted, 'Session loss did not abort upload');
+    assertToolError(await pending, 'SESSION_UNAVAILABLE');
+    assert.deepEqual(replacement.calls, [], 'An interrupted upload must not be replayed in another session.');
+    const freshRequest = await f.call(f.alpha, 'upload_sketch', args);
+    assert.equal(freshRequest.result.structuredContent.session, 'replacement-alpha');
+    assert.deepEqual(freshRequest.result.structuredContent.input, { sketchPath: f.alpha, ...args });
+    assert.deepEqual(alpha.calls, ['upload_sketch']);
+    assert.deepEqual(replacement.calls, ['upload_sketch']);
     assert.deepEqual(beta.calls, ['get_project_context']);
 });
 

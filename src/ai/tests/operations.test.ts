@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest } from '../contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, UploadRequest, UploadResult } from '../contracts';
 import { AiOperationDependencies, createAiOperationHandler } from '../operations';
 import { collectSensitiveValues, redactForAssistant, redactText } from '../redaction';
 import type { BacktraceDecodeResult } from '../backtrace';
@@ -33,6 +33,7 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         decode: async () => { throw new Error('Unexpected decoder invocation.'); },
         install: async () => { throw new Error('Unexpected library installation.'); },
         capture: async () => { throw new Error('Unexpected serial capture.'); },
+        upload: async () => { throw new Error('Unexpected firmware upload.'); },
         discover: async () => ({ boards: [], password: 'hidden' }),
         query: async () => ({ installed_libraries: [] }),
         invalidateBuild: () => { invalidated++; }, ...overrides,
@@ -607,6 +608,177 @@ test('serial capture retains received observations when completion detects lost 
         assert.equal(result.durationMs, 1000);
         assert.match(result.notes.at(-1)!, /does not establish which sketch or firmware/);
         assert.equal(f.invalidated(), 0);
+    }
+});
+
+function uploaded(target: ProjectInspection, request: UploadRequest): UploadResult {
+    return {
+        schemaVersion: 1, operationId: 'upload-1', status: 'success',
+        target: { sketchPath: target.sketchPath, ...(target.resolvedProfile ? { profile: target.resolvedProfile } : {}),
+            fqbn: target.fqbn!, port: request.port, protocol: 'serial', buildPath: target.buildPath },
+        build: { id: 'a'.repeat(64), compiledAt: '2026-01-01T00:00:00.000Z',
+            artifacts: [{ name: 'sketch.ino.hex', size: 100, sha256: 'b'.repeat(64) }] },
+        exitCode: 0, stdout: 'uploaded private password', stderr: '', truncated: false,
+        durationMs: 100, cliVersion: 'test', notes: ['private password'],
+    };
+}
+
+const uploadInput = { sketchPath: '/sketch', port: 'COM7' };
+
+test('upload routes explicit target and profile without compiling and redacts retained build evidence', async () => {
+    let uploads = 0;
+    const f = fixture({ upload: async (target, request, _signal, progress, assertCurrent) => {
+        uploads++;
+        assert.equal(target.resolvedProfile, 'release');
+        assert.deepEqual(request, { port: 'COM7' });
+        assertCurrent();
+        progress({ message: 'Uploading the verified build.' });
+        return uploaded(target, request);
+    } });
+    f.target.resolvedProfile = 'release';
+    f.target.port = 'COM3';
+    const inspections: unknown[] = [], messages: string[] = [];
+    f.dependencies.inspect = input => { inspections.push(input); return f.target; };
+    const result = await f.handler('upload_sketch', { ...uploadInput, profile: 'release' }, new AbortController().signal,
+        value => messages.push(value.message)) as UploadResult;
+    assert.equal(result.status, 'success');
+    assert.equal(result.target.profile, 'release');
+    assert.equal(result.target.port, 'COM7');
+    assert.equal(f.target.port, 'COM3', 'Explicit upload targeting never rewrites saved selection.');
+    assert.equal(result.build?.id, 'a'.repeat(64));
+    assert.equal(result.stdout, 'uploaded <redacted>');
+    assert.deepEqual(result.notes, ['<redacted>']);
+    assert.ok(inspections.every(input => JSON.stringify(input) === JSON.stringify({ sketchPath: '/sketch', profile: 'release' })));
+    assert.ok(messages.includes('Uploading the verified build.'));
+    assert.equal(uploads, 1);
+    assert.equal(f.compiles(), 0);
+    assert.equal(f.invalidated(), 0);
+});
+
+test('upload retains bounded valid UTF-8 transcript tails after redaction expands short credentials', async () => {
+    const f = fixture({ upload: async (target, request) => ({ ...uploaded(target, request),
+        stdout: 'x'.repeat(65520) + 'final upload\n', stderr: 'x\u00e9'.repeat(21840) + '\u00e9\n' }) });
+    f.target.compileArgs = ['--build-property', 'build.extra_flags=-DWIFI_PASSWORD="x"'];
+    const result = await f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}) as UploadResult;
+    assert.equal(result.truncated, true);
+    assert.ok(Buffer.byteLength(result.stdout) <= 64 * 1024);
+    assert.ok(Buffer.byteLength(result.stderr) <= 64 * 1024);
+    assert.ok(result.stdout.endsWith('final upload\n'));
+    assert.ok(result.stderr.endsWith('\u00e9\n'));
+    assert.doesNotMatch(result.stdout + result.stderr, /x|\uFFFD/);
+});
+
+test('upload rejects invalid targets, unsaved source, lost trust, readiness and pre-cancellation', async () => {
+    for (const [overrides, expected] of [
+        [{ isTrusted: () => false }, 'WORKSPACE_UNTRUSTED'], [{ isReady: () => false }, 'CLI_NOT_READY'],
+        [{ hasUnsavedSketchDocuments: () => true }, 'UNSAVED_DOCUMENTS'],
+    ] as [Partial<AiOperationDependencies>, string][]) {
+        const f = fixture({ ...overrides, upload: async () => assert.fail('Preflight must reject before flashing.') });
+        await assert.rejects(f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}), code(expected));
+    }
+    const f = fixture();
+    f.target.canCompile = false;
+    await assert.rejects(f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}), code('INVALID_TARGET'));
+    f.target.canCompile = true; f.target.fqbn = undefined;
+    await assert.rejects(f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}), code('INVALID_TARGET'));
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(f.handler('upload_sketch', uploadInput, controller.signal, () => {}), code('CANCELED'));
+});
+
+test('upload rejects omitted or unsafe ports and unsupported options before reaching the uploader', async () => {
+    const f = fixture({ upload: async () => assert.fail('Invalid upload requests must not reach hardware.') });
+    for (const override of [
+        ...[undefined, null, 7, '', 'COM0', ' COM7', 'COM7\n', '/dev/serial/../ttyUSB0', '192.168.1.2', '--port'].map(port => ({ port })),
+        { clean: true }, { inputFile: '/tmp/firmware.bin' }, { buildPath: '/tmp' }, { args: ['--erase'] },
+        { executable: 'shell' }, { programmer: 'usbasp' }, { protocol: 'network' }, { reset: true },
+    ]) {
+        await assert.rejects(f.handler('upload_sketch', { ...uploadInput, ...override } as AiToolInput,
+            new AbortController().signal, () => {}), code('INVALID_ARGUMENTS'));
+    }
+});
+
+test('upload holds the operation lock through cancellation and retains completed write evidence', async () => {
+    let finish!: () => void;
+    const controller = new AbortController();
+    const f = fixture({ upload: async (target, request) => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        return uploaded(target, request);
+    } });
+    const pending = f.handler('upload_sketch', uploadInput, controller.signal, () => {});
+    await assert.rejects(call(f), code('BUSY'));
+    await assert.rejects(call(f, 'list_ports'), code('BUSY'));
+    await assert.rejects(f.handler('capture_serial_output', serialInput, new AbortController().signal, () => {}), code('BUSY'));
+    await assert.rejects(f.handler('install_library', installationInput, new AbortController().signal, () => {}), code('BUSY'));
+    await assert.rejects(f.handler('decode_esp32_backtrace', { sketchPath: '/sketch', log: 'PC: 0x40001234' }, new AbortController().signal, () => {}), code('BUSY'));
+    await assert.rejects(f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}), code('BUSY'));
+    await call(f, 'get_project_context');
+    controller.abort(); finish();
+    const result = await pending as UploadResult;
+    assert.equal(result.status, 'canceled');
+    assert.equal(result.error?.code, 'CANCELED');
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.build?.id, 'a'.repeat(64), 'Completed writes and their build identity remain observable.');
+    assert.ok(result.notes.some(note => /may already have been programmed/.test(note)));
+    assert.equal(f.invalidated(), 0, 'Cancellation does not destroy the verified build.');
+    f.dependencies.upload = async () => { throw new AiBridgeError('STALE_BUILD', 'Compile again.'); };
+    await assert.rejects(f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}), code('STALE_BUILD'));
+    assert.equal((await call(f) as AiOperationResult).status, 'success', 'Failures release the operation lock.');
+});
+
+test('upload guard detects changes across asynchronous preflight before device mutation', async () => {
+    for (const change of ['source', 'profile', 'toolchain', 'active', 'trust', 'dirty', 'readiness', 'cancellation']) {
+        let revision = 0, trusted = true, dirty = false, ready = true, version = 'initial', active = '/sketch', mutations = 0;
+        const controller = new AbortController();
+        const f = fixture({ revision: () => revision, isTrusted: () => trusted, hasUnsavedSketchDocuments: () => dirty,
+            cliInfo: () => ({ executable: '/tools/cli', version }), activeSketchPath: () => active, isReady: () => ready });
+        f.dependencies.inspect = () => ({ ...f.target });
+        f.dependencies.upload = async (target, request, _signal, _progress, assertCurrent) => {
+            await Promise.resolve();
+            if (change === 'source') { revision++; }
+            if (change === 'profile') { f.target.fingerprint = 'changed'; }
+            if (change === 'toolchain') { version = 'changed'; }
+            if (change === 'active') { active = '/other-sketch'; }
+            if (change === 'trust') { trusted = false; }
+            if (change === 'dirty') { dirty = true; }
+            if (change === 'readiness') { ready = false; }
+            if (change === 'cancellation') { controller.abort(); }
+            assertCurrent(); mutations++;
+            return uploaded(target, request);
+        };
+        const expected = change === 'trust' ? 'WORKSPACE_UNTRUSTED' : change === 'dirty' ? 'UNSAVED_DOCUMENTS'
+            : change === 'readiness' ? 'CLI_NOT_READY' : change === 'cancellation' ? 'CANCELED' : 'STALE_INPUT';
+        await assert.rejects(f.handler('upload_sketch', uploadInput, controller.signal, () => {}), code(expected));
+        assert.equal(mutations, 0);
+    }
+});
+
+test('upload completion preserves build and process evidence if the source changes', async () => {
+    let revision = 0;
+    const f = fixture({ revision: () => revision, upload: async (target, request) => {
+        revision++;
+        return uploaded(target, request);
+    } });
+    const result = await f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}) as UploadResult;
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'STALE_INPUT');
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.build?.artifacts[0].sha256, 'b'.repeat(64));
+    assert.match(result.stdout, /uploaded/);
+});
+
+test('upload waits for existing compilation or serial capture instead of racing it', async () => {
+    for (const operation of ['compile_sketch', 'capture_serial_output'] as const) {
+        let finish!: () => void;
+        const f = fixture();
+        const compile = f.dependencies.compile;
+        f.dependencies.compile = async (...args) => { await new Promise<void>(resolve => { finish = resolve; }); return compile(...args); };
+        f.dependencies.capture = async (_target, request) => {
+            await new Promise<void>(resolve => { finish = resolve; }); return captured(request);
+        };
+        const pending = f.handler(operation, operation === 'compile_sketch' ? { sketchPath: '/sketch' } : serialInput,
+            new AbortController().signal, () => {});
+        await assert.rejects(f.handler('upload_sketch', uploadInput, new AbortController().signal, () => {}), code('BUSY'));
+        finish(); await pending;
     }
 });
 

@@ -10,14 +10,15 @@ import { ArduinoDebugInfo, createCortexDebugConfiguration, findCortexDebugConfig
 import type { CliOutputView } from "./cliOutputView";
 import { randomUUID } from 'node:crypto';
 import { runProcess } from './ai/processRunner';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest } from './ai/contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type UploadRequest, type UploadResult } from './ai/contracts';
 import { collectSensitiveValues, redactText } from './ai/redaction';
 import { CompileOutputCollector, unavailableCompileOutput } from './ai/compileOutput';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts, type CompileArtifactSnapshot } from './ai/compileArtifacts';
 import { createBacktraceBuildRecord, decodeEsp32Backtrace, type BacktraceBuildRecord, type BacktraceDecodeResult } from './ai/backtrace';
 import { installLibraryForTarget, type LibraryInstallationResult } from './ai/libraryInstallation';
 import { captureSerialOutput, type SerialCaptureResult } from './ai/serialCapture';
-import { validateSerialCapture } from './ai/toolInputs';
+import { validateSerialCapture, validateUploadRequest } from './ai/toolInputs';
+import { createUploadBuildRecord, requireMatchingUploadBuild, snapshotUploadSourceHash, type UploadBuildRecord } from './ai/uploadArtifacts';
 
 const CPP_PROPERTIES: string = "c_cpp_properties.json";
 
@@ -44,6 +45,7 @@ export class ArduinoCLI {
 	public compileOrUploadRunning: boolean = false;
 	private assistantLibraryInstallRunning = false;
 	private assistantSerialCaptureRunning = false;
+	private assistantUploadRunning = false;
 	private packageOperations = 0;
 	private serialMonitorAPI: SerialMonitorApi | undefined = undefined;
 	private readonly serialMonitorReady: Promise<void>;
@@ -591,6 +593,182 @@ export class ArduinoCLI {
 		}
 	}
 
+	/** Upload only the verified current assistant build to an explicit local serial port. */
+	public async uploadForAssistant(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult> {
+		const validated = validateUploadRequest(request.port);
+		const startedAt = Date.now();
+		const executable = this.arduinoCLIPath;
+		const cliVersion = this.cliStatus.VersionString || null;
+		const sensitiveValues = collectSensitiveValues(target.compileArgs);
+		const result: UploadResult = {
+			schemaVersion: 1, operationId: randomUUID(), status: 'invalid',
+			target: { sketchPath: target.sketchPath, ...(target.resolvedProfile ? { profile: target.resolvedProfile } : {}),
+				fqbn: target.fqbn ?? '', port: validated.port, protocol: 'serial', buildPath: target.buildPath },
+			build: null, exitCode: null, stdout: '', stderr: '', truncated: false, durationMs: 0, cliVersion,
+			notes: ['Upload results identify the submitted build; they do not prove which firmware is currently running on the device.']
+		};
+		const fail = (status: UploadResult['status'], code: string, message: string): UploadResult => ({
+			...result, status, durationMs: Date.now() - startedAt, error: { code, message: redactText(message, sensitiveValues) }
+		});
+		if (!workspace.isTrusted) { return fail('invalid', 'WORKSPACE_UNTRUSTED', 'Trust this workspace before uploading.'); }
+		if (signal.aborted) { return fail('canceled', 'CANCELED', 'Upload was canceled.'); }
+		if (!executable) { return fail('invalid', 'CLI_NOT_READY', 'Arduino CLI is not ready.'); }
+		if (!target.canCompile || !this.isAssistantCompilePlan(target)) { return fail('invalid', 'INVALID_TARGET', 'Request fresh project context and compile the requested target before uploading.'); }
+		if (target.programmer || (target.protocol && target.protocol !== 'serial')) {
+			return fail('invalid', 'UNSUPPORTED_UPLOAD_TARGET', 'Assistant uploads support ordinary local serial uploads only. Programmer and network uploads are not supported.');
+		}
+		if (this.compileOrUploadRunning || this.packageOperations > 0) { return fail('busy', 'BUSY', 'Another Arduino operation is running in this window.'); }
+		this.compileOrUploadRunning = true;
+		this.assistantUploadRunning = true;
+		const controller = new AbortController();
+		const abort = () => controller.abort();
+		signal.addEventListener('abort', abort, { once: true });
+		let stoppedError: AiBridgeError | undefined;
+		let monitorStopRequested = false;
+		let monitorStopped = false;
+		let uploadStarted = false;
+		let contextTimer: ReturnType<typeof setInterval> | undefined;
+		const stop = (error: AiBridgeError) => { stoppedError ??= error; controller.abort(); };
+		const preparationTimer = setTimeout(() => stop(new AiBridgeError('UPLOAD_PREPARATION_TIMEOUT', 'Build validation, port discovery or Serial Monitor coordination timed out.')), 30000);
+		const deadline = setTimeout(() => stop(new AiBridgeError('UPLOAD_TIMEOUT', 'Upload exceeded its ten-minute time limit.')), 600000);
+		const guard = () => {
+			if (stoppedError) { throw stoppedError; }
+			if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed during upload.'); }
+			if (controller.signal.aborted) { throw new AiBridgeError('CANCELED', 'Upload was canceled.'); }
+			if (executable !== this.arduinoCLIPath || cliVersion !== (this.cliStatus.VersionString || null)) {
+				throw new AiBridgeError('STALE_INPUT', 'The Arduino CLI changed during upload.');
+			}
+			if (workspace.textDocuments.some(document => {
+				const relative = path.relative(target.sketchPath, document.uri.fsPath);
+				return document.isDirty && document.uri.scheme === 'file' && relative !== '..'
+					&& !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+			})) { throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch documents and compile again before uploading.'); }
+			assertCurrent();
+		};
+		const abortable = <T>(operation: Promise<T>): Promise<T> => new Promise((resolve, reject) => {
+			const canceled = () => reject(stoppedError ?? new AiBridgeError('CANCELED', 'Upload was canceled.'));
+			controller.signal.addEventListener('abort', canceled, { once: true });
+			operation.then(value => { controller.signal.removeEventListener('abort', canceled); resolve(value); },
+				error => { controller.signal.removeEventListener('abort', canceled); reject(error); });
+			if (controller.signal.aborted) { controller.signal.removeEventListener('abort', canceled); canceled(); }
+		});
+		const title = redactText(`Uploading ${target.sketchName}${target.resolvedProfile ? ` (${target.resolvedProfile})` : ''} on ${validated.port} for assistant`, sensitiveValues);
+		try {
+			guard();
+			contextTimer = setInterval(() => {
+				try { guard(); } catch (error) {
+					stop(error instanceof AiBridgeError ? error : new AiBridgeError('CONTEXT_CHANGED', 'The upload context changed.'));
+				}
+			}, 250);
+			await window.withProgress({ location: ProgressLocation.Notification, title, cancellable: true }, async (_progress, token) => {
+				const cancellation = token.onCancellationRequested(abort);
+				try {
+					if (signal.aborted || token.isCancellationRequested) { controller.abort(); }
+					guard();
+					progress({ message: 'Verifying the current build and firmware files...' });
+					const build = await requireMatchingUploadBuild(target, { executable, cliVersion }, controller.signal);
+					guard();
+					result.build = { id: build.buildId, compiledAt: build.compiledAt,
+						artifacts: build.record.artifacts.map(file => ({ name: file.name, size: file.sizeBytes, sha256: file.sha256 })) };
+					progress({ message: 'Checking the requested upload port...' });
+					const discovered = await this.runAssistantDiscovery(['board', 'list', '--json'], controller.signal);
+					guard();
+					const ports = (discovered as { detected_ports?: { port?: { address?: string; protocol?: string } }[] })?.detected_ports;
+					if (!Array.isArray(ports)) { throw new AiBridgeError('INVALID_CLI_OUTPUT', 'Port discovery did not return a serial port list.'); }
+					const detectedPort = ports.find(entry => entry?.port?.protocol === 'serial' && typeof entry.port.address === 'string' &&
+						(/^COM\d+$/i.test(validated.port) ? entry.port.address.toUpperCase() === validated.port.toUpperCase() : entry.port.address === validated.port))?.port?.address;
+					if (!detectedPort) { throw new AiBridgeError('SERIAL_PORT_NOT_FOUND', 'The requested serial port is not connected. List ports again before uploading.'); }
+					result.target.port = detectedPort;
+					await abortable(this.serialMonitorReady);
+					guard();
+					if (this.serialMonitorAPI) {
+						monitorStopRequested = true;
+						try { monitorStopped = await abortable(this.serialMonitorAPI.stopMonitoringPort(detectedPort)); }
+						catch (error) {
+							guard();
+							throw new AiBridgeError('SERIAL_MONITOR_BUSY', `Could not stop Serial Monitor on the requested port: ${error instanceof Error ? error.message : String(error)}`);
+						}
+					}
+					await abortable(compileOutputView?.prepare(title, false) ?? Promise.resolve());
+					guard();
+					// Recheck after asynchronous port/UI preparation, before invoking the uploader.
+					const verified = await requireMatchingUploadBuild(target, { executable, cliVersion }, controller.signal);
+					if (verified.markerHash !== build.markerHash || verified.buildId !== build.buildId) {
+						throw new AiBridgeError('STALE_BUILD', 'The build changed while preparing the upload. Compile again before uploading.');
+					}
+					guard();
+					clearTimeout(preparationTimer);
+					const args = ['upload', ...(target.resolvedProfile ? ['--profile', target.resolvedProfile] : ['--fqbn', target.fqbn!]),
+						'--port', detectedPort, '--protocol', 'serial', '--input-dir', target.buildPath, '--no-color', target.sketchPath];
+					compileOutputView?.showCommand(executable, args.map(arg => redactText(arg, sensitiveValues)));
+					compileOutputView?.setStatus('info', 'Uploading the verified build...');
+					uploadStatusBarItem.text = uploadStatusBarExecuting;
+					progress({ message: `Uploading the verified build on ${detectedPort}...` });
+					let displayedBytes = 0;
+					let displayTruncated = false;
+					let lastProgress = 0;
+					const append = (text: string) => {
+						const bytes = Buffer.from(text, 'utf8');
+						const remaining = Math.max(0, 128 * 1024 - displayedBytes);
+						if (remaining > 0) {
+							const visible = bytes.subarray(0, remaining).toString('utf8');
+							displayedBytes += Math.min(bytes.length, remaining);
+							this.arduinoCLIChannel.append(visible);
+							compileOutputView?.append(visible);
+						}
+						if (bytes.length > remaining && !displayTruncated) {
+							displayTruncated = true;
+							compileOutputView?.appendInfo('\nUpload display limit reached. The result retains the final output tail.\n');
+						}
+						if (Date.now() - lastProgress >= 250) {
+							lastProgress = Date.now();
+							progress({ message: text.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 240) });
+						}
+					};
+					guard();
+					uploadStarted = true;
+					const processResult = await runProcess(executable, args, { cwd: target.sketchPath, signal: controller.signal,
+						sensitiveValues, maxOutputBytes: 64 * 1024, onStdout: append, onStderr: append });
+					Object.assign(result, { exitCode: processResult.exitCode, stdout: processResult.stdout, stderr: processResult.stderr, truncated: processResult.truncated });
+					guard();
+					if (processResult.canceled) { throw new AiBridgeError('CANCELED', 'Upload was canceled.'); }
+					if (processResult.error || processResult.exitCode !== 0) {
+						throw new AiBridgeError(processResult.error?.code ?? 'CLI_FAILED', processResult.error?.message ?? `Arduino CLI exited with code ${processResult.exitCode}. See stderr and Arduino CLI Output.`);
+					}
+					const after = await requireMatchingUploadBuild(target, { executable, cliVersion }, controller.signal);
+					if (after.markerHash !== build.markerHash || after.buildId !== build.buildId) {
+						throw new AiBridgeError('STALE_BUILD', 'The build changed during upload. Its result cannot be matched to the submitted build.');
+					}
+					guard();
+					result.status = 'success';
+					compileOutputView?.setStatus('success', 'Assistant upload completed successfully.');
+					progress({ message: 'Assistant upload completed successfully.' });
+				} finally { cancellation.dispose(); }
+			});
+		} catch (error) {
+			const issue = stoppedError ?? error;
+			const code = issue instanceof AiBridgeError ? issue.code : 'UPLOAD_FAILED';
+			result.status = code === 'CANCELED' ? 'canceled' : 'failed';
+			result.error = { code, message: redactText(issue instanceof Error ? issue.message : String(issue), sensitiveValues) };
+			if (uploadStarted) { result.notes.push('Firmware may have been partially or fully written. The upload was not retried; inspect the board before requesting another upload.'); }
+			compileOutputView?.setStatus(result.status === 'canceled' ? 'canceled' : 'failure', result.error.message);
+		} finally {
+			clearTimeout(preparationTimer);
+			clearTimeout(deadline);
+			if (contextTimer) { clearInterval(contextTimer); }
+			signal.removeEventListener('abort', abort);
+			if (monitorStopped) { result.notes.push('Serial Monitor was stopped on this port and remains stopped. Reopen it manually when needed.'); }
+			else if (monitorStopRequested && result.status !== 'success') { result.notes.push('Serial Monitor may have been stopped on this port. Reopen it manually when needed.'); }
+			uploadStatusBarItem.text = uploadStatusBarNotExecuting;
+			this.assistantUploadRunning = false;
+			this.compileOrUploadRunning = false;
+			result.durationMs = Date.now() - startedAt;
+			// Do not invoke the legacy state renderer: it can persist a different profile selection.
+		}
+		return result;
+	}
+
 	public async installLibraryForAssistant(target: ProjectInspection, library: string, version: string, signal: AbortSignal,
 		progress: (value: OperationProgress) => void, assertCurrent: () => void, onInventory: (value: unknown, outdated?: unknown) => void): Promise<LibraryInstallationResult> {
 		if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Trust this workspace before installing libraries.'); }
@@ -767,6 +945,7 @@ export class ArduinoCLI {
 		const title = redactText(`Compiling ${target.sketchName}${target.resolvedProfile ? ` (profile ${target.resolvedProfile})` : ` (${target.fqbn})`} for assistant`, sensitiveValues);
 		const output = new CompileOutputCollector(target.sketchPath);
 		let artifactSnapshot: CompileArtifactSnapshot | undefined;
+		let uploadSourceHash: string | undefined;
 		let processResult: Awaited<ReturnType<typeof runProcess>> | undefined;
 		try {
 			this.writeAssistantBuildResult(target, false);
@@ -784,6 +963,7 @@ export class ArduinoCLI {
 						// Recheck trust at the execution boundary after the asynchronous UI setup.
 						if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed before compilation.'); }
 						artifactSnapshot = await snapshotCompileArtifacts(target);
+						uploadSourceHash = await snapshotUploadSourceHash(target, controller.signal);
 						if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed before compilation.'); }
 						let displayedBytes = 0;
 						let displayTruncated = false;
@@ -817,7 +997,12 @@ export class ArduinoCLI {
 				? await collectCompileArtifacts(target, artifactSnapshot)
 				: unavailableCompileArtifacts('Artifacts are only reported after successful compilation.');
 			const backtrace = status === 'success' ? await createBacktraceBuildRecord(target) : undefined;
-			this.writeAssistantBuildResult(target, status === 'success', backtrace);
+			const upload = status === 'success' && uploadSourceHash !== undefined
+				? await createUploadBuildRecord(target, { executable: this.arduinoCLIPath, cliVersion }, controller.signal, uploadSourceHash) : undefined;
+			if (status === 'success' && !upload) {
+				artifacts.notes.push('Upload verification is unavailable for this build. Assistant upload requires bounded, unchanged sketch sources and a supported firmware image.');
+			}
+			this.writeAssistantBuildResult(target, status === 'success', backtrace, upload);
 			const message = status === 'success' ? 'Assistant compilation completed successfully.' : status === 'canceled' ? 'Assistant compilation canceled.' : 'Assistant compilation failed.';
 			compileOutputView?.setStatus(status === 'success' ? 'success' : status === 'canceled' ? 'canceled' : 'failure', message);
 			compileOutputView?.appendInfo(`${message}\n`);
@@ -892,7 +1077,7 @@ export class ArduinoCLI {
 			&& JSON.stringify(currentProfile ? arduinoYaml.getProfileBuildProperties(currentProfile) : []) === JSON.stringify(target.buildProperties);
 	}
 
-	private writeAssistantBuildResult(target: ProjectInspection, result: boolean, backtrace?: BacktraceBuildRecord): void {
+	private writeAssistantBuildResult(target: ProjectInspection, result: boolean, backtrace?: BacktraceBuildRecord, upload?: UploadBuildRecord): void {
 		// Re-inspect existing ancestors at write time; never follow a marker symlink.
 		const root = fs.realpathSync.native(target.sketchPath);
 		let ancestor = path.resolve(target.buildPath);
@@ -914,7 +1099,7 @@ export class ArduinoCLI {
 		fs.mkdirSync(buildPath, { recursive: true });
 		const temporary = path.join(buildPath, `.compile-result-${randomUUID()}.tmp`);
 		try {
-			fs.writeFileSync(temporary, JSON.stringify({ result, fingerprint: target.fingerprint, completedAt: new Date().toISOString(), ...(result && backtrace ? { backtrace } : {}) }, null, 2), { encoding: 'utf8', flag: 'wx' });
+			fs.writeFileSync(temporary, JSON.stringify({ result, fingerprint: target.fingerprint, completedAt: new Date().toISOString(), ...(result && backtrace ? { backtrace } : {}), ...(result && upload ? { upload } : {}) }, null, 2), { encoding: 'utf8', flag: 'wx' });
 			fs.renameSync(temporary, path.join(buildPath, COMPILE_RESULT_FILE));
 		} finally { if (fs.existsSync(temporary)) { fs.unlinkSync(temporary); } }
 	}
@@ -1522,9 +1707,9 @@ export class ArduinoCLI {
 			}
 			packageOperation = ['lib', 'core'].includes(args[0]) && ['install', 'uninstall', 'upgrade', 'update-index'].includes(args[1])
 				|| args[0] === 'config' && ['set', 'add', 'delete', 'remove', 'init'].includes(args[1]);
-			if (packageOperation && (this.assistantLibraryInstallRunning || this.assistantSerialCaptureRunning)) {
+			if (packageOperation && (this.assistantLibraryInstallRunning || this.assistantSerialCaptureRunning || this.assistantUploadRunning)) {
 				packageOperation = false;
-				throw new AiBridgeError('BUSY', 'An assistant library installation or serial capture is running in this window.');
+				throw new AiBridgeError('BUSY', 'An assistant upload, library installation or serial capture is running in this window.');
 			}
 			if (packageOperation) { this.packageOperations++; }
 			if (coloredOutputView) {
