@@ -1,6 +1,6 @@
 # MCP expansion TODO
 
-Track the seven planned additions to the Arduino Maker Workshop AI bridge.
+Track the planned additions to the Arduino Maker Workshop AI bridge.
 Complete each step with tests, user documentation, and a separate commit.
 
 ## Progress
@@ -11,7 +11,17 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 4. ESP32 crash decoding (completed)
 - [x] 5. Library installation (completed)
 - [ ] 6. Firmware upload
-- [ ] 7. Serial capture
+- [ ] 7. Serial capture (implemented and committed; hardware validation pending)
+- [ ] 8. Reproducible build profile creation
+- [ ] 9. Board-platform discovery and installation
+- [ ] 10. Serial command and response
+- [ ] 11. Read installed examples
+- [ ] 12. Per-request compile verbosity
+
+Finish firmware upload and serial capture hardware validation first, then prioritize
+profile creation and board-platform setup. Per-request compile verbosity is a smaller
+improvement that can be implemented earlier. Serial command and response builds on
+validated upload and capture workflows. New tool names below are proposed until implemented.
 
 ## Requirements for every step
 
@@ -112,6 +122,86 @@ Suggested commit: `Add MCP firmware upload`
 - [x] Run automated capture limit, input validation, port coordination, and lifecycle tests (386 AI tests, typecheck, lint, and extension build pass).
 - [ ] Verify the capture and output-limit prompts with a physical board in an AI client; check cancellation, client disconnect, device removal, and Serial Monitor reuse after capture.
 - [x] Update `AI_ASSISTANTS.md` with capture behavior and limitations.
-- [ ] Commit this step.
+- [x] Commit this step (`4987e72`).
 
 Suggested commit: `Add bounded MCP serial capture`
+
+## 8. Reproducible build profile creation
+
+Let an assistant save a working board configuration and its resolved dependency
+versions as a named profile that can be shared and rebuilt.
+
+- [ ] Add `create_build_profile` with explicit sketch, source profile where applicable, and new destination profile name.
+- [ ] Reuse the CLI `--dump-profile` workflow through a shared service; produce the profile from a successful current compilation with unchanged inputs, rather than the installed-package inventory.
+- [ ] Validate the generated board options and dependency versions; report incomplete version evidence and local dependencies instead of inventing pins or claiming unsupported reproducibility.
+- [ ] Preserve unrelated YAML, existing profiles, default profile, and the selection in Home. Reject existing destination names and unsaved or concurrently changed configuration; do not implicitly copy UI port or programmer settings.
+- [ ] Return the created profile, configuration path, and dependency summary; refresh the profiles UI.
+- [ ] Run automated tests for standard and profile builds, exact dependency versions, incomplete metadata, failed or canceled builds, duplicate names, and configuration changes during creation.
+- [ ] Update `AI_ASSISTANTS.md` with a profile creation prompt, the destination name to replace, prerequisites, expected results, and limitations.
+- [ ] Verify the creation prompt in an AI client, inspect the generated YAML and unchanged selections, and successfully compile the new profile.
+- [ ] Commit this step.
+
+Suggested commit: `Add MCP build profile creation`
+
+## 9. Board-platform discovery and installation
+
+Let an assistant find and install missing board packages, complementing indexed
+library installation and enabling board details and examples.
+
+- [ ] Add `search_platforms` with bounded results containing exact platform identifiers and available versions from configured package indexes.
+- [ ] Add `install_platform` with explicit sketch, profile where applicable, indexed platform identifier, and exact version. Initially use configured indexes only; do not accept arbitrary URLs, paths, or CLI options.
+- [ ] Respect selected profile declarations and pinned versions; distinguish shared platform installations from isolated profile caches and leave profile declarations and board selections unchanged.
+- [ ] Reuse core discovery/installation services with assistant validation, progress, cancellation, and operation coordination. Report already-installed versions, failures, and observed partial changes; refresh board/core caches and manager inventory.
+- [ ] Run automated tests for bounded search, unavailable versions, missing indexes, repeat installation, profile conflicts, download failures, cancellation, concurrency, and cache refresh.
+- [ ] Update `AI_ASSISTANTS.md` with separate search and installation prompts, exact identifier/version substitutions, prerequisites, shared installation scope, and expected results.
+- [ ] Verify both tools in an AI client, including repeat installation and a profile conflict; check Board Manager refresh and board details/examples after installation.
+- [ ] Commit this step.
+
+Suggested commit: `Add MCP board-platform discovery and installation`
+
+## 10. Serial command and response
+
+Let an assistant query firmware that implements serial commands and collect a
+bounded response, enabling active diagnosis and later hardware self-tests.
+
+- [ ] Complete upload and capture hardware validation before implementing `serial_exchange`.
+- [ ] Establish reliable port-open/readiness reporting before sending commands; the current CLI capture transport does not provide a readiness event.
+- [ ] Add `serial_exchange` with explicit sketch, port, baud rate, command text, line ending, bounded startup/response timeouts, and input/output byte limits.
+- [ ] Send the requested command once; never replay it automatically after failure, cancellation, or reconnection. Coordinate port ownership with uploads and Serial Monitor and release resources on every exit path.
+- [ ] Return the response, timing, stop reason, truncation, and write outcome, distinguishing bytes handed to the transport from firmware acknowledgement. Report possible partial writes without claiming the command was processed.
+- [ ] Run automated tests for readiness failure, framing, partial writes, silent firmware, timeouts, output limits, cancellation, disconnect, device removal, concurrency, and no replay.
+- [ ] Update `AI_ASSISTANTS.md` with a command-and-response prompt, explicit port/baud/command substitutions, firmware prerequisites, expected results, and port-opening/reset limitations.
+- [ ] Verify the prompt on physical hardware with a known command protocol in an AI client; check timeout, cancellation, device removal, and port reuse without duplicated commands.
+- [ ] Commit this step.
+
+Suggested commit: `Add bounded MCP serial command exchange`
+
+## 11. Read installed examples
+
+Give assistants without local filesystem access the actual example code shipped
+with an installed library or board platform, beyond the paths from `list_examples`.
+
+- [ ] Add `read_example` for examples discovered by `list_examples`, with explicit sketch, profile where applicable, example identity, and bounded file/range selection.
+- [ ] Revalidate the discovered example against current installations; constrain reads to its canonical directory and reject arbitrary paths, traversal, and symlinks escaping that directory.
+- [ ] Return text with relative filenames, line numbers, library/platform provenance, and explicit truncation or continuation information. Bound file counts and bytes and report unsupported or binary files.
+- [ ] Keep reads free of project changes, copying, compilation, installation, and hardware access; apply the bridge's existing redaction rules.
+- [ ] Run automated tests for multi-file examples, duplicate names, removed or changed installations, traversal, escaping symlinks, binary/oversized files, range limits, and redaction.
+- [ ] Update `AI_ASSISTANTS.md` with a discover-then-read prompt, installed-example prerequisites, and expected source/provenance results.
+- [ ] Verify the prompt in an AI client for board and library examples; compare returned source with installed files and exercise bounded reads.
+- [ ] Commit this step.
+
+Suggested commit: `Expose installed example source through MCP`
+
+## 12. Per-request compile verbosity
+
+Let an assistant request dependency details for one compilation without requiring
+the user to change the VS Code Verbose Compile setting first.
+
+- [ ] Add an optional boolean `verbose` input to `compile_sketch`; when omitted, retain the current VS Code setting, and when supplied, apply it only to that request.
+- [ ] Preserve output limits, redaction, progress, cancellation, and build identity semantics; expose the effective verbosity and continue reporting missing or partial dependency details honestly.
+- [ ] Run automated tests for omitted/true/false values, invalid inputs, unchanged user settings, dependency reporting, and bounded verbose output.
+- [ ] Update `AI_ASSISTANTS.md` compilation prompts and prerequisites so assistants can request used-dependency details without a manual setting change.
+- [ ] Verify verbose and non-verbose requests in an AI client with the saved setting in the opposite state; compare dependency results with Arduino CLI Output and confirm the setting stays unchanged.
+- [ ] Commit this step.
+
+Suggested commit: `Allow per-request MCP compile verbosity`
