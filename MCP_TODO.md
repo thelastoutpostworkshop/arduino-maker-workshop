@@ -17,11 +17,14 @@ Complete each step with tests, user documentation, and a separate commit.
 - [ ] 10. Serial command and response
 - [ ] 11. Read installed examples
 - [ ] 12. Per-request compile verbosity
+- [ ] 13. End-to-end development loop validation
 
 Finish firmware upload and serial capture hardware validation first, then prioritize
 profile creation and board-platform setup. Per-request compile verbosity is a smaller
 improvement that can be implemented earlier. Serial command and response builds on
 validated upload and capture workflows. New tool names below are proposed until implemented.
+Validate the baseline development loop (step 13) once upload and capture are ready;
+it can run before the later additions and does not require serial command support.
 
 ## Requirements for every step
 
@@ -105,6 +108,7 @@ Suggested commit: `Add MCP library installation`
 
 - [ ] Add `upload_sketch` with explicit sketch, profile where applicable, and port targeting.
 - [ ] Require a successful current build matching the requested target.
+- [ ] Return the uploaded build/artifact identity and explicit target in the structured result so subsequent runtime checks can correlate firmware telemetry; distinguish a successful upload record from proof of the firmware currently running.
 - [ ] Coordinate with compilation and serial operations; return progress and structured results.
 - [ ] Test stale builds, target mismatches, unavailable ports, upload failures, and cancellation.
 - [ ] Add an upload prompt with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
@@ -172,6 +176,7 @@ bounded response, enabling active diagnosis and later hardware self-tests.
 - [ ] Run automated tests for readiness failure, framing, partial writes, silent firmware, timeouts, output limits, cancellation, disconnect, device removal, concurrency, and no replay.
 - [ ] Update `AI_ASSISTANTS.md` with a command-and-response prompt, explicit port/baud/command substitutions, firmware prerequisites, expected results, and port-opening/reset limitations.
 - [ ] Verify the prompt on physical hardware with a known command protocol in an AI client; check timeout, cancellation, device removal, and port reuse without duplicated commands.
+- [ ] Extend the development-loop scenario from step 13 with a command-triggered self-test; verify response correlation and that an interrupted command is not automatically replayed.
 - [ ] Commit this step.
 
 Suggested commit: `Add bounded MCP serial command exchange`
@@ -205,3 +210,26 @@ the user to change the VS Code Verbose Compile setting first.
 - [ ] Commit this step.
 
 Suggested commit: `Allow per-request MCP compile verbosity`
+
+## 13. End-to-end development loop validation
+
+Validate an assistant-driven cycle of source edits, compilation, upload, serial
+capture, diagnosis, and bounded retries on a physical microcontroller. The AI client
+uses its own editor/filesystem tools for source changes and orchestrates individual
+bridge tools. This milestone does not require a new all-in-one MCP tool.
+
+- [ ] Complete firmware upload and serial capture hardware validation (steps 6 and 7). Start with firmware that repeatedly emits self-test results; command-driven tests follow in step 10.
+- [ ] Define the sketch, profile where applicable, port, baud rate, expected test results, maximum attempts, and time/output limits before the loop starts. Keep the target fixed and stop if its identity becomes ambiguous.
+- [ ] Provide a minimal validation sketch that emits a per-build identifier, a firmware-ready marker, and named PASS/FAIL results. Correlate its identifier with the compiled/uploaded artifact and repeat complete result batches so capture can observe them after upload or a port-opening reset.
+- [ ] Distinguish firmware readiness from transport readiness. Treat absent readiness, incomplete or truncated results, and stale or mismatched build identifiers as inconclusive; a successful compile/upload or silent capture cannot establish runtime success.
+- [ ] Exercise deliberate bounded revisions: edit and save source, compile, upload only the successful current build, capture matching firmware results, evaluate the declared criteria, and revise only when the evidence supports a software fix.
+- [ ] Stop on success, exhausted attempts, cancellation, device removal, changed target, or a problem requiring physical intervention. Do not automatically restart the loop or replay an interrupted upload/serial command after reconnection.
+- [ ] Decode ESP32 crashes with the matching ELF before editing or recompiling replaces it; retain the decoded evidence for the next revision.
+- [ ] Report each attempt's source changes, build/upload outcome, firmware identity, observed test results, and final stop reason. Distinguish firmware-reported behavior from physical effects requiring sensors or human observation.
+- [ ] Run automated integration tests with controlled build/upload/serial fixtures for success, compile failure, stale artifacts, delayed readiness, mismatched or incomplete telemetry, timeouts, cancellation, and port release. Keep these tests separate from AI-client and hardware validation.
+- [ ] Update `AI_ASSISTANTS.md` once the prerequisites are implemented with a copyable development-loop prompt, target substitutions, required source-edit access, firmware telemetry prerequisites, retry limits, and expected iteration report.
+- [ ] Verify the prompt in an AI client on physical hardware: start with a known fixable software fault, observe a revision and successful matching-build self-test, and check the attempt-limit and disconnect stop cases. Record the board, profile, port/baud, observed evidence, and stop reasons.
+- [ ] Verify an ESP32 crash iteration in an AI client with matching firmware and ELF, confirming decoding happens before a rebuild.
+- [ ] Commit this step.
+
+Suggested commit: `Validate iterative microcontroller development through MCP`
