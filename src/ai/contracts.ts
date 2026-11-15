@@ -83,6 +83,38 @@ export interface UploadRequest {
     port: string;
 }
 
+export interface CreateBuildProfileRequest {
+    name: string;
+}
+
+export interface DuplicateBuildProfileRequest {
+    name: string;
+    sourceProfile: string;
+}
+
+export interface ProfileMutationResult {
+    schemaVersion: 1;
+    action: 'create' | 'duplicate';
+    status: 'success' | 'failed' | 'canceled';
+    profileName: string;
+    profilePath: string;
+    sourceProfile?: string;
+    fqbn?: string;
+    dependencies: DeclaredDependencies;
+    compiled: boolean;
+    durationMs: number;
+    compilation?: {
+        status: OperationStatus;
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        truncated: boolean;
+        durationMs: number;
+    };
+    error?: AiIssue;
+    notes: string[];
+}
+
 export interface SerialMonitorStartRequest {
     port: string;
     baudRate: number;
@@ -135,6 +167,8 @@ export interface UploadResult {
 }
 
 export interface AiToolInput extends InspectionInput {
+    name?: string;
+    sourceProfile?: string;
     query?: string;
     limit?: number;
     source?: ExampleSource;
@@ -180,7 +214,8 @@ export interface OperationProgress {
 
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'decode_esp32_backtrace' | 'install_library' |
-    'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch';
+    'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch' |
+    'create_build_profile' | 'duplicate_build_profile';
 
 export type AiToolHandler = (
     name: AiToolName,

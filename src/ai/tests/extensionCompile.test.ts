@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as vm from 'node:vm';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult } from '../contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult } from '../contracts';
 import { inspectProject } from '../projectInspection';
 import { runProcess, type ProcessOptions, type ProcessResult } from '../processRunner';
 import * as redaction from '../redaction';
@@ -18,6 +18,10 @@ import * as serialResetTarget from '../serialResetTarget';
 import * as toolInputs from '../toolInputs';
 import * as uploadArtifacts from '../uploadArtifacts';
 import * as serialMonitorControl from '../serialMonitorControl';
+import * as profileManagement from '../profileManagement';
+import * as profileCompilation from '../profileCompilation';
+import * as profileIndexes from '../profileIndexes';
+import { parse as parseYaml } from 'yaml';
 
 interface TestedCli {
     arduinoCLIPath: string;
@@ -45,6 +49,10 @@ interface TestedCli {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult>;
     stopSerialMonitorForAssistant(target: ProjectInspection, request: SerialMonitorStopRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult>;
+    createBuildProfileForAssistant(target: ProjectInspection, request: CreateBuildProfileRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
+    duplicateBuildProfileForAssistant(target: ProjectInspection, request: DuplicateBuildProfileRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
 }
 
 const filename = path.resolve(__dirname, '../../../src/cli.ts');
@@ -94,6 +102,8 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     let onCapture: typeof serialCapture.captureSerialOutput = async () => { throw new Error('Unexpected serial capture.'); };
     let onResetCapture: typeof resetSerialCapture.resetAndCaptureSerial = async () => { throw new Error('Unexpected reset and capture.'); };
     let onFindSerialMonitor: typeof serialResetTarget.findSerialMonitorExecutable = async () => path.join(temporary, 'serial-monitor');
+    let onSourceHash = uploadArtifacts.snapshotUploadSourceHash;
+    let onProfileIndexes = profileIndexes.findProfilePlatformIndexes;
     let onStopMonitor = async (_port: string) => false;
     let onStartMonitor = async (_settings: unknown): Promise<unknown> => ({ stopMonitoring: async () => {}, onClosed: () => ({ dispose() {} }) });
     const stoppedMonitorPorts: string[] = [];
@@ -167,8 +177,11 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/compileOutput': compileOutput, './ai/compileArtifacts': compileArtifacts,
         './ai/backtrace': { ...backtrace, decodeEsp32Backtrace: (options: Parameters<typeof backtrace.decodeEsp32Backtrace>[0]) => onDecode(options) },
         './ai/libraryInstallation': libraryInstallation,
-        './ai/uploadArtifacts': uploadArtifacts,
+        './ai/uploadArtifacts': { ...uploadArtifacts, snapshotUploadSourceHash: (...args: Parameters<typeof uploadArtifacts.snapshotUploadSourceHash>) => onSourceHash(...args) },
         './ai/serialMonitorControl': serialMonitorControl,
+        './ai/profileManagement': profileManagement,
+        './ai/profileCompilation': profileCompilation,
+        './ai/profileIndexes': { ...profileIndexes, findProfilePlatformIndexes: (...args: Parameters<typeof profileIndexes.findProfilePlatformIndexes>) => onProfileIndexes(...args) },
         './ai/toolInputs': toolInputs,
         './ai/serialCapture': { captureSerialOutput: (options: Parameters<typeof serialCapture.captureSerialOutput>[0]) => onCapture(options) },
         './ai/resetSerialCapture': { resetAndCaptureSerial: (options: Parameters<typeof resetSerialCapture.resetAndCaptureSerial>[0]) => onResetCapture(options) },
@@ -176,6 +189,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/processRunner': {
             runProcess: (executable: string, args: string[], options: ProcessOptions) => {
                 calls.push({ executable, args: [...args], options });
+                if (args[0] === 'compile' && args.includes('--dump-profile') && processHandler) { return processHandler(args, options); }
                 if (args[0] === 'upload' && processHandler) { return processHandler(args, options); }
                 if (['board', 'core', 'lib', 'config', 'outdated'].includes(args[0])) {
                     onDiscovery?.();
@@ -215,9 +229,16 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         onCapture: (callback: typeof serialCapture.captureSerialOutput) => { onCapture = callback; },
         onResetCapture: (callback: typeof resetSerialCapture.resetAndCaptureSerial) => { onResetCapture = callback; },
         onFindSerialMonitor: (callback: typeof serialResetTarget.findSerialMonitorExecutable) => { onFindSerialMonitor = callback; },
+        onSourceHash: (callback: typeof uploadArtifacts.snapshotUploadSourceHash) => { onSourceHash = callback; },
+        onProfileIndexes: (callback: typeof profileIndexes.findProfilePlatformIndexes) => { onProfileIndexes = callback; },
         onStopMonitor: (callback: typeof onStopMonitor) => { onStopMonitor = callback; },
         onStartMonitor: (callback: typeof onStartMonitor) => { onStartMonitor = callback; },
         stoppedMonitorPorts, startedMonitorSettings,
+        createProfile: (request: CreateBuildProfileRequest = { name: 'release' }, signal = new AbortController().signal,
+            selected = target(), guard = () => {}) => cli.createBuildProfileForAssistant(selected, request, signal, value => progress.push(value), guard),
+        duplicateProfile: (request: DuplicateBuildProfileRequest = { name: 'copy', sourceProfile: 'uno' }, signal = new AbortController().signal,
+            selected = inspectProject({ sketchPath: sketch, profile: request.sourceProfile }, sketch), guard = () => {}) =>
+            cli.duplicateBuildProfileForAssistant(selected, request, signal, value => progress.push(value), guard),
         startMonitor: (request: SerialMonitorStartRequest = { port: 'COM7', baudRate: 115200 }, signal = new AbortController().signal, guard = () => {}) =>
             cli.startSerialMonitorForAssistant(target(), request, signal, value => progress.push(value), guard),
         stopMonitor: (request: SerialMonitorStopRequest = { port: 'COM7' }, signal = new AbortController().signal, guard = () => {}) =>
@@ -263,6 +284,277 @@ function uploadHost(t: TestContext, uploader = 'console.log("Upload finished");'
     fixture.setDiscovery({ stdout: JSON.stringify(serialDiscovery) });
     return fixture;
 }
+
+function profileCompileOutput(target: ProjectInspection) {
+    const platform = { id: 'arduino:avr', version: '1.8.6' };
+    return { success: true, compiler_out: 'Profile compilation completed\n', compiler_err: '',
+        profile_out: `profiles:\n  generated:\n    fqbn: ${target.fqbn}\n    platforms:\n      - platform: arduino:avr (1.8.6)\n    libraries:\n      - Sensor (1.2.3)\n`,
+        builder_result: { board_platform: platform, build_platform: platform,
+            used_libraries: [{ name: 'Sensor', version: '1.2.3', location: target.resolvedProfile ? 'profile' : 'user' }] } };
+}
+
+function profileHost(t: TestContext) {
+    const f = host(t);
+    f.onProcess(async () => libraryProcessResult(profileCompileOutput(f.target())));
+    return f;
+}
+
+const sourceProfiles = '# User profile comment\r\nprofiles:\r\n  uno:\r\n    fqbn: arduino:avr:uno\r\n    platforms:\r\n      - platform: arduino:avr (1.8.6)\r\n  debug:\r\n    fqbn: arduino:avr:mega\r\n    platforms:\r\n      - platform: arduino:avr (1.8.6)\r\n    libraries:\r\n      - Sensor (1.2.3)\r\n    port: COM4\r\n    programmer: atmel_ice\r\ndefault_profile: uno\r\ncustom_note: keep this\r\n';
+
+test('profile creation compiles fixed JSON export arguments and preserves Home state while invalidating upload readiness', async t => {
+    const f = profileHost(t);
+    const target = f.target();
+    await f.compile();
+    assert.equal(f.marker(target).result, true);
+    f.calls.length = 0;
+    const invalidations = f.invalidations();
+    const before = fs.readFileSync(f.configurationPath, 'utf8');
+    const result = await f.createProfile();
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.compiled, true);
+    assert.equal(result.profileName, 'release');
+    assert.equal(result.compilation?.status, 'success');
+    assert.match(result.compilation?.stdout ?? '', /Profile compilation completed/);
+    assert.equal(f.calls.length, 1);
+    const args = f.calls[0].args;
+    assert.deepEqual(args, ['compile', '--dump-profile', '--json', ...target.compileArgs.slice(1)]);
+    assert.equal(args.includes('-v'), false, 'Verbose preference must not corrupt the fixed JSON export.');
+    assert.equal(f.calls[0].options.maxOutputBytes, 8 * 1024 * 1024);
+    const yaml = parseYaml(fs.readFileSync(result.profilePath, 'utf8'));
+    assert.deepEqual(yaml.profiles.release, { fqbn: 'arduino:avr:uno', platforms: [{ platform: 'arduino:avr (1.8.6)' }], libraries: ['Sensor (1.2.3)'] });
+    assert.equal(yaml.default_profile, undefined);
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), before);
+    assert.equal(f.invalidations(), invalidations);
+    assert.equal(f.saves(), 0);
+    assert.equal(f.marker(target).result, false);
+    assert.match(result.notes.join(' '), /Compile the new profile before uploading/);
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+});
+
+test('profile creation corroborates a standard ESP32 platform index before saving its successful export', async t => {
+    const f = profileHost(t);
+    fs.writeFileSync(f.configurationPath, JSON.stringify({ board: 'esp32:esp32:esp32s3', output: 'build' }));
+    const before = fs.readFileSync(f.configurationPath, 'utf8');
+    const target = f.target();
+    const output = profileCompileOutput(target);
+    output.profile_out = output.profile_out.replace('arduino:avr (1.8.6)', 'esp32:esp32 (3.3.12)');
+    output.builder_result.board_platform = { id: 'esp32:esp32', version: '3.3.12' };
+    output.builder_result.build_platform = { id: 'esp32:esp32', version: '3.3.12' };
+    const indexUrl = 'https://example.test/package_esp32_index.json';
+    const config = { directories: { data: path.join(f.sketch, 'cli-data') }, board_manager: { additional_urls: [indexUrl] } };
+    let verified = 0;
+    f.onProcess(async args => libraryProcessResult(args[0] === 'config' ? config : output));
+    f.onProfileIndexes(async (compilerOutput, cliConfig, signal) => {
+        verified++;
+        assert.deepEqual(JSON.parse(compilerOutput), output);
+        assert.deepEqual(cliConfig, config);
+        assert.equal(signal.aborted, false);
+        return [{ id: 'esp32:esp32', version: '3.3.12', indexUrl }];
+    });
+    const result = await f.createProfile({ name: 'release' }, new AbortController().signal, target);
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.compiled, true);
+    assert.equal(verified, 1);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[0].args[0], 'compile');
+    assert.deepEqual(f.calls[1].args, ['config', 'dump', '--json']);
+    const yaml = parseYaml(fs.readFileSync(result.profilePath, 'utf8'));
+    assert.deepEqual(yaml.profiles.release.platforms, [{ platform: 'esp32:esp32 (3.3.12)', platform_index_url: indexUrl }]);
+    assert.equal(yaml.profiles.release.fqbn, target.fqbn);
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), before);
+    assert.equal(f.marker(target).result, false);
+});
+
+test('profile creation without corroborated platform index fails without writing and retains compiler logs', async t => {
+    const f = profileHost(t);
+    fs.writeFileSync(f.configurationPath, JSON.stringify({ board: 'esp32:esp32:esp32s3', output: 'build' }));
+    const target = f.target();
+    const output = profileCompileOutput(target);
+    output.profile_out = output.profile_out.replace('arduino:avr (1.8.6)', 'esp32:esp32 (3.3.12)');
+    output.builder_result.board_platform = { id: 'esp32:esp32', version: '3.3.12' };
+    output.builder_result.build_platform = { id: 'esp32:esp32', version: '3.3.12' };
+    output.compiler_err = 'Compiler warning retained\n';
+    f.onProcess(async args => libraryProcessResult(args[0] === 'config' ? { directories: { data: f.sketch }, board_manager: { additional_urls: [] } } : output));
+    let verified = 0;
+    f.onProfileIndexes(async () => { verified++; return []; });
+    const result = await f.createProfile({ name: 'release' }, new AbortController().signal, target);
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'PROFILE_INDEX_UNAVAILABLE');
+    assert.equal(result.compiled, true, 'The compilation succeeded even though its profile could not be saved.');
+    assert.equal(result.compilation?.status, 'success');
+    assert.match(result.compilation?.stdout ?? '', /Profile compilation completed/);
+    assert.match(result.compilation?.stderr ?? '', /Compiler warning retained/);
+    assert.equal(verified, 1);
+    assert.equal(f.calls.length, 2);
+    assert.equal(fs.existsSync(path.join(f.sketch, 'sketch.yaml')), false);
+    assert.equal(f.marker(target).result, false);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('profile creation honors an explicit source profile and preserves existing YAML and selected/default profiles', async t => {
+    const f = profileHost(t);
+    const yamlPath = path.join(f.sketch, 'sketch.yaml');
+    fs.writeFileSync(yamlPath, sourceProfiles);
+    const original = parseYaml(sourceProfiles);
+    const target = inspectProject({ sketchPath: f.sketch, profile: 'debug' }, f.sketch);
+    f.onProcess(async () => libraryProcessResult(profileCompileOutput(target)));
+    const result = await f.createProfile({ name: 'frozen' }, new AbortController().signal, target);
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.sourceProfile, 'debug');
+    assert.equal(f.calls[0].args[f.calls[0].args.indexOf('--profile') + 1], 'debug');
+    assert.equal(f.calls[0].args.includes('--fqbn'), false);
+    const text = fs.readFileSync(yamlPath, 'utf8');
+    const yaml = parseYaml(text);
+    assert.match(text, /^# User profile comment\r\n/);
+    assert.deepEqual(yaml.profiles.uno, original.profiles.uno);
+    assert.deepEqual(yaml.profiles.debug, original.profiles.debug);
+    assert.equal(yaml.profiles.frozen.fqbn, 'arduino:avr:mega');
+    assert.equal(yaml.profiles.frozen.port, undefined);
+    assert.equal(yaml.profiles.frozen.programmer, undefined);
+    assert.equal(yaml.default_profile, 'uno');
+    assert.equal(yaml.custom_note, 'keep this');
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+    assert.equal(f.invalidations(), 0);
+});
+
+test('profile duplication copies explicit source fields without a compiler or port operation', async t => {
+    const f = profileHost(t);
+    const yamlPath = path.join(f.sketch, 'sketch.yaml');
+    fs.writeFileSync(yamlPath, sourceProfiles);
+    f.cli.arduinoCLIPath = '';
+    const result = await f.duplicateProfile({ name: 'copy', sourceProfile: 'debug' });
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.compiled, false);
+    const yaml = parseYaml(fs.readFileSync(yamlPath, 'utf8'));
+    assert.deepEqual(yaml.profiles.copy, yaml.profiles.debug);
+    assert.equal(yaml.profiles.copy.port, 'COM4');
+    assert.equal(yaml.profiles.copy.programmer, 'atmel_ice');
+    assert.equal(yaml.default_profile, 'uno');
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.invalidations(), 0);
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+});
+
+test('profile mutation rejects collisions and invalid destinations without starting compilation', async t => {
+    const f = profileHost(t);
+    const yamlPath = path.join(f.sketch, 'sketch.yaml');
+    fs.writeFileSync(yamlPath, sourceProfiles);
+    const before = fs.readFileSync(yamlPath, 'utf8');
+    assert.equal((await f.createProfile({ name: 'uno' })).status, 'failed');
+    assert.equal((await f.duplicateProfile({ name: 'debug', sourceProfile: 'uno' })).status, 'failed');
+    assert.equal((await f.duplicateProfile({ name: 'copy', sourceProfile: 'absent' })).status, 'failed');
+    for (const name of ['../other', 'constructor', 'invalid\n']) {
+        assert.throws(() => f.createProfile({ name }), { code: 'INVALID_ARGUMENTS' });
+    }
+    assert.equal(fs.readFileSync(yamlPath, 'utf8'), before);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('failed, truncated, malformed and incomplete profile exports never create sketch.yaml', async t => {
+    for (const mode of ['failed', 'truncated', 'malformed', 'metadata', 'false-success']) {
+        const f = profileHost(t);
+        const output = profileCompileOutput(f.target());
+        f.onProcess(async () => {
+            if (mode === 'failed') { return libraryProcessResult({ success: false, compiler_out: 'Partial compile\n', compiler_err: 'missing header\n', error: 'Build failed' }, { exitCode: 1 }); }
+            if (mode === 'truncated') { return libraryProcessResult(output, { truncated: true }); }
+            if (mode === 'malformed') { return libraryProcessResult(output, { stdout: '{' }); }
+            if (mode === 'metadata') { return libraryProcessResult({ ...output, builder_result: {} }); }
+            return libraryProcessResult({ success: false, compiler_out: '', compiler_err: 'Build failed', error: 'Build failed' });
+        });
+        const result = await f.createProfile();
+        assert.equal(result.status, 'failed', mode);
+        assert.equal(fs.existsSync(path.join(f.sketch, 'sketch.yaml')), false, mode);
+        assert.equal(f.marker().result, false);
+        assert.equal(f.cli.compileOrUploadRunning, false);
+        if (mode === 'failed') { assert.match(result.compilation?.stderr ?? '', /missing header/); }
+    }
+});
+
+test('profile compilation cancellation waits for cleanup, saves nothing, and blocks conflicting operations', async t => {
+    for (const source of ['client', 'ui']) {
+        const f = profileHost(t);
+        const controller = new AbortController();
+        let started!: () => void, cleanup!: () => void;
+        const entered = new Promise<void>(resolve => { started = resolve; });
+        const cleaned = new Promise<void>(resolve => { cleanup = resolve; });
+        f.onProcess(async (_args, options) => {
+            started();
+            await new Promise<void>(resolve => options.signal!.addEventListener('abort', () => resolve(), { once: true }));
+            await cleaned;
+            return libraryProcessResult({ success: false, compiler_out: 'Partial compile\n', compiler_err: '' }, { canceled: true, exitCode: null });
+        });
+        const pending = f.createProfile({ name: 'release' }, controller.signal);
+        await entered;
+        await assert.rejects(f.createProfile({ name: 'other' }), { code: 'BUSY' });
+        assert.equal((await f.compile()).status, 'busy');
+        await assert.rejects(f.cli.runArduinoCommand(() => ['core', 'install', 'arduino:avr'], 'Install failed', { caching: 1, ttl: 0 }), { code: 'BUSY' });
+        if (source === 'client') { controller.abort(); } else { f.cancelUi(); }
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(f.cli.compileOrUploadRunning, true);
+        cleanup();
+        const result = await pending;
+        assert.equal(result.status, 'canceled');
+        assert.equal(fs.existsSync(path.join(f.sketch, 'sketch.yaml')), false);
+        assert.equal(f.cli.compileOrUploadRunning, false);
+    }
+});
+
+test('profile creation refuses dirty files, revoked trust, altered source hashes and concurrent configuration changes', async t => {
+    for (const mode of ['dirty', 'trust', 'source', 'configuration', 'hash-unavailable', 'yaml']) {
+        const f = profileHost(t);
+        const target = f.target();
+        const yamlPath = path.join(f.sketch, 'sketch.yaml');
+        let current = true;
+        if (mode === 'dirty') { f.workspace.textDocuments.push({ isDirty: true, uri: { scheme: 'file', fsPath: path.join(f.sketch, 'Blink.ino') } }); }
+        if (mode === 'hash-unavailable') { f.onSourceHash(async () => undefined); }
+        f.onProcess(async () => {
+            if (mode === 'trust') { f.workspace.isTrusted = false; }
+            if (mode === 'source') { fs.appendFileSync(path.join(f.sketch, 'Blink.ino'), '// changed\n'); }
+            if (mode === 'configuration') { current = false; fs.writeFileSync(f.configurationPath, '{"board":"arduino:avr:mega"}'); }
+            if (mode === 'yaml') { fs.writeFileSync(yamlPath, sourceProfiles); }
+            return libraryProcessResult(profileCompileOutput(target));
+        });
+        const result = await f.createProfile({ name: 'release' }, new AbortController().signal, target,
+            () => { if (!current) { throw new AiBridgeError('STALE_INPUT', 'Configuration changed.'); } });
+        assert.equal(result.status, 'failed', mode);
+        assert.equal(mode === 'yaml' ? fs.readFileSync(yamlPath, 'utf8') : fs.existsSync(yamlPath), mode === 'yaml' ? sourceProfiles : false);
+        if (mode === 'dirty' || mode === 'hash-unavailable') { assert.equal(f.calls.length, 0); }
+        assert.equal(f.cli.compileOrUploadRunning, false);
+    }
+});
+
+test('profile creation rejects unsafe compile plans and configuration that profile export cannot preserve', async t => {
+    const f = profileHost(t);
+    const target = f.target();
+    const cases = [
+        { ...target, compileArgs: [...target.compileArgs, '--export-binaries'] },
+        { ...target, buildProperties: ['build.extra_flags=-DVALUE=1'], compileArgs: ['compile', '--build-property', 'build.extra_flags=-DVALUE=1', ...target.compileArgs.slice(1)] },
+        { ...target, compileArgs: ['compile', '--optimize-for-debug', ...target.compileArgs.slice(1)] },
+    ];
+    for (const selected of cases) {
+        await assert.rejects(f.createProfile({ name: 'release' }, new AbortController().signal, selected),
+            (error: unknown) => error instanceof AiBridgeError && ['INVALID_TARGET', 'UNSUPPORTED_PROFILE_BUILD'].includes(error.code));
+    }
+    assert.equal(f.calls.length, 0);
+    assert.equal(fs.existsSync(path.join(f.sketch, 'sketch.yaml')), false);
+});
+
+test('existing manual package operations block profile mutations until they complete', async t => {
+    const f = profileHost(t);
+    let release!: () => void;
+    const finished = new Promise<void>(resolve => { release = resolve; });
+    f.onProcess(async args => {
+        if (args[0] === 'lib') { await finished; return libraryProcessResult(null, { output: 'installed' }); }
+        return libraryProcessResult(profileCompileOutput(f.target()));
+    });
+    const manual = f.cli.runArduinoCommand(() => ['lib', 'install', 'Other@1.0.0'], 'Install failed', { caching: 1, ttl: 0 });
+    await assert.rejects(f.createProfile(), { code: 'BUSY' });
+    release();
+    await manual;
+    assert.equal((await f.createProfile()).status, 'success');
+});
 
 test('assistant upload uses a successful current AI build, reports hashes, and leaves project state unchanged', async t => {
     const f = uploadHost(t);

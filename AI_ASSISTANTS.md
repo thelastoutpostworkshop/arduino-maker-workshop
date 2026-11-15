@@ -2,6 +2,7 @@
 
 Connect Codex, Claude Code, or Copilot to inspect your Arduino projects, discover
 boards, libraries, and examples, check dependencies, install indexed libraries,
+create build profiles from successful compilations or duplicate existing profiles,
 compile sketches, upload firmware over a local serial connection, capture serial
 output, open the live Serial Monitor in VS Code, restart supported ESP32 boards
 to inspect startup, and decode ESP32 crash logs.
@@ -101,6 +102,8 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `get_board_details` | Shows the selected board or requested profile's board options, defaults, and current values. |
 | `search_libraries` | Searches the Arduino library index and shows available versions without installing libraries. |
 | `install_library` | Installs an exact indexed library version and its dependencies in the shared user libraries. Checks any selected profile's declaration first and reports the outcome. |
+| `create_build_profile` | Compiles the current board configuration or an optional existing profile, then saves a new named profile in `sketch.yaml` with the board options and exact dependency versions reported by that compilation. Reports the saved path and dependencies. |
+| `duplicate_build_profile` | Copies an explicitly named existing profile to a new name in `sketch.yaml`, including its declared settings, without compiling. Reports the saved path and declared dependencies. |
 | `list_examples` | Lists names and paths of board and installed-library examples, optionally filtered by library name. It does not open, copy, or run them. |
 | `compile_sketch` | Compiles the requested sketch and profile with live output in VS Code, returning errors and warnings with source locations, flash/RAM usage, libraries and board platforms used with their versions and paths, the Arduino CLI version, and build artifact paths when available. You can also request a clean build. |
 | `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. Distinguishes CLI upload completion from any subsequent build-verification failure. It does not compile or change selections. |
@@ -131,6 +134,43 @@ than the installed-package inventory. Enable **Verbose Compile** to have Arduino
 CLI report the used libraries and platforms after successful builds. Versions and
 installation paths are included when reported; unsupported or incomplete output
 can leave these details unavailable or partial.
+
+### Create or duplicate build profiles
+
+Save your sketch and configuration first, choose a new profile name, and wait for
+other Arduino operations to finish. Names must start with a letter or number and
+contain 1 to 64 letters, numbers, dots, underscores, or hyphens. `default_profile`
+is reserved. On Windows, names cannot end in a dot or differ from an existing
+profile only by letter case or trailing dots.
+
+`create_build_profile` compiles the current board configuration, or the existing
+profile named for this request, before saving anything. It records the board
+options, exact used platform and indexed-library versions, and required platform
+index URLs. Missing entries in Arduino CLI's profile dump are completed only when
+that same compilation reports sufficient dependency evidence. A missing platform
+index URL can be verified against a configured, locally cached package index
+containing the exact used platform version. Profile compilation
+may download dependencies. Arduino CLI buffers this operation's compiler output;
+the output appears when compilation finishes, and the request can be canceled.
+
+Creation rejects local or unversioned dependencies, incomplete or conflicting
+metadata, custom build-property overrides, and optimization for debugging. Version
+pins do not verify modified installed libraries or guarantee identical binaries.
+The new profile does not copy the current upload port or programmer settings.
+
+`duplicate_build_profile` copies the source profile's declared settings, including
+any explicit port, programmer, custom build properties, and dependency declarations.
+It does not compile, resolve unpinned versions, or verify that the copy builds.
+Use it to make a second configuration from an existing profile.
+
+Both tools preserve existing profiles, comments, defaults, and selections in Home,
+then refresh the profile list. They reject an existing destination name, unsaved or
+concurrently changed configuration, and unsupported YAML such as aliases or tags.
+If profiles are disabled, enable them in Home first. Large profile files are
+limited to 256 KiB, and creation stops if its compiler JSON output exceeds 8 MiB.
+The result explains a failure without overwriting the destination or retrying.
+After saving a profile, ask the assistant to compile it before uploading firmware;
+profile creation does not produce an upload-ready AI build record.
 
 ### Firmware upload
 

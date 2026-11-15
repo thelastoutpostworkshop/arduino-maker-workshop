@@ -61,7 +61,8 @@ Home shows a short status summary and a link to the AI integration page. Turn
 revoke access across windows in the same profile; saved client entries stay intact.
 
 Ask your assistant to inspect projects and board options, find libraries and examples,
-check dependencies, compile sketches, upload a matching build to a local serial
+check dependencies, save compiled dependency versions as a new build profile or
+duplicate an existing profile, compile sketches, upload a matching build to a local serial
 port, capture serial output, open or stop VS Code's live Serial Monitor, or restart
 a supported ESP32 and analyze its startup messages. See the
 [AI assistant guide](AI_ASSISTANTS.md) for setup and limitations, and

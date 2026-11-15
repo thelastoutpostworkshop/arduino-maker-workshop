@@ -14,15 +14,15 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 7. Serial capture (completed)
 - [x] 7a. Firmware restart and startup capture (completed)
 - [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
-- [ ] 8. Reproducible build profile creation
+- [ ] 8. Build profile creation and duplication (implemented; AI-client validation pending)
 - [ ] 9. Board-platform discovery and installation
 - [ ] 10. Serial command and response
 - [ ] 11. Read installed examples
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
-Finish firmware upload and serial capture hardware validation first, then prioritize
-profile creation and board-platform setup. Per-request compile verbosity is a smaller
+Finish the remaining firmware upload, monitor, and profile AI-client checks, then
+prioritize board-platform setup. Per-request compile verbosity is a smaller
 improvement that can be implemented earlier. Serial command and response builds on
 validated upload and capture workflows. New tool names below are proposed until implemented.
 Validate the baseline development loop (step 13) once upload and capture are ready;
@@ -184,22 +184,27 @@ including opening it after a successful ESP32 restart and startup capture.
 
 Suggested commit: `Add MCP Serial Monitor controls`
 
-## 8. Reproducible build profile creation
+## 8. Build profile creation and duplication
 
 Let an assistant save a working board configuration and its resolved dependency
-versions as a named profile that can be shared and rebuilt.
+versions as a named profile, or duplicate an existing profile without compiling.
 
-- [ ] Add `create_build_profile` with explicit sketch, source profile where applicable, and new destination profile name.
-- [ ] Reuse the CLI `--dump-profile` workflow through a shared service; produce the profile from a successful current compilation with unchanged inputs, rather than the installed-package inventory.
-- [ ] Validate the generated board options and dependency versions; report incomplete version evidence and local dependencies instead of inventing pins or claiming unsupported reproducibility.
-- [ ] Preserve unrelated YAML, existing profiles, default profile, and the selection in Home. Reject existing destination names and unsaved or concurrently changed configuration; do not implicitly copy UI port or programmer settings.
-- [ ] Return the created profile, configuration path, and dependency summary; refresh the profiles UI.
-- [ ] Run automated tests for standard and profile builds, exact dependency versions, incomplete metadata, failed or canceled builds, duplicate names, and configuration changes during creation.
-- [ ] Add a profile creation prompt to `AI_PROMPTS.md` with the destination name to replace, prerequisites, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
+- [x] Add `create_build_profile` with explicit sketch, source profile where applicable, and new destination profile name.
+- [x] Add `duplicate_build_profile` with explicit sketch, source profile, and destination name; preserve the source's declared settings without compiling or claiming resolved dependency versions.
+- [x] Reuse the CLI `--dump-profile --json` workflow; produce the profile from a successful current compilation with unchanged inputs, rather than the installed-package inventory. Complete omitted pins only from that compilation's confirmed dependency metadata and corroborated index URLs; missing platform URLs may be verified against configured, locally cached indexes containing the exact used platform version.
+- [x] Validate the generated board options and dependency versions; reject incomplete or conflicting evidence, local/unversioned dependencies, custom build-property overrides, and debug optimization. Do not claim modified-library verification or identical binaries.
+- [x] Preserve unrelated YAML, existing profiles, default profile, and the selection in Home. Reject existing destination names and unsaved or concurrently changed configuration; creation does not implicitly copy UI port or programmer settings.
+- [x] Return the created profile, configuration path, and dependency summary; refresh the profiles UI and require a new assistant compilation before upload.
+- [x] Run automated tests for standard and profile builds, exact dependency versions, incomplete metadata, failed or canceled builds, duplicate names, configuration changes, cached-index evidence, and unchanged selections (579 AI tests passed; typechecking and extension/bridge builds passed; lint retained 52 existing warnings).
+- [x] Validate export compatibility with installed Arduino CLI 1.6.0 using a disposable ESP32-S3 sketch with bundled Wire, ESP32 3.3.12, and actual configured cached-index evidence; no upload or user sketch changes.
+- [x] Add creation and duplication prompts to `AI_PROMPTS.md` with names to replace, prerequisites, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
 - [ ] Verify the creation prompt in an AI client, inspect the generated YAML and unchanged selections, and successfully compile the new profile.
+- [ ] Verify creation from an existing profile, including profile-cache libraries and dependency index URLs; confirm saved pins match actual compilation usage.
+- [ ] Verify duplication in an AI client, including explicit port, programmer, build properties, unpinned dependencies, comments, and unchanged source/default/Home selections; compile the copy separately.
+- [ ] Verify duplicate-name, dirty/concurrent configuration, incomplete/local dependency, failed/canceled compile, and output-limit rejection in an AI client; confirm no destination is saved.
 - [ ] Commit this step.
 
-Suggested commit: `Add MCP build profile creation`
+Suggested commit: `Add MCP profile creation and duplication`
 
 ## 9. Board-platform discovery and installation
 

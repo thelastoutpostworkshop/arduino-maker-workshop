@@ -10,7 +10,7 @@ import { createAiOperationHandler } from '../operations';
 import { inspectProject } from '../projectInspection';
 import { runProcess } from '../processRunner';
 import { collectSensitiveValues } from '../redaction';
-import { AiBridgeError, type AiDiscoveryQuery, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorResult, type UploadRequest, type UploadResult } from '../contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type ProfileMutationResult } from '../contracts';
 import type { BacktraceDecodeResult } from '../backtrace';
 import type { LibraryInstallationResult } from '../libraryInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
@@ -35,6 +35,7 @@ async function fixture() {
     const captures: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
     const resets: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
     const monitors: { action: 'start' | 'stop'; request: { port: string; baudRate?: number } }[] = [];
+    const profiles: { action: 'create' | 'duplicate'; target: ProjectInspection; request: { name: string; sourceProfile?: string } }[] = [];
     const uploads: { target: ProjectInspection; request: UploadRequest }[] = [];
     let partialDecode = false;
     let started!: () => void;
@@ -56,12 +57,30 @@ async function fixture() {
             ...(mode === 'failure' ? { error: { code: 'SERIAL_MONITOR_FAILED', message: 'Monitor API failed.' } } : {}),
             notes: ['The visible monitor does not provide a transcript to the assistant.'] };
     };
+    const mutateProfile = async (action: 'create' | 'duplicate', target: ProjectInspection, request: { name: string; sourceProfile?: string },
+        signal: AbortSignal, progress: (value: OperationProgress) => void, guard: () => void): Promise<ProfileMutationResult> => {
+        guard();
+        profiles.push({ action, target, request });
+        progress({ message: action === 'create' ? 'Compiling before saving the build profile...' : 'Copying the existing profile...' });
+        if (mode === 'waiting') {
+            started();
+            await new Promise<void>((_resolve, reject) => signal.addEventListener('abort', () => reject(new AiBridgeError('CANCELED', 'Profile request canceled')), { once: true }));
+        }
+        guard();
+        return { schemaVersion: 1, action, status: mode === 'failure' ? 'failed' : 'success', profileName: request.name,
+            profilePath: path.join(sketchPath, 'sketch.yaml'), sourceProfile: target.resolvedProfile, fqbn: target.fqbn,
+            dependencies: target.declaredDependencies, compiled: action === 'create' && mode === 'success', durationMs: 10,
+            ...(mode === 'failure' ? { error: { code: 'PROFILE_EXISTS', message: 'Destination already exists.' } } : {}),
+            notes: ['Existing profiles and the current selection are preserved.'] };
+    };
     const handler = createAiOperationHandler({
         isTrusted: () => true, activeSketchPath: () => sketchPath, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
         startMonitor: (_target, request, signal, progress, assertCurrent) => monitor('start', request, signal, progress, assertCurrent),
         stopMonitor: (_target, request, signal, progress, assertCurrent) => monitor('stop', request, signal, progress, assertCurrent),
+        createProfile: (target, request, signal, progress, guard) => mutateProfile('create', target, request, signal, progress, guard),
+        duplicateProfile: (target, request, signal, progress, guard) => mutateProfile('duplicate', target, request, signal, progress, guard),
         discover: async kind => kind === 'cores'
             ? { platforms: [{ id: 'arduino:avr', installed_version: '1.8.6' }] }
             : kind === 'libraries' ? { installed_libraries: [] } : { kind, entries: [] }, invalidateBuild: () => {},
@@ -236,7 +255,7 @@ async function fixture() {
     await request(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'simulated-client', version: 'test' } });
     send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     return {
-        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, resets, monitors, uploads, input: child.stdin,
+        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, resets, monitors, profiles, uploads, input: child.stdin,
         selectEsp32: () => fs.writeFile(path.join(sketchPath, '.vscode', 'arduino.json'), JSON.stringify({ board: 'esp32:esp32:esp32s3' })),
         addProfile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  release:\n    fqbn: arduino:avr:uno\n    platforms:\n      - platform: arduino:avr (1.8.6)\n    libraries:\n      - Missing (1.0.0)\n'),
         addEsp32Profile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  debug:\n    fqbn: esp32:esp32:esp32\n    platforms:\n      - platform: esp32:esp32 (3.3.2)\n'),
@@ -264,11 +283,60 @@ async function fixture() {
     };
 }
 
+test('packaged bridge creates and duplicates explicit build profiles and preserves backend failure details', async () => {
+    const f = await fixture();
+    try {
+        await f.addProfile();
+        const created = await f.request(2, 'tools/call', { name: 'create_build_profile', arguments: {
+            sketchPath: f.sketchPath, name: 'frozen', profile: 'release',
+        } });
+        assert.equal(created.result.isError, false);
+        assert.equal(created.result.structuredContent.profileName, 'frozen');
+        assert.equal(created.result.structuredContent.compiled, true);
+        assert.equal(f.profiles[0].target.resolvedProfile, 'release');
+        assert.deepEqual(f.profiles[0].request, { name: 'frozen' });
+        const copied = await f.request(3, 'tools/call', { name: 'duplicate_build_profile', arguments: {
+            sketchPath: f.sketchPath, name: 'copy', sourceProfile: 'release',
+        } });
+        assert.equal(copied.result.isError, false);
+        assert.equal(copied.result.structuredContent.compiled, false);
+        assert.equal(copied.result.structuredContent.sourceProfile, 'release');
+        assert.deepEqual(f.profiles[1].request, { name: 'copy', sourceProfile: 'release' });
+        f.mode('failure');
+        const failed = await f.request(4, 'tools/call', { name: 'create_build_profile', arguments: {
+            sketchPath: f.sketchPath, name: 'frozen', profile: 'release',
+        } });
+        assert.equal(failed.result.isError, true);
+        assert.equal(failed.result.structuredContent.error.code, 'PROFILE_EXISTS');
+        assert.equal(f.profiles.length, 3);
+        assert.equal(f.compiles(), 0, 'Profile creation owns its compile instead of dispatching compile_sketch again.');
+        assert.equal(f.uploads.length, 0);
+        assert.equal(f.monitors.length, 0);
+    } finally { await f.close(); }
+});
+
+test('packaged bridge cancels profile mutations without replaying writes', async () => {
+    for (const name of ['create_build_profile', 'duplicate_build_profile'] as const) {
+        const f = await fixture();
+        try {
+            await f.addProfile();
+            f.mode('waiting');
+            const response = f.request(2, 'tools/call', { name, arguments: { sketchPath: f.sketchPath, name: 'copy',
+                ...(name === 'create_build_profile' ? { profile: 'release' } : { sourceProfile: 'release' }) } });
+            await f.startedPromise;
+            f.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+            assert.equal((await response).error.code, -32800);
+            assert.equal(f.profiles.length, 1);
+            assert.equal(f.uploads.length, 0);
+        } finally { await f.close(); }
+    }
+});
+
 test('standalone packaged bridge reaches extension operations and reports compile completion/errors', async () => {
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 16);
+        assert.equal(tools.result.tools.length, 18);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });

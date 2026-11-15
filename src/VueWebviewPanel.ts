@@ -4,7 +4,7 @@ import { getNonce } from "./utilities/getNonce";
 import { WebviewConnectionHeartbeat } from "./webviewConnectionHeartbeat";
 import { extractBacktraceAddresses, extractChipFromString, findAddr2LineBinary, findNewestElfInFolder, getChipIdFromBuildOptions, getDefaultArduinoDataDirectory, resolveEsp32Arch, runAddr2Line } from "./esp32Backtrace";
 import { AiIntegrationState, ARDUINO_ERRORS, ARDUINO_MESSAGES, BacktraceDecodeFrame, BacktraceDecodeResult, ESP32_PARTITION_BUILDER_BASE_URL, PROFILES_STATUS, SketchProjectFile, WebviewToExtensionMessage } from './shared/messages';
-import { arduinoCLI, arduinoExtensionChannel, arduinoProject, arduinoYaml, changeTheme, compile, loadArduinoConfiguration, openExample, shouldCheckForUpdates, shouldDetectPorts, updateStateCompileUpload } from "./extension";
+import { activateBuildProfiles, arduinoCLI, arduinoExtensionChannel, arduinoProject, arduinoYaml, changeTheme, compile, loadArduinoConfiguration, openExample, shouldCheckForUpdates, shouldDetectPorts, updateStateCompileUpload } from "./extension";
 
 const path = require('path');
 const os = require('os');
@@ -243,7 +243,8 @@ export class VueWebviewPanel {
                         sendBuildProfiles();
                         break;
                     case ARDUINO_MESSAGES.SET_STATUS_BUILD_PROFILE:
-                        arduinoYaml.setProfileStatus(message.payload);
+                        if (message.payload === PROFILES_STATUS.ACTIVE) { activateBuildProfiles(); }
+                        else { arduinoYaml.setProfileStatus(message.payload); }
                         break;
                     case ARDUINO_MESSAGES.SET_DEFAULT_PROFILE:
                         arduinoYaml.setDefaultProfile(message.payload);

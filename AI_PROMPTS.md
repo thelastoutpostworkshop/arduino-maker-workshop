@@ -167,6 +167,48 @@ sketch; profile compilation may download its declared dependencies.
 versions, followed by its build result. Board-option inspection needs the platform
 installed normally, even when compilation can use a profile's separate installation.
 
+## Save my working setup for later
+
+Save the sketch and configuration first. Replace `[new profile name]` with an unused
+name containing letters, numbers, dots, underscores, or hyphens, starting with a
+letter or number (up to 64 characters). Avoid the reserved name `default_profile`;
+on Windows, avoid trailing dots and names differing only by letter case. Select the
+board configuration you want to save in Arduino Home. Creation requires versioned board platforms and indexed
+libraries; local dependencies, custom build-property overrides, and optimization
+for debugging are not supported by this workflow.
+
+> Save my current sketch's board configuration and dependency versions as a new
+> build profile named [new profile name]. Compile it first and save the profile
+> only if compilation and dependency checks succeed. Show what was saved and
+> leave my current profile selection and defaults unchanged.
+
+**What you get:** A new entry in `sketch.yaml` and the refreshed profile list,
+with board options and exact dependency versions reported by the successful build.
+Compiler output appears when this operation finishes. A failure leaves the profile
+unsaved. Upload port and programmer settings are not added, and version pins cannot
+prove installed library files are unmodified or guarantee identical binaries.
+
+To snapshot another existing profile, add "using [source profile name] as the
+compile target" and replace that name with one from your project's profile list.
+Compiling a profile may download its dependencies. After creation, try the
+"Check another build profile" prompt above with the new name to verify it builds.
+Compile the new profile through your assistant before attempting an upload.
+
+## Make a second configuration from an existing profile
+
+Replace `[source profile name]` with an existing profile and `[new profile name]`
+with an unused name following the rules above. Save `sketch.yaml` first.
+
+> Duplicate [source profile name] in my current sketch as [new profile name].
+> Keep the source profile's settings, show the new profile's board and declared
+> dependencies, and leave my current profile selection and defaults unchanged.
+
+**What you get:** A separate named copy in `sketch.yaml`, including the source's
+explicit port, programmer, build properties, and dependency declarations. This
+does not compile or verify those dependencies. The original profile is preserved;
+you can edit the copy's settings in Profiles Manager, then ask the assistant to
+compile that profile when ready.
+
 ## Understand what my running board is reporting
 
 Upload firmware using the prompt above or the extension's normal upload workflow

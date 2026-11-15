@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest } from './contracts';
+import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest } from './contracts';
 
 export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'get_project_context', 'list_dependencies', 'list_boards', 'list_ports',
@@ -11,7 +11,31 @@ export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'start_serial_monitor',
     'stop_serial_monitor',
     'upload_sketch',
+    'create_build_profile',
+    'duplicate_build_profile',
 ];
+
+export const BUILD_PROFILE_NAME_PATTERN = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$(?![\\s\\S])';
+
+function validProfileMutationName(value: unknown): value is string {
+    return typeof value === 'string' && new RegExp(BUILD_PROFILE_NAME_PATTERN).test(value) &&
+        !['__proto__', 'constructor', 'prototype'].includes(value);
+}
+
+export function validateCreateBuildProfile(name: unknown): CreateBuildProfileRequest {
+    if (!validProfileMutationName(name) || name === 'default_profile') {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'A profile name must contain 1 to 64 letters, digits, dots, underscores or hyphens, begin with a letter or digit, and not use default_profile or a reserved object name.');
+    }
+    return { name };
+}
+
+export function validateDuplicateBuildProfile(name: unknown, sourceProfile: unknown): DuplicateBuildProfileRequest {
+    const destination = validateCreateBuildProfile(name);
+    if (!validProfileMutationName(sourceProfile) || name === sourceProfile) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Duplication requires a valid source profile and a different new destination name.');
+    }
+    return { ...destination, sourceProfile };
+}
 
 export const SERIAL_CAPTURE_PORT_PATTERN = '^(?:[Cc][Oo][Mm][1-9][0-9]*|/dev/(?:tty[A-Za-z0-9._-]+|cu\\.[A-Za-z0-9._-]+|serial/(?:[A-Za-z0-9_-][A-Za-z0-9._:+-]*/)*[A-Za-z0-9_-][A-Za-z0-9._:+-]*))$(?![\\s\\S])';
 export const SERIAL_CAPTURE_MIN_BAUD_RATE = 300;
@@ -97,6 +121,8 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     }
     const serialCapture = name === 'capture_serial_output' || name === 'reset_and_capture_serial';
     const allowed = serialCapture ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
+        name === 'create_build_profile' ? ['sketchPath', 'name', 'profile'] :
+        name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile'] :
         name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate'] :
         name === 'stop_serial_monitor' ? ['sketchPath', 'port'] :
         ['sketchPath', 'profile', ...(name === 'compile_sketch' ? ['clean'] :
@@ -119,9 +145,14 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     const upload = name === 'upload_sketch' ? validateUploadRequest(input.port) : {};
     const monitor = name === 'start_serial_monitor' ? validateSerialMonitorStart(input.port, input.baudRate) :
         name === 'stop_serial_monitor' ? validateSerialMonitorStop(input.port) : {};
+    const profileMutation = name === 'create_build_profile' ? validateCreateBuildProfile(input.name) :
+        name === 'duplicate_build_profile' ? validateDuplicateBuildProfile(input.name, input.sourceProfile) : {};
+    if (name === 'create_build_profile' && input.profile !== undefined && !validProfileMutationName(input.profile)) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'The source profile name is invalid.');
+    }
     return {
         name: name as AiToolName,
         input: { ...input, ...(typeof input.query === 'string' ? { query: input.query.trim() } : {}),
-            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...capture, ...upload, ...monitor } as unknown as AiToolInput,
+            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...capture, ...upload, ...monitor, ...profileMutation } as unknown as AiToolInput,
     };
 }

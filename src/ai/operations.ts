@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult } from './contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult, CreateBuildProfileRequest, DuplicateBuildProfileRequest, ProfileMutationResult } from './contracts';
 import { collectSensitiveValues, redactForAssistant } from './redaction';
 import { buildDependencyReport } from './dependencies';
 import { buildBoardDetails, buildLibrarySearch, buildExamples } from './discovery';
@@ -32,6 +32,10 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult>;
     stopMonitor(target: ProjectInspection, request: SerialMonitorStopRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult>;
+    createProfile(target: ProjectInspection, request: CreateBuildProfileRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
+    duplicateProfile(target: ProjectInspection, request: DuplicateBuildProfileRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
     upload(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     discover(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
@@ -62,15 +66,58 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
             throw new AiBridgeError('NO_ACTIVE_SKETCH', 'Open and select a sketch folder in this VS Code window.');
         }
         const inspectionInput: InspectionInput = { sketchPath: input.sketchPath,
-            ...(input.profile !== undefined ? { profile: input.profile } : {}),
+            ...(name === 'duplicate_build_profile' ? { profile: input.sourceProfile! } :
+                input.profile !== undefined ? { profile: input.profile } : {}),
             ...(input.clean !== undefined ? { clean: input.clean } : {}) };
         const target = dependencies.inspect(inspectionInput, activePath);
         const sensitiveValues = collectSensitiveValues(target.compileArgs);
         if (name === 'get_project_context') {
             return redactForAssistant({ ...target, cli: dependencies.cliInfo(), ready: dependencies.isReady() }, sensitiveValues);
         }
-        if (name !== 'stop_serial_monitor' && !dependencies.isReady()) {
+        if (!['stop_serial_monitor', 'duplicate_build_profile'].includes(name) && !dependencies.isReady()) {
             throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready. Resolve its setup in Arduino Home and reconnect.');
+        }
+        if (name === 'create_build_profile' || name === 'duplicate_build_profile') {
+            const creating = name === 'create_build_profile';
+            if (compilePending || discoveryPending) {
+                throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
+            }
+            if (creating && !target.canCompile) {
+                throw new AiBridgeError('INVALID_TARGET', 'Select a valid board or profile and resolve its context issues before creating a build profile.');
+            }
+            if (!creating && target.resolvedProfile !== input.sourceProfile) {
+                throw new AiBridgeError('PROFILE_NOT_FOUND', 'The source profile does not exist as a profile map in sketch.yaml.');
+            }
+            discoveryPending = true;
+            try {
+                const revision = dependencies.revision();
+                const toolchain = creating ? JSON.stringify(dependencies.cliInfo()) : undefined;
+                const assertCurrent = () => {
+                    assertAvailable();
+                    if (dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
+                        throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save sketch documents and configuration before creating or duplicating a profile.');
+                    }
+                    if (creating && !dependencies.isReady()) {
+                        throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is no longer ready to create a build profile.');
+                    }
+                    let current: ProjectInspection | undefined;
+                    if (dependencies.activeSketchPath() === activePath) {
+                        try { current = dependencies.inspect(inspectionInput, activePath); } catch { /* Removed or invalid configuration is stale. */ }
+                    }
+                    if (!current || current.fingerprint !== target.fingerprint || dependencies.revision() !== revision ||
+                        (creating && JSON.stringify(dependencies.cliInfo()) !== toolchain)) {
+                        throw new AiBridgeError('STALE_INPUT', 'Sketch or configuration changed before the profile was saved. Request fresh context before another operation.');
+                    }
+                };
+                assertCurrent();
+                const result = creating
+                    ? await dependencies.createProfile(target, { name: input.name! }, signal, progress, assertCurrent)
+                    : await dependencies.duplicateProfile(target, { name: input.name!, sourceProfile: input.sourceProfile! }, signal, progress, assertCurrent);
+                // The backend checks the guard immediately before its commit. Writing
+                // sketch.yaml intentionally changes the inspection fingerprint/revision;
+                // do not misreport that committed mutation as stale or rolled back.
+                return redactForAssistant(result, sensitiveValues);
+            } finally { discoveryPending = false; }
         }
         if (name === 'start_serial_monitor' || name === 'stop_serial_monitor') {
             const starting = name === 'start_serial_monitor';

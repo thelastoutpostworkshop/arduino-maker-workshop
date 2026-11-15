@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, SerialMonitorResult, UploadRequest, UploadResult } from '../contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, SerialMonitorResult, UploadRequest, UploadResult, ProfileMutationResult } from '../contracts';
 import { AiOperationDependencies, createAiOperationHandler } from '../operations';
 import { collectSensitiveValues, redactForAssistant, redactText } from '../redaction';
 import type { BacktraceDecodeResult } from '../backtrace';
@@ -37,6 +37,8 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         resetCapture: async () => { throw new Error('Unexpected reset and capture.'); },
         startMonitor: async () => { throw new Error('Unexpected monitor start.'); },
         stopMonitor: async () => { throw new Error('Unexpected monitor stop.'); },
+        createProfile: async () => { throw new Error('Unexpected profile creation.'); },
+        duplicateProfile: async () => { throw new Error('Unexpected profile duplication.'); },
         upload: async () => { throw new Error('Unexpected firmware upload.'); },
         discover: async () => ({ boards: [], password: 'hidden' }),
         query: async () => ({ installed_libraries: [] }),
@@ -48,6 +50,120 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
 function call(f: ReturnType<typeof fixture>, tool: Parameters<typeof f.handler>[0] = 'compile_sketch', signal = new AbortController().signal) {
     return f.handler(tool, { sketchPath: '/sketch' }, signal, () => {});
 }
+
+function profileResult(action: 'create' | 'duplicate', name = 'release'): ProfileMutationResult {
+    return { schemaVersion: 1, action, status: 'success', profileName: name, profilePath: '/sketch/sketch.yaml',
+        fqbn: 'arduino:avr:uno', dependencies: { platforms: [{ id: 'arduino:avr', version: '1.8.6' }], libraries: [], issues: [] },
+        compiled: action === 'create', durationMs: 10, notes: ['value private password'] };
+}
+
+test('profile creation routes the explicit source and preserves a committed result after its own YAML change', async () => {
+    let revision = 0, creates = 0;
+    const seenProfiles: (string | undefined)[] = [];
+    const controller = new AbortController();
+    const f = fixture({ revision: () => revision, createProfile: async (target, request, _signal, progress, guard) => {
+        creates++;
+        assert.equal(target.resolvedProfile, 'debug');
+        assert.deepEqual(request, { name: 'release' });
+        guard();
+        progress({ message: 'Saving profile...' });
+        // An intentional YAML write changes the inspection and revision. Cancellation
+        // at this completion boundary cannot undo the already saved profile.
+        revision++;
+        f.target.fingerprint = 'saved';
+        controller.abort();
+        return profileResult('create');
+    } });
+    f.target.resolvedProfile = 'debug';
+    f.dependencies.inspect = input => { seenProfiles.push(input.profile); return { ...f.target }; };
+    const result = await f.handler('create_build_profile', { sketchPath: '/sketch', name: 'release', profile: 'debug' },
+        controller.signal, () => {}) as ProfileMutationResult;
+    assert.equal(result.status, 'success');
+    assert.equal(result.compiled, true);
+    assert.equal(creates, 1);
+    assert.ok(seenProfiles.every(profile => profile === 'debug'));
+    assert.doesNotMatch(JSON.stringify(result), /private password/);
+    assert.equal(f.invalidated(), 0);
+});
+
+test('profile duplication inspects its explicit source without compiling or requiring CLI readiness', async () => {
+    const selected: (string | undefined)[] = [];
+    const f = fixture({ isReady: () => false, duplicateProfile: async (target, request, _signal, _progress, guard) => {
+        guard();
+        assert.equal(target.resolvedProfile, 'source');
+        assert.deepEqual(request, { name: 'copy', sourceProfile: 'source' });
+        return { ...profileResult('duplicate', 'copy'), sourceProfile: 'source' };
+    } });
+    f.target.canCompile = false;
+    f.target.selectedProfile = 'missing-selection';
+    f.dependencies.inspect = input => { selected.push(input.profile); return { ...f.target, resolvedProfile: input.profile }; };
+    const result = await f.handler('duplicate_build_profile', { sketchPath: '/sketch', name: 'copy', sourceProfile: 'source' },
+        new AbortController().signal, () => {}) as ProfileMutationResult;
+    assert.equal(result.status, 'success');
+    assert.equal(result.compiled, false);
+    assert.equal(result.sourceProfile, 'source');
+    assert.ok(selected.every(profile => profile === 'source'));
+    assert.equal(f.compiles(), 0);
+    assert.equal(f.invalidated(), 0);
+});
+
+test('profile mutation rejects unavailable targets and unsaved documents before invoking the backend', async () => {
+    const input = { sketchPath: '/sketch', name: 'release' };
+    const dirty = fixture({ hasUnsavedSketchDocuments: () => true });
+    await assert.rejects(dirty.handler('create_build_profile', input, new AbortController().signal, () => {}), code('UNSAVED_DOCUMENTS'));
+    const invalid = fixture(); invalid.target.canCompile = false;
+    await assert.rejects(invalid.handler('create_build_profile', input, new AbortController().signal, () => {}), code('INVALID_TARGET'));
+    await assert.rejects(invalid.handler('duplicate_build_profile', { ...input, sourceProfile: 'absent' },
+        new AbortController().signal, () => {}), code('PROFILE_NOT_FOUND'));
+    const unavailable = fixture({ isReady: () => false });
+    await assert.rejects(unavailable.handler('create_build_profile', input, new AbortController().signal, () => {}), code('CLI_NOT_READY'));
+});
+
+test('profile mutation guards reject context changes before saving and release their operation lock', async () => {
+    for (const change of ['trust', 'sketch', 'toolchain', 'dirty', 'revision', 'fingerprint', 'cancel']) {
+        let trusted = true, active = '/sketch', version = '1', dirty = false, revision = 0;
+        const controller = new AbortController();
+        const f = fixture({ isTrusted: () => trusted, activeSketchPath: () => active, hasUnsavedSketchDocuments: () => dirty,
+            revision: () => revision, cliInfo: () => ({ executable: '/cli', version }), createProfile: async (_target, _request, _signal, _progress, guard) => {
+                if (change === 'trust') { trusted = false; }
+                if (change === 'sketch') { active = '/other'; }
+                if (change === 'toolchain') { version = '2'; }
+                if (change === 'dirty') { dirty = true; }
+                if (change === 'revision') { revision++; }
+                if (change === 'fingerprint') { f.target.fingerprint = 'changed'; }
+                if (change === 'cancel') { controller.abort(); }
+                guard();
+                throw new Error('A changed context must not reach the save.');
+            } });
+        f.dependencies.inspect = () => ({ ...f.target });
+        await assert.rejects(f.handler('create_build_profile', { sketchPath: '/sketch', name: 'release' }, controller.signal, () => {}),
+            code(change === 'trust' ? 'WORKSPACE_UNTRUSTED' : change === 'dirty' ? 'UNSAVED_DOCUMENTS' : change === 'cancel' ? 'CANCELED' : 'STALE_INPUT'));
+        trusted = true; active = '/sketch'; dirty = false;
+        await call(f, 'list_ports');
+    }
+});
+
+test('profile creation holds the shared operation guard and preserves failed compilation diagnostics', async () => {
+    let finish!: () => void;
+    const f = fixture({ createProfile: async () => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        return { ...profileResult('create'), status: 'failed', compiled: false,
+            error: { code: 'COMPILE_FAILED', message: 'Build failed private password' },
+            compilation: { status: 'failed', exitCode: 1, stdout: 'value private password', stderr: 'Compiler error', truncated: false, durationMs: 5 } };
+    } });
+    const pending = f.handler('create_build_profile', { sketchPath: '/sketch', name: 'release' }, new AbortController().signal, () => {});
+    await assert.rejects(call(f), code('BUSY'));
+    await assert.rejects(call(f, 'list_ports'), code('BUSY'));
+    await assert.rejects(f.handler('duplicate_build_profile', { sketchPath: '/sketch', name: 'copy', sourceProfile: 'source' },
+        new AbortController().signal, () => {}), code('BUSY'));
+    finish();
+    const result = await pending as ProfileMutationResult;
+    assert.equal(result.status, 'failed');
+    assert.equal(result.compilation?.exitCode, 1);
+    assert.equal(result.compilation?.stderr, 'Compiler error');
+    assert.doesNotMatch(JSON.stringify(result), /private password/);
+    await call(f, 'list_ports');
+});
 
 function monitored(action: 'start' | 'stop', port = 'COM8'): SerialMonitorResult {
     return { schemaVersion: 1, action, status: 'success', port, ...(action === 'start' ? { baudRate: 115200 } : {}),

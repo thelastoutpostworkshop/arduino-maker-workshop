@@ -140,6 +140,23 @@ export async function activate(context: ExtensionContext) {
 			try { return await arduinoCLI.compileForAssistant(target, signal, progress); }
 			finally { aiCompileOutput = undefined; }
 		},
+		createProfile: async (target, request, signal, progress, assertCurrent) => {
+			aiCompileOutput = target.buildPath;
+			try {
+				const result = await arduinoCLI.createBuildProfileForAssistant(target, request, signal, progress, assertCurrent);
+				if (result.status === 'success') {
+					try { sendBuildProfiles(); } catch { result.notes.push('The profile was saved; reopen Arduino Home to refresh the profile list.'); }
+				}
+				return result;
+			} finally { aiCompileOutput = undefined; }
+		},
+		duplicateProfile: async (target, request, signal, progress, assertCurrent) => {
+			const result = await arduinoCLI.duplicateBuildProfileForAssistant(target, request, signal, progress, assertCurrent);
+			if (result.status === 'success') {
+				try { sendBuildProfiles(); } catch { result.notes.push('The profile was saved; reopen Arduino Home to refresh the profile list.'); }
+			}
+			return result;
+		},
 		discover: (kind, signal) => arduinoCLI.discoverForAssistant(kind, signal),
 		query: (query, signal) => arduinoCLI.queryForAssistant(query, signal),
 		decode: (target, log, signal, progress) => arduinoCLI.decodeBacktraceForAssistant(target, log, signal, progress),
@@ -690,25 +707,10 @@ function vsCommandUpload(): Disposable {
 
 function updateProfileStatusBarText() {
 	const profiles = arduinoYaml.listProfiles() || [];
-	let profile = arduinoProject.getCompileProfile();
-
-	// If the current profile is missing or invalid, default to first in list
-	if (!profile || (profile !== 'default_profile' && profiles.indexOf(profile) === -1)) {
-		if (profiles.length > 0) {
-			profile = profiles[0];
-			arduinoProject.setCompileProfile(profile);
-
-			// Also notify the webview if needed
-			VueWebviewPanel.sendMessage({
-				command: ARDUINO_MESSAGES.SET_COMPILE_PROFILE,
-				errorMessage: '',
-				payload: profile,
-			});
-		} else {
-			profile = "<none>";
-		}
-	}
-
+	const selected = arduinoProject.getCompileProfile();
+	// A passive refresh must not persist a new selection when profiles are added,
+	// removed, or edited. Selection changes belong to the explicit Home/quick-pick actions.
+	const profile = selected && (selected === 'default_profile' || profiles.includes(selected)) ? selected : '<none>';
 	profileStatusBarItem.text = `$(symbol-array) ${profile}`;
 }
 function vsCommandProfile(): Disposable {
@@ -754,9 +756,21 @@ function vsCommandCompile(clean: boolean = false): Disposable {
 }
 function vsCommandActivateBuildProfiles(): Disposable {
 	return commands.registerCommand(profileActivateCommandName, async () => {
-		arduinoYaml.setProfileStatus(PROFILES_STATUS.ACTIVE);
+		activateBuildProfiles();
 		window.showInformationMessage("Build Profiles activated");
 	});
+}
+export function activateBuildProfiles(): void {
+	arduinoYaml.setProfileStatus(PROFILES_STATUS.ACTIVE);
+	const profiles = arduinoYaml.listProfiles() || [];
+	const selected = arduinoProject.getCompileProfile();
+	// Explicit activation retains the manual workflow's initial selection. A
+	// passive file refresh or assistant profile save must never invoke this helper.
+	if (profiles.length && (!selected || (selected !== 'default_profile' && !profiles.includes(selected)))) {
+		arduinoProject.setCompileProfile(profiles[0]);
+		VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.SET_COMPILE_PROFILE, errorMessage: '', payload: profiles[0] });
+	}
+	updateStateCompileUpload();
 }
 function vsCommandDeactivateBuildProfiles(): Disposable {
 	return commands.registerCommand(profileDeactivateCommandName, async () => {
