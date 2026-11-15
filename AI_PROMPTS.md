@@ -250,7 +250,9 @@ for other Arduino operations to finish.
 > 10 seconds, with an 8192-byte output limit. Summarize the readings and error
 > messages, show the relevant text, and explain why capture stopped.
 
-**What you get:** Captured text, elapsed time, the stop reason, and any truncation.
+**What you get:** An **AI Serial Capture** panel shows a redacted preview while
+capture runs. When it finishes, the assistant receives the collected text, elapsed
+time, stop reason, and any truncation for analysis.
 An empty capture is inconclusive. The assistant cannot verify which firmware is
 running or infer a physical measurement that the firmware did not report.
 
@@ -258,6 +260,30 @@ Capture stops an existing VS Code Serial Monitor on that port and leaves it stop
 Opening the port can reset some boards. The capture duration includes startup;
 early boot messages may be missed. See [serial capture limits](AI_ASSISTANTS.md#serial-capture)
 if you need a different duration or output size.
+
+## Diagnose what happens when I use my board's controls
+
+Use firmware that prints useful messages when you press buttons or use its
+touchscreen. Replace `[port]` with the exact detected port and `115200` with the
+firmware's baud rate. Wait for other Arduino operations to finish.
+
+> Capture serial output from [port] at 115200 baud while I use the board's
+> touchscreen, for up to 60 seconds with a 65536-byte output limit. I'll press
+> Stop capture in the AI Serial Capture panel when I'm finished. Then analyze
+> the collected messages, explain any errors, and tell me what the messages
+> reveal about the actions I tried.
+
+**What you get:** The panel shows complete lines as they arrive, with sensitive
+values redacted. Use the board, then press **Stop capture** to return the collected
+text to the assistant for analysis. The assistant receives it at the end of capture;
+it does not read the live preview. Capture may finish sooner if it reaches the time
+or output limit. Adjust the prompt to name the controls you want to test.
+
+After capture finishes, you can **Copy** the output or **Save** it to a file you
+choose. The panel retains only the latest capture in memory until another capture
+or a VS Code reload. Closing it does not stop capture. Canceling the AI request
+is different from pressing **Stop capture** and may prevent the assistant from
+receiving the collected text. See [serial capture limits](AI_ASSISTANTS.md#serial-capture).
 
 ## Watch my board's live output in VS Code
 
@@ -298,7 +324,8 @@ for other Arduino operations to finish; this action restarts the running firmwar
 > successful. Report any uncertain reset or missing output, and do not repeat the reset.
 
 **What you get:** One reset attempt after the serial connection is listening,
-followed by captured startup text and analysis. The result reports the reset-signal
+with startup lines visible in **AI Serial Capture**, followed by captured text
+and analysis. You can press **Stop capture** to finish collecting early. The result reports the reset-signal
 outcome, any reconnection, why capture stopped, and possible missing messages.
 Successful signal delivery or an empty log does not establish successful startup.
 It does not rebuild or upload firmware. Serial Monitor remains stopped afterward.
@@ -320,7 +347,7 @@ or profile in Arduino Home and wait for other Arduino operations to finish.
 
 **What you get:** Startup capture followed by the visible live monitor, using only
 the integration. The capture connection closes before the monitor opens. Captured
-startup text appears in the assistant's response, not in the monitor pane, and
+startup text appears in **AI Serial Capture** and the assistant's response, not in the monitor pane, and
 messages during the handoff can be missed. Starting the monitor can itself reset
 some boards. A successful reset signal does not prove that firmware initialized.
 

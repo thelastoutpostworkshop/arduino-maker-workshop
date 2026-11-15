@@ -69,6 +69,11 @@ a supported ESP32 and analyze its startup messages. See the
 [AI assistant guide](AI_ASSISTANTS.md) for setup and limitations, and
 [AI prompts for your Arduino projects](AI_PROMPTS.md) for practical goals and copyable prompts.
 
+During ordinary or startup capture, **AI Serial Capture** shows a redacted live
+preview in VS Code. Press **Stop capture** after trying your board's controls to
+send the collected text to the assistant for analysis. Captures remain limited
+to 60 seconds and 64 KiB; finished output can be copied or saved to a file you choose.
+
 ### Profiles Manager (Reproducible build profiles)
 
 ![new sketch](.readme/profiles_manager.gif)

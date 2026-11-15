@@ -14,6 +14,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 7. Serial capture (completed)
 - [x] 7a. Firmware restart and startup capture (completed)
 - [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
+- [ ] 7c. Live AI Serial Capture panel (implemented; AI-client and hardware validation pending)
 - [ ] 8. Build profile creation, duplication, and selection (implemented; AI-client validation pending)
 - [ ] 9. Board-platform discovery and installation
 - [ ] 10. Serial command and response
@@ -21,7 +22,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
-Finish the remaining firmware upload, monitor, and profile AI-client checks, then
+Finish the remaining firmware upload, monitor, capture panel, and profile AI-client checks, then
 prioritize board-platform setup. Per-request compile verbosity is a smaller
 improvement that can be implemented earlier. Serial command and response builds on
 validated upload and capture workflows. New tool names below are proposed until implemented.
@@ -183,6 +184,23 @@ including opening it after a successful ESP32 restart and startup capture.
 - [ ] Commit this step.
 
 Suggested commit: `Add MCP Serial Monitor controls`
+
+## 7c. Live AI Serial Capture panel
+
+Let users watch a capture while operating their board, then finish collection
+early so the assistant can analyze the messages already received.
+
+- [x] Automatically show a dedicated AI Serial Capture panel for ordinary capture and reset/startup capture, using the existing capture connection and bounded transcript.
+- [x] Show redacted complete-line previews, capture settings and status, then the authoritative final bounded transcript, metadata, errors, and reset details where applicable. Keep device text out of MCP progress notifications; assistants receive the transcript at completion.
+- [x] Add Stop capture to complete collection early with `success` and `stopReason: user_stop`, retaining collected text for analysis. Preserve cancellation and client-disconnect semantics, existing duration/output limits, port cleanup, and no reset replay.
+- [x] Retain only the latest capture in memory until the next capture or VS Code reload. Closing the panel does not stop capture. Offer Copy and user-directed Save for finished output only.
+- [x] Document the panel, Stop versus Cancel, retained output, and a touchscreen capture-and-analysis workflow in the user guides; no additional MCP tool is needed.
+- [x] Run automated panel, completion observer, preview redaction/bounds, stop, cancellation, lifecycle, and export tests (631 AI tests, including 95 CLI integration tests). Typecheck and extension build pass; lint reports no errors and 52 existing warnings. Check active and completed panel layouts at wide and narrow widths.
+- [ ] In an AI client, capture while using the board's touchscreen, watch the live preview, press Stop capture, and confirm the assistant analyzes the collected text with `user_stop`. Repeat after a supported ESP32 restart; verify no reset replay and correct final reset details.
+- [ ] Verify duration and output limits, silent firmware, split/incomplete lines, redaction, cancellation, client disconnect, device removal and reconnection, and Serial Monitor reuse. Confirm panel status matches the assistant result when context changes at completion.
+- [ ] Verify closing the panel leaves capture running, a new capture replaces the previous in-memory result, reload clears retained data, and Copy/Save become available only after completion. Check the chosen save file contains the displayed final output.
+
+Suggested commit: `Show live AI serial capture with user stop`
 
 ## 8. Build profile creation, duplication, and selection
 

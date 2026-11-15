@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { resetAndCaptureSerial, type ResetSerialCaptureOptions } from '../resetSerialCapture';
 import { AiBridgeError } from '../contracts';
+import type { SerialCaptureSnapshot } from '../serialCapture';
 
 interface Behavior {
     noControls?: boolean;
@@ -23,6 +24,7 @@ interface Behavior {
     noResetReply?: boolean;
     lateOpenReply?: boolean;
     outputDuringReset?: boolean;
+    delayInitialOpenReply?: boolean;
 }
 
 function fixture(t: TestContext, behavior: Behavior = {}) {
@@ -90,6 +92,7 @@ function fixture(t: TestContext, behavior: Behavior = {}) {
                     opens++;
                     if (!behavior.noOpenReply) {
                         if (behavior.lateOpenReply && opens > 1) setTimeout(() => reply('open'), 800);
+                        else if (behavior.delayInitialOpenReply && opens === 1) setTimeout(() => reply('open'), 30);
                         else reply('open');
                     }
                     if (opens === 1) client.write('old buffered text before reset\\n');
@@ -146,6 +149,98 @@ async function waitFor(predicate: () => boolean): Promise<void> {
         await new Promise(resolve => setTimeout(resolve, 5));
     }
 }
+
+test('user stop before reset capture and during setup never asserts reset', async t => {
+    const before = fixture(t);
+    const stopped = new AbortController();
+    stopped.abort();
+    const snapshots: SerialCaptureSnapshot[] = [];
+    const initial = await before.run({ stopSignal: stopped.signal, onUpdate: snapshot => snapshots.push(snapshot) });
+    assert.equal(initial.status, 'success');
+    assert.equal(initial.stopReason, 'user_stop');
+    assert.equal(initial.reset.status, 'not_attempted');
+    assert.equal(before.children.length, 0);
+    assert.equal(snapshots.at(-1)?.captureStartedAt, undefined);
+
+    const setup = fixture(t, { noOpenReply: true });
+    const stop = new AbortController();
+    const pending = setup.run({ stopSignal: stop.signal });
+    await waitFor(() => setup.commands().some(command => command.startsWith('OPEN ')));
+    stop.abort();
+    const result = await pending;
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'user_stop');
+    assert.equal(result.reset.status, 'not_attempted');
+    assert.equal(setup.commands().includes('CONFIGURE rts on'), false);
+});
+
+test('user stop during reset releases control lines once and preserves partial complete text without claiming reset completion', async t => {
+    const f = fixture(t, { delayInitialOpenReply: true, outputDuringReset: true, output: 'early boot\npassword=unfinished' });
+    const stop = new AbortController();
+    const snapshots: SerialCaptureSnapshot[] = [];
+    const result = await f.run({ stopSignal: stop.signal, onUpdate: snapshot => {
+        snapshots.push(snapshot);
+        if (snapshot.output.includes('early boot')) { stop.abort(); }
+    } }, { resetPulseMs: 500 });
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.stopReason, 'user_stop');
+    assert.equal(result.reset.status, 'uncertain');
+    assert.equal(result.startupOutputMayBeIncomplete, true);
+    assert.equal(result.output, 'early boot\n');
+    assert.equal(result.error, undefined);
+    assert.equal(snapshots.at(-1)?.captureStartedAt, result.reset.startedAt);
+    assert.ok(snapshots.some(snapshot => !snapshot.truncated));
+    const commands = f.commands();
+    assert.equal(commands.filter(command => command === 'CONFIGURE rts on').length, 1);
+    assert.deepEqual(commands.slice(-4), ['CONFIGURE rts off', 'CONFIGURE dtr off', 'CLOSE', 'QUIT']);
+});
+
+test('reset live snapshots remain redacted and callback failure cannot interrupt user stop or cleanup', async t => {
+    const f = fixture(t, { delayInitialOpenReply: true });
+    const stop = new AbortController();
+    const snapshots: SerialCaptureSnapshot[] = [];
+    const result = await f.run({ stopSignal: stop.signal, onUpdate: snapshot => {
+        snapshots.push(snapshot);
+        if (snapshot.output.includes('boot ready')) { stop.abort(); }
+        throw new Error('closed view');
+    } });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'user_stop');
+    assert.equal(result.reset.status, 'signal_sent');
+    assert.equal(snapshots.at(-1)?.output, result.output);
+    assert.doesNotMatch(JSON.stringify(snapshots), /private-capture-secret|old buffered/);
+    assert.ok(snapshots.every(snapshot => !snapshot.output || snapshot.output.endsWith('\n')));
+    assert.equal(f.children[0].exitCode, 0);
+});
+
+test('user stop while reconnecting preserves the gap and does not synthesize a timeout or repeat reset', async t => {
+    const f = fixture(t, { disconnect: 'after_reset' });
+    const stop = new AbortController();
+    const result = await f.run({ stopSignal: stop.signal, reconnectPort: async () => { stop.abort(); return null; } });
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.stopReason, 'user_stop');
+    assert.equal(result.error, undefined);
+    assert.match(result.output, /before disconnect/);
+    assert.equal(result.startupOutputMayBeIncomplete, true);
+    assert.equal(f.commands().filter(command => command === 'CONFIGURE rts on').length, 1);
+});
+
+test('external cancellation supersedes user stop and actual reset failures remain failures', async t => {
+    const f = fixture(t);
+    const stop = new AbortController();
+    const result = await f.run({ stopSignal: stop.signal, onUpdate: snapshot => {
+        if (snapshot.output.includes('boot ready')) { stop.abort(); f.controller.abort(); }
+    } });
+    assert.equal(result.status, 'canceled');
+    assert.equal(result.stopReason, 'canceled');
+    const failed = fixture(t, { disconnect: 'during_reset' });
+    const failureStop = new AbortController();
+    const failure = await failed.run({ stopSignal: failureStop.signal,
+        reconnectPort: async () => { failureStop.abort(); return null; } });
+    assert.equal(failure.status, 'failed');
+    assert.equal(failure.stopReason, 'user_stop');
+    assert.equal(failure.error?.code, 'RESET_UNCERTAIN');
+});
 
 test('reset capture confirms reader readiness before one pulse and returns bounded redacted startup text', async t => {
     const f = fixture(t, { splitReplies: true });
@@ -323,12 +418,16 @@ test('reset capture stops on changed context and force-stops a helper that ignor
     const f = fixture(t, { ignoreQuit: true, silent: true });
     let changed = false;
     const pending = f.run({ assertCurrent: () => { if (changed) { throw new AiBridgeError('STALE_INPUT', 'Target changed.'); } } }, { cleanupTimeoutMs: 100 });
-    await waitFor(() => f.commands().includes('CONFIGURE rts on'));
+    // Isolate the periodic capture guard from synchronous reset-command guards.
+    // Otherwise either guard can observe the change first, with different stop reasons.
+    await waitFor(() => f.progress.some(message => message.startsWith('Reset signal sent.')));
     changed = true;
     const result = await pending;
     assert.equal(result.status, 'failed');
     assert.equal(result.error?.code, 'STALE_INPUT');
     assert.equal(result.stopReason, 'context_changed');
+    assert.equal(result.reset.status, 'signal_sent');
+    assert.ok(f.commands().includes('QUIT'));
     assert.ok(f.children[0].exitCode !== null || f.children[0].signalCode !== null);
 });
 

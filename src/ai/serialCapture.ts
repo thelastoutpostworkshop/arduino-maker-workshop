@@ -6,8 +6,19 @@ import { StringDecoder } from 'node:string_decoder';
 import { type OperationProgress, type SerialCaptureRequest } from './contracts';
 import { redactText } from './redaction';
 import { validateSerialCapture } from './toolInputs';
+import { serialCaptureUpdates, serialSnapshotText } from './serialCaptureUpdates';
 
-export type SerialCaptureStopReason = 'duration' | 'output_limit' | 'canceled' | 'process_exit' | 'context_changed';
+export type SerialCaptureStopReason = 'duration' | 'output_limit' | 'user_stop' | 'canceled' | 'process_exit' | 'context_changed';
+
+export interface SerialCaptureSnapshot {
+    output: string;
+    stderr: string;
+    receivedBytes: number;
+    returnedBytes: number;
+    truncated: boolean;
+    stderrTruncated: boolean;
+    captureStartedAt?: string;
+}
 
 export interface SerialCaptureResult {
     schemaVersion: 1;
@@ -33,6 +44,8 @@ export interface SerialCaptureOptions {
     executable: string;
     request: SerialCaptureRequest;
     signal: AbortSignal;
+    stopSignal?: AbortSignal;
+    onUpdate?: (snapshot: SerialCaptureSnapshot) => void;
     sensitiveValues?: readonly string[];
     assertCurrent: () => void;
     progress?: (value: OperationProgress) => void;
@@ -49,6 +62,7 @@ const CONTEXT_CHECK_MS = 100;
 class CapturedPrefix {
     private readonly bytes: Buffer;
     private length = 0;
+    private completeLength = 0;
     public receivedBytes = 0;
 
     public constructor(public readonly limit: number) {
@@ -59,13 +73,15 @@ class CapturedPrefix {
         this.receivedBytes = Math.min(Number.MAX_SAFE_INTEGER, this.receivedBytes + chunk.length);
         const length = Math.min(chunk.length, this.limit - this.length);
         chunk.copy(this.bytes, this.length, 0, length);
+        const newline = chunk.subarray(0, length).lastIndexOf(10);
+        if (newline >= 0) { this.completeLength = this.length + newline + 1; }
         this.length += length;
     }
 
     public text(discardIncompleteLine: boolean): { text: string; omittedLine: boolean } {
         let length = this.length;
         if (discardIncompleteLine && length && this.bytes[length - 1] !== 10) {
-            length = this.bytes.subarray(0, length).lastIndexOf(10) + 1;
+            length = this.completeLength;
         }
         // A partial final UTF-8 character cannot leak into the result as a broken
         // byte prefix. Invalid complete input is decoded as ordinary UTF-8 text.
@@ -101,8 +117,23 @@ export async function captureSerialOutput(
     let error: SerialCaptureResult['error'];
     let outputLimited = false;
     let stderrLimited = false;
+    let captureStartedAt: string | undefined;
+    let finalizing = false;
+    const updates = serialCaptureUpdates(options.onUpdate, () => {
+        const rawOutput = stdout.text(true);
+        const rawError = stderr.text(true);
+        const output = serialSnapshotText(rawOutput.text, request.maxOutputBytes, secrets);
+        const diagnostic = serialSnapshotText(rawError.text, STDERR_LIMIT, secrets);
+        return { output: output.text, stderr: diagnostic.text, receivedBytes: stdout.receivedBytes,
+            returnedBytes: Buffer.byteLength(output.text), truncated: outputLimited || output.truncated || (finalizing && rawOutput.omittedLine),
+            stderrTruncated: stderrLimited || diagnostic.truncated || (finalizing && rawError.omittedLine),
+            ...(captureStartedAt ? { captureStartedAt } : {}) };
+    });
 
     const result = (exitCode: number | null, signal: NodeJS.Signals | null): SerialCaptureResult => {
+        finalizing = true;
+        updates.flush();
+        if (stopReason === 'user_stop' && options.signal.aborted) { stopReason = 'canceled'; }
         const completedAt = Date.now();
         const reason = stopReason ?? 'process_exit';
         // A bounded stop can split a credential across OS chunks. Discard its
@@ -134,6 +165,7 @@ export async function captureSerialOutput(
         stopReason = 'canceled';
         return result(null, null);
     }
+    if (options.stopSignal?.aborted) { stopReason = 'user_stop'; return result(null, null); }
     try {
         options.assertCurrent();
         options.progress?.({ message: `Capturing serial output from ${request.port} at ${request.baudRate} baud.` });
@@ -149,6 +181,7 @@ export async function captureSerialOutput(
         stopReason = 'canceled';
         return result(null, null);
     }
+    if (options.stopSignal?.aborted) { stopReason = 'user_stop'; return result(null, null); }
 
     return new Promise((resolve) => {
         let child: ChildProcess;
@@ -160,6 +193,7 @@ export async function captureSerialOutput(
         let treeKillCompleted: Promise<void> | undefined;
         const cleanup = () => {
             options.signal.removeEventListener('abort', onAbort);
+            options.stopSignal?.removeEventListener('abort', onStop);
             if (deadline) { clearTimeout(deadline); }
             if (contextTimer) { clearInterval(contextTimer); }
             if (killTimer) { clearTimeout(killTimer); }
@@ -170,7 +204,13 @@ export async function captureSerialOutput(
             if (captureCwd) { try { rmdirSync(captureCwd); } catch { /* Preserve anything unexpectedly created there. */ } }
         };
         const stop = (reason: SerialCaptureStopReason) => {
+            if (reason === 'canceled' && stopReason === 'user_stop') { stopReason = 'canceled'; }
             if (closed || stopReason) { return; }
+            if (reason === 'user_stop' && (child.exitCode !== null || child.signalCode !== null)) {
+                stopReason = 'process_exit';
+                error ??= { code: 'SERIAL_MONITOR_EXITED', message: 'Serial monitor exited before the requested capture ended. The port may be unavailable, busy, or disconnected.' };
+                return;
+            }
             stopReason = reason;
             const pid = child.pid;
             if (!pid || !Number.isSafeInteger(pid) || pid <= 0) { return; }
@@ -201,6 +241,7 @@ export async function captureSerialOutput(
             }
         };
         const onAbort = () => stop('canceled');
+        const onStop = () => stop('user_stop');
         const checkContext = () => {
             if (closed || stopReason) { return; }
             try { options.assertCurrent(); } catch (failure) {
@@ -214,6 +255,8 @@ export async function captureSerialOutput(
 
         try {
             captureCwd = mkdtempSync(path.join(tmpdir(), 'amw-serial-capture-'));
+            captureStartedAt = new Date().toISOString();
+            updates.schedule();
             child = (dependencies.spawn ?? spawn)(options.executable, [
                 'monitor', '--port', request.port, '--protocol', 'serial',
                 '--config', `baudrate=${request.baudRate},bits=8,parity=none,stop_bits=1`, '--quiet', '--no-color'
@@ -233,6 +276,7 @@ export async function captureSerialOutput(
         child.stdout?.on('data', (chunk: Buffer) => {
             if (stopReason) { return; }
             stdout.append(chunk);
+            updates.schedule();
             if (stdout.receivedBytes >= request.maxOutputBytes) {
                 outputLimited = true;
                 stop('output_limit');
@@ -241,6 +285,7 @@ export async function captureSerialOutput(
         child.stderr?.on('data', (chunk: Buffer) => {
             if (stopReason) { return; }
             stderr.append(chunk);
+            updates.schedule();
             if (stderr.receivedBytes >= STDERR_LIMIT) {
                 stderrLimited = true;
                 if (!stopReason) {
@@ -260,20 +305,22 @@ export async function captureSerialOutput(
             if (stopReason && process.platform !== 'win32' && child.pid) {
                 try { process.kill(-child.pid, 'SIGKILL'); } catch { /* The group has already exited. */ }
             }
-            cleanup();
             child.stdin?.destroy();
             if (!stopReason) {
                 stopReason = 'process_exit';
                 error ??= { code: 'SERIAL_MONITOR_EXITED', message: 'Serial monitor exited before the requested capture ended. The port may be unavailable, busy, or disconnected.' };
             }
             await treeKillCompleted;
+            cleanup();
             removeWorkingDirectory();
             resolve(result(child.pid ? code : null, signal));
         });
         options.signal.addEventListener('abort', onAbort, { once: true });
+        options.stopSignal?.addEventListener('abort', onStop, { once: true });
         contextTimer = setInterval(checkContext, CONTEXT_CHECK_MS);
         contextTimer.unref();
         deadline = setTimeout(() => stop('duration'), Math.max(0, request.durationMs - (Date.now() - startedAt)));
         if (options.signal.aborted) { onAbort(); }
+        else if (options.stopSignal?.aborted) { onStop(); }
     });
 }

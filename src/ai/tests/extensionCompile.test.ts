@@ -44,6 +44,7 @@ interface TestedCli {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<serialCapture.SerialCaptureResult>;
     resetAndCaptureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<resetSerialCapture.ResetSerialCaptureResult>;
+    publishCaptureResultForAssistant(original: serialCapture.SerialCaptureResult, result: serialCapture.SerialCaptureResult | resetSerialCapture.ResetSerialCaptureResult): void;
     uploadForAssistant(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     startSerialMonitorForAssistant(target: ProjectInspection, request: SerialMonitorStartRequest, signal: AbortSignal,
@@ -93,6 +94,18 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     const cache = new Map<string, string>();
     const inventories: unknown[] = [];
     const outdatedInventories: unknown[] = [];
+    const captureView = {
+        sessions: [] as { id: string; sketchName: string; request: SerialCaptureRequest; reset: boolean; onStop: () => void }[],
+        updates: [] as { id: string; snapshot: serialCapture.SerialCaptureSnapshot }[],
+        progress: [] as { id: string; message: string }[],
+        completions: [] as { id: string; result: serialCapture.SerialCaptureResult | resetSerialCapture.ResetSerialCaptureResult }[],
+        failures: [] as { id: string; issue: { code: string; message: string } }[],
+        detached: [] as string[],
+        throws: new Set<'begin' | 'update' | 'progress' | 'complete' | 'fail' | 'detachStop'>(),
+    };
+    const checkCaptureView = (method: Parameters<typeof captureView.throws.add>[0]) => {
+        if (captureView.throws.has(method)) { throw new Error(`Capture view ${method} failed.`); }
+    };
     const cancelListeners = new Set<() => void>();
     let cancellationRequested = false;
     let verboseCompile: boolean | undefined;
@@ -129,6 +142,21 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     const compileStatusBarItem = { text: 'idle' };
     const extension: Record<string, unknown> = {
         arduinoExtensionChannel: outputChannel,
+        aiSerialCaptureView: {
+            begin: (options: { sketchName: string; request: SerialCaptureRequest; reset: boolean; onStop: () => void }) => {
+                const id = `capture-${captureView.sessions.length + 1}`;
+                captureView.sessions.push({ id, ...options }); checkCaptureView('begin'); return id;
+            },
+            update: (id: string, snapshot: serialCapture.SerialCaptureSnapshot) => {
+                captureView.updates.push({ id, snapshot }); checkCaptureView('update');
+            },
+            progress: (id: string, message: string) => { captureView.progress.push({ id, message }); checkCaptureView('progress'); },
+            complete: (id: string, result: serialCapture.SerialCaptureResult | resetSerialCapture.ResetSerialCaptureResult) => {
+                captureView.completions.push({ id, result }); checkCaptureView('complete');
+            },
+            fail: (id: string, issue: { code: string; message: string }) => { captureView.failures.push({ id, issue }); checkCaptureView('fail'); },
+            detachStop: (id: string) => { captureView.detached.push(id); checkCaptureView('detachStop'); },
+        },
         compileOutputView: outputView, compileStatusBarItem,
         compileStatusBarExecuting: 'compiling', compileStatusBarNotExecuting: 'idle',
         uploadStatusBarItem: { text: 'idle' }, uploadStatusBarExecuting: 'uploading', uploadStatusBarNotExecuting: 'idle',
@@ -219,7 +247,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     const compile = (signal = new AbortController().signal, selected = target()) => cli.compileForAssistant(selected, signal, (value) => progress.push(value));
     return {
         cli, sketch, configurationPath, configuration, workspace, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories,
-        compileStatusBarItem, target, compile,
+        compileStatusBarItem, target, compile, captureView,
         install: (library = 'ArduinoJson', version = '7.3.0', signal = new AbortController().signal, guard = () => {}) =>
             cli.installLibraryForAssistant(target(), library, version, signal, value => progress.push(value), guard, (value, outdated) => { inventories.push(value); outdatedInventories.push(outdated); }),
         marker: (selected = target()) => JSON.parse(fs.readFileSync(path.join(selected.buildPath, 'compile_result.json'), 'utf8')) as { result: boolean; fingerprint: string },
@@ -1134,6 +1162,241 @@ function resetCaptureResult(request = serialRequest): resetSerialCapture.ResetSe
         connection: { readyAt: '2026-01-01T00:00:00.000Z', initialPort: request.port, finalPort: request.port, reconnectCount: 0 },
         startupOutputMayBeIncomplete: false };
 }
+
+function capturePanelHost(t: TestContext, reset: boolean) {
+    const f = reset ? resetCaptureHost(t) : host(t);
+    if (!reset) { f.setDiscovery({ stdout: JSON.stringify(serialDiscovery) }); }
+    return { ...f, run: reset ? f.resetCapture : f.capture,
+        result: () => reset ? resetCaptureResult() : serialResult(),
+        engine: (callback: (options: serialCapture.SerialCaptureOptions | resetSerialCapture.ResetSerialCaptureOptions) => Promise<serialCapture.SerialCaptureResult>) => {
+            f.onCapture(callback);
+            f.onResetCapture(async options => await callback(options) as resetSerialCapture.ResetSerialCaptureResult);
+        },
+    };
+}
+
+test('capture panels receive redacted bounded previews and only the authoritative final result', async t => {
+    for (const reset of [false, true]) {
+        const f = capturePanelHost(t, reset);
+        const initialChannel = [...f.channel];
+        const initialDisplay = [...f.displayed];
+        const snapshot: serialCapture.SerialCaptureSnapshot = {
+            output: 'password=x\n'.repeat(372), stderr: 'api_key=y\n'.repeat(800),
+            receivedBytes: 4092, returnedBytes: 4092, truncated: false, stderrTruncated: false,
+            captureStartedAt: '2026-01-01T00:00:00.000Z',
+        };
+        f.engine(async options => {
+            options.progress?.({ message: 'Listening for serial lines.' });
+            options.onUpdate?.(snapshot);
+            return f.result();
+        });
+        const original = await f.run();
+        const session = f.captureView.sessions[0];
+        assert.equal(session.sketchName, 'Blink');
+        assert.equal(session.reset, reset);
+        assert.deepEqual(session.request, serialRequest);
+        const preview = f.captureView.updates[0];
+        assert.equal(preview.id, session.id);
+        assert.ok(Buffer.byteLength(preview.snapshot.output) <= serialRequest.maxOutputBytes);
+        assert.ok(Buffer.byteLength(preview.snapshot.stderr) <= 8192);
+        assert.equal(preview.snapshot.returnedBytes, Buffer.byteLength(preview.snapshot.output));
+        assert.equal(preview.snapshot.truncated, true);
+        assert.equal(preview.snapshot.stderrTruncated, true);
+        assert.ok(!preview.snapshot.output || preview.snapshot.output.endsWith('\n'), 'The bounded preview must end on a complete line.');
+        assert.ok(!preview.snapshot.stderr || preview.snapshot.stderr.endsWith('\n'), 'Bounded diagnostics must end on a complete line.');
+        assert.doesNotMatch(JSON.stringify(preview), /password=x|api_key=y/);
+        assert.match(preview.snapshot.output, /password=<redacted>/);
+        assert.match(snapshot.output, /password=x/, 'Preview filtering must not mutate engine snapshots.');
+        assert.ok(f.captureView.progress.some(event => event.id === session.id && event.message === 'Listening for serial lines.'));
+        assert.doesNotMatch(JSON.stringify(f.progress), /password=|api_key=/);
+        assert.deepEqual(f.displayed, initialDisplay, 'Capture must not send serial output to Arduino CLI Output.');
+        assert.deepEqual(f.channel, initialChannel, 'Capture must not add serial output to the extension output channel.');
+        assert.equal(f.captureView.completions.length, 0, 'Backend completion waits for the operation guard and final redaction.');
+        assert.deepEqual(f.captureView.detached, [session.id]);
+        const final: serialCapture.SerialCaptureResult = { ...original, status: 'failed', stopReason: 'context_changed',
+            output: 'Final redacted text\n', returnedBytes: 20, error: { code: 'STALE_INPUT', message: 'Capture context changed.' } };
+        f.cli.publishCaptureResultForAssistant(original, final);
+        assert.equal(f.captureView.completions.length, 1);
+        assert.equal(f.captureView.completions[0].id, session.id);
+        assert.equal(f.captureView.completions[0].result, final);
+        f.cli.publishCaptureResultForAssistant(original, original);
+        assert.equal(f.captureView.completions.length, 1, 'A duplicate publication cannot restore an earlier success.');
+
+        // Engine snapshots have already been redacted. A literal secret that also
+        // occurs inside the replacement marker can expand again in the CLI guard.
+        const repeatedRedaction: serialCapture.SerialCaptureSnapshot = { ...snapshot,
+            output: '<redacted>\n'.repeat(372), stderr: '\u00e9<redacted>\n'.repeat(620),
+        };
+        f.engine(async options => { options.onUpdate?.(repeatedRedaction); return f.result(); });
+        const target = f.target();
+        target.compileArgs = ['--build-property', 'build.extra_flags=-DWIFI_PASSWORD="a"'];
+        if (reset) {
+            await f.cli.resetAndCaptureSerialForAssistant(target, serialRequest, new AbortController().signal, () => {}, () => {});
+        } else {
+            await f.cli.captureSerialForAssistant(target, serialRequest, new AbortController().signal, () => {}, () => {});
+        }
+        const expanded = f.captureView.updates.at(-1)!.snapshot;
+        assert.match(expanded.output, /<red<redacted>cted>/, 'The fixture must exercise redaction expansion on an already redacted line.');
+        assert.ok(Buffer.byteLength(expanded.output) <= serialRequest.maxOutputBytes);
+        assert.ok(Buffer.byteLength(expanded.stderr) <= 8192);
+        assert.equal(expanded.returnedBytes, Buffer.byteLength(expanded.output));
+        assert.equal(expanded.truncated, true);
+        assert.equal(expanded.stderrTruncated, true);
+        assert.ok(!expanded.output || expanded.output.endsWith('\n'));
+        assert.ok(!expanded.stderr || expanded.stderr.endsWith('\n'));
+        assert.doesNotMatch(expanded.output + expanded.stderr, /\ufffd/);
+    }
+});
+
+test('capture result publication retains its own session identity after a newer capture starts', async t => {
+    const f = capturePanelHost(t, false);
+    f.engine(async () => f.result());
+    const first = await f.run();
+    const second = await f.run();
+    const [firstSession, secondSession] = f.captureView.sessions;
+    assert.notEqual(firstSession.id, secondSession.id);
+    f.cli.publishCaptureResultForAssistant({ ...first }, first);
+    assert.equal(f.captureView.completions.length, 0, 'Unrecognized result objects cannot finalize a capture.');
+    f.cli.publishCaptureResultForAssistant(first, first);
+    assert.equal(f.captureView.completions[0].id, firstSession.id, 'An older result must not be attributed to the latest panel session.');
+    f.cli.publishCaptureResultForAssistant(second, second);
+    assert.equal(f.captureView.completions[1].id, secondSession.id);
+    f.cli.publishCaptureResultForAssistant(first, first);
+    f.cli.publishCaptureResultForAssistant(second, second);
+    assert.equal(f.captureView.completions.length, 2);
+});
+
+test('panel Stop capture preserves partial success and owns the lock through capture cleanup', async t => {
+    for (const reset of [false, true]) {
+        const f = capturePanelHost(t, reset);
+        const controller = new AbortController();
+        let entered!: () => void, release!: () => void;
+        const started = new Promise<void>(resolve => { entered = resolve; });
+        const cleanup = new Promise<void>(resolve => { release = resolve; });
+        let captureSignal: AbortSignal | undefined, stopSignal: AbortSignal | undefined;
+        f.engine(async options => {
+            captureSignal = options.signal; stopSignal = options.stopSignal;
+            options.onUpdate?.({ ...serialResult(), output: 'Touch: button 1\n' });
+            entered();
+            await new Promise<void>(resolve => options.stopSignal!.addEventListener('abort', () => resolve(), { once: true }));
+            await cleanup;
+            return { ...f.result(), output: 'Touch: button 1\n', stopReason: 'user_stop' };
+        });
+        const pending = f.run(serialRequest, controller.signal);
+        await started;
+        f.captureView.sessions[0].onStop();
+        assert.equal(stopSignal?.aborted, true);
+        assert.equal(captureSignal?.aborted, false);
+        assert.equal(controller.signal.aborted, false);
+        assert.equal(f.cli.compileOrUploadRunning, true);
+        assert.equal((await f.compile()).status, 'busy');
+        await assert.rejects(f.cli.runArduinoCommand(() => ['core', 'install', 'esp32:esp32'], 'install', { caching: 1, ttl: 0 }), { code: 'BUSY' });
+        assert.equal(f.captureView.completions.length, 0);
+        release();
+        const result = await pending;
+        assert.equal(result.status, 'success');
+        assert.equal(result.stopReason, 'user_stop');
+        assert.equal(result.output, 'Touch: button 1\n');
+        assert.equal(f.cli.compileOrUploadRunning, false);
+        f.cli.publishCaptureResultForAssistant(result, result);
+        assert.equal(f.captureView.completions[0].result, result);
+        assert.equal(f.captureView.detached.length, 1);
+    }
+});
+
+test('panel Stop during preparation finishes without starting capture or replaying a reset', async t => {
+    for (const reset of [false, true]) {
+        const f = capturePanelHost(t, reset);
+        let entered!: () => void, release!: () => void, engineCalls = 0;
+        const preparing = new Promise<void>(resolve => { entered = resolve; });
+        const preparation = new Promise<void>(resolve => { release = resolve; });
+        f.onStopMonitor(async () => { entered(); await preparation; return true; });
+        f.engine(async () => { engineCalls++; return f.result(); });
+        const controller = new AbortController();
+        const pending = f.run(serialRequest, controller.signal);
+        await preparing;
+        f.captureView.sessions[0].onStop();
+        const result = await pending;
+        assert.equal(result.status, 'success');
+        assert.equal(result.stopReason, 'user_stop');
+        assert.equal(result.output, '');
+        assert.equal(controller.signal.aborted, false);
+        assert.equal(engineCalls, 0);
+        assert.equal(f.cli.compileOrUploadRunning, false);
+        assert.match(result.notes.join(' '), /no capture or reset was started/);
+        if (reset) { assert.equal((result as resetSerialCapture.ResetSerialCaptureResult).reset.status, 'not_attempted'); }
+        release();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(engineCalls, 0, 'Delayed monitor completion must not restart the stopped operation.');
+        f.cli.publishCaptureResultForAssistant(result, result);
+        assert.equal(f.captureView.completions[0].result, result);
+        assert.equal(f.captureView.detached.length, 1);
+    }
+});
+
+test('canceled captures retain preview data and publish canceled final outcomes to their panel', async t => {
+    for (const reset of [false, true]) {
+        const f = capturePanelHost(t, reset);
+        const controller = new AbortController();
+        f.engine(async options => {
+            options.onUpdate?.({ ...serialResult(), output: 'Partial boot text\n' });
+            controller.abort();
+            assert.equal(options.signal.aborted, true);
+            assert.equal(options.stopSignal?.aborted, false);
+            return { ...f.result(), status: 'canceled', stopReason: 'canceled', output: 'Partial boot text\n' };
+        });
+        const result = await f.run(serialRequest, controller.signal);
+        assert.equal(result.status, 'canceled');
+        assert.equal(result.stopReason, 'canceled');
+        assert.equal(f.captureView.updates[0].snapshot.output, result.output);
+        assert.deepEqual(f.captureView.failures, []);
+        f.cli.publishCaptureResultForAssistant(result, result);
+        assert.equal(f.captureView.completions[0].result.status, 'canceled');
+        assert.equal(f.captureView.completions[0].result.output, 'Partial boot text\n');
+        assert.equal(f.cli.compileOrUploadRunning, false);
+    }
+});
+
+test('capture failures retain the last preview and report a redacted issue without a false completion', async t => {
+    for (const reset of [false, true]) {
+        const f = capturePanelHost(t, reset);
+        f.engine(async options => {
+            options.onUpdate?.({ ...serialResult(), output: 'Last message before failure\n' });
+            throw new AiBridgeError('SERIAL_CAPTURE_FAILED', 'Device failed; password=display-secret');
+        });
+        await assert.rejects(f.run(), { code: 'SERIAL_CAPTURE_FAILED' });
+        const session = f.captureView.sessions[0];
+        assert.equal(f.captureView.updates[0].snapshot.output, 'Last message before failure\n');
+        assert.deepEqual(f.captureView.failures, [{ id: session.id, issue: { code: 'SERIAL_CAPTURE_FAILED',
+            message: 'Device failed; password=<redacted> Serial Monitor may have been stopped on this port; use start_serial_monitor or reopen it in VS Code when needed.' } }]);
+        assert.deepEqual(f.captureView.completions, []);
+        assert.deepEqual(f.captureView.detached, [session.id]);
+        assert.equal(f.cli.compileOrUploadRunning, false);
+    }
+});
+
+test('capture view exceptions cannot fail successful capture or replace an engine failure', async t => {
+    for (const method of ['begin', 'update', 'progress', 'complete', 'detachStop', 'fail'] as const) {
+        const f = capturePanelHost(t, false);
+        f.captureView.throws.add(method);
+        f.engine(async options => {
+            options.progress?.({ message: 'Listening.' });
+            options.onUpdate?.({ ...serialResult() });
+            if (method === 'fail') { throw new AiBridgeError('SERIAL_CAPTURE_FAILED', 'Engine failed.'); }
+            return f.result();
+        });
+        if (method === 'fail') {
+            await assert.rejects(f.run(), error => error instanceof AiBridgeError && error.code === 'SERIAL_CAPTURE_FAILED' &&
+                error.message === 'Engine failed. Serial Monitor may have been stopped on this port; use start_serial_monitor or reopen it in VS Code when needed.');
+        } else {
+            const result = await f.run();
+            assert.equal(result.status, 'success', method);
+            assert.equal(result.output, 'Board ready\n');
+            assert.doesNotThrow(() => f.cli.publishCaptureResultForAssistant(result, result));
+        }
+        assert.equal(f.cli.compileOrUploadRunning, false, method);
+    }
+});
 
 test('reset capture verifies the native ESP32 port, coordinates its monitor, and keeps the target fixed', async t => {
     const f = resetCaptureHost(t);

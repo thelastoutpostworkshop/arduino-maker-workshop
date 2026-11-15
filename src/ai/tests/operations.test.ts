@@ -748,6 +748,68 @@ function resetCaptured(request: SerialCaptureRequest = serialRequest): ResetSeri
     };
 }
 
+test('capture completion observers receive the original identity and exact final guarded redacted bounded result', async () => {
+    for (const tool of ['capture_serial_output', 'reset_and_capture_serial'] as const) {
+        for (const outcome of ['success', 'context_changed', 'canceled', 'redaction_expands']) {
+            const original = tool === 'reset_and_capture_serial' ? resetCaptured() : captured();
+            if (outcome === 'redaction_expands') {
+                original.output = 'x'.repeat(serialRequest.maxOutputBytes);
+                original.stderr = 'x\u00e9\n'.repeat(2048);
+            }
+            let active: string | undefined = '/sketch';
+            const controller = new AbortController();
+            const observed: { original: SerialCaptureResult; final: SerialCaptureResult }[] = [];
+            const complete = async () => {
+                if (outcome === 'context_changed') { active = undefined; }
+                if (outcome === 'canceled') { controller.abort(); }
+                return original;
+            };
+            const f = fixture({ activeSketchPath: () => active,
+                capture: complete, resetCapture: async () => await complete() as ResetSerialCaptureResult,
+                captureCompleted: (raw, final) => { observed.push({ original: raw, final }); },
+            });
+            f.target.fqbn = 'esp32:esp32:esp32s3';
+            if (outcome === 'redaction_expands') { f.target.compileArgs = ['--build-property', 'build.extra_flags=-DWIFI_PASSWORD="x"']; }
+            const result = await f.handler(tool, serialInput, controller.signal, () => {}) as SerialCaptureResult;
+            assert.equal(observed.length, 1);
+            assert.equal(observed[0].original, original);
+            assert.equal(observed[0].final, result);
+            assert.notEqual(result, original);
+            assert.equal(result.status, outcome === 'context_changed' ? 'failed' : outcome === 'canceled' ? 'canceled' : 'success');
+            assert.equal(result.stopReason, outcome === 'context_changed' ? 'context_changed' : outcome === 'canceled' ? 'canceled' : 'duration');
+            assert.equal(result.returnedBytes, Buffer.byteLength(result.output));
+            assert.ok(result.returnedBytes <= serialRequest.maxOutputBytes);
+            assert.equal(result.truncated, outcome === 'redaction_expands');
+            assert.ok(Buffer.byteLength(result.stderr, 'utf8') <= 8192);
+            assert.equal(result.stderrTruncated, outcome === 'redaction_expands');
+            assert.doesNotMatch(result.stderr, /\ufffd/);
+            if (outcome === 'redaction_expands') { assert.match(result.stderr, /<redacted>\u00e9/); }
+            assert.ok(result.output.includes('<redacted>'));
+            assert.doesNotMatch(result.output, /private password/);
+            if (tool === 'reset_and_capture_serial') {
+                assert.equal((result as ResetSerialCaptureResult).startupOutputMayBeIncomplete, outcome !== 'success');
+            }
+        }
+    }
+});
+
+test('throwing capture completion observers preserve results and release the operation lock', async () => {
+    for (const tool of ['capture_serial_output', 'reset_and_capture_serial'] as const) {
+        let observations = 0;
+        const f = fixture({ capture: async () => captured(), resetCapture: async () => resetCaptured(),
+            captureCompleted: () => { observations++; throw new Error('Capture panel is unavailable.'); },
+        });
+        f.target.fqbn = 'esp32:esp32:esp32s3';
+        const result = await f.handler(tool, serialInput, new AbortController().signal, () => {}) as SerialCaptureResult;
+        assert.equal(observations, 1);
+        assert.equal(result.status, 'success');
+        assert.equal(result.stopReason, 'duration');
+        assert.equal(result.output, 'Booted with <redacted>\n');
+        assert.equal(result.error, undefined);
+        await call(f, 'list_ports');
+    }
+});
+
 test('reset and capture routes one explicit action without compilation and preserves redacted reset evidence', async () => {
     let resets = 0;
     const messages: string[] = [];

@@ -1,5 +1,5 @@
 import { commands, debug, OutputChannel, Uri, window, workspace, ExtensionContext, ProgressLocation } from "vscode";
-import { arduinoCLI, arduinoExtensionChannel, arduinoProject, arduinoYaml, compileOutputView, compileStatusBarExecuting, compileStatusBarItem, compileStatusBarNotExecuting, loadArduinoConfiguration, shouldCheckForUpdates, updateStateCompileUpload, uploadStatusBarExecuting, uploadStatusBarItem, uploadStatusBarNotExecuting } from "./extension";
+import { arduinoCLI, arduinoExtensionChannel, arduinoProject, arduinoYaml, compileOutputView, aiSerialCaptureView, compileStatusBarExecuting, compileStatusBarItem, compileStatusBarNotExecuting, loadArduinoConfiguration, shouldCheckForUpdates, updateStateCompileUpload, uploadStatusBarExecuting, uploadStatusBarItem, uploadStatusBarNotExecuting } from "./extension";
 import { ArduinoCLIStatus, BuildOptions, CompileResult, PROFILES_STATUS } from "./shared/messages";
 import { getSerialMonitorApi, MonitorPortSettings, SerialMonitorApi, Version } from "@microsoft/vscode-serial-monitor-api";
 import { COMPILE_RESULT_FILE, VSCODE_FOLDER } from "./ArduinoProject";
@@ -12,12 +12,12 @@ import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { runProcess } from './ai/processRunner';
 import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from './ai/contracts';
-import { collectSensitiveValues, redactText } from './ai/redaction';
+import { collectSensitiveValues, redactText, redactForAssistant } from './ai/redaction';
 import { CompileOutputCollector, unavailableCompileOutput } from './ai/compileOutput';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts, type CompileArtifactSnapshot } from './ai/compileArtifacts';
 import { createBacktraceBuildRecord, decodeEsp32Backtrace, type BacktraceBuildRecord, type BacktraceDecodeResult } from './ai/backtrace';
 import { installLibraryForTarget, type LibraryInstallationResult } from './ai/libraryInstallation';
-import { captureSerialOutput, type SerialCaptureResult } from './ai/serialCapture';
+import { captureSerialOutput, type SerialCaptureResult, type SerialCaptureSnapshot } from './ai/serialCapture';
 import { resetAndCaptureSerial, type ResetSerialCaptureResult } from './ai/resetSerialCapture';
 import { findResetReconnectPort, findSerialMonitorExecutable, identifyResetPort } from './ai/serialResetTarget';
 import { validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop, validateCreateBuildProfile, validateDuplicateBuildProfile, validateSelectBuildProfile } from './ai/toolInputs';
@@ -53,6 +53,7 @@ export class ArduinoCLI {
 	public compileOrUploadRunning: boolean = false;
 	private assistantLibraryInstallRunning = false;
 	private assistantSerialCaptureRunning = false;
+	private readonly assistantCaptureViews = new WeakMap<SerialCaptureResult, string>();
 	private assistantUploadRunning = false;
 	private assistantProfileMutationRunning = false;
 	private packageOperations = 0;
@@ -774,6 +775,14 @@ export class ArduinoCLI {
 		}
 	}
 
+	/** Publish only the final transcript returned by the operation handler. */
+	public publishCaptureResultForAssistant(original: SerialCaptureResult, result: SerialCaptureResult | ResetSerialCaptureResult): void {
+		const sessionId = this.assistantCaptureViews.get(original);
+		if (!sessionId) { return; }
+		this.assistantCaptureViews.delete(original);
+		try { aiSerialCaptureView?.complete(sessionId, result); } catch { /* Display failure cannot change a capture result. */ }
+	}
+
 	/** Temporarily owns the requested physical serial port; never writes to it. */
 	public async captureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
 		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult> {
@@ -792,6 +801,7 @@ export class ArduinoCLI {
 		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult>;
 	private async runSerialCaptureForAssistant(reset: boolean, target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
 		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult> {
+		const started = Date.now();
 		const validated = validateSerialCapture(request.port, request.baudRate, request.durationMs, request.maxOutputBytes);
 		if (reset && !target.fqbn?.startsWith('esp32:esp32:')) {
 			throw new AiBridgeError('UNSUPPORTED_RESET_TARGET', 'Select an ESP32 board or profile before requesting reset and capture.');
@@ -804,7 +814,40 @@ export class ArduinoCLI {
 		this.compileOrUploadRunning = true;
 		this.assistantSerialCaptureRunning = true;
 		const controller = new AbortController();
-		const abort = () => controller.abort();
+		const stopController = new AbortController();
+		let userStopped = false;
+		let captureStarted = false;
+		let canceledByRequest = false;
+		let sessionId: string | undefined;
+		const sensitiveValues = collectSensitiveValues(target.compileArgs);
+		const observe = (work: () => void) => { try { work(); } catch { /* Display errors cannot interrupt capture. */ } };
+		const captureProgress = (value: OperationProgress) => {
+			if (sessionId) { observe(() => aiSerialCaptureView?.progress(sessionId!, redactText(value.message, sensitiveValues))); }
+			progress(value);
+		};
+		const updateCapture = (snapshot: SerialCaptureSnapshot) => {
+			if (!sessionId) { return; }
+			observe(() => {
+				const preview = redactForAssistant(snapshot, sensitiveValues) as SerialCaptureSnapshot;
+				const completeLines = (text: string, limit: number) => {
+					const bounded = new StringDecoder('utf8').write(Buffer.from(text, 'utf8').subarray(0, limit));
+					return bounded.slice(0, bounded.lastIndexOf('\n') + 1);
+				};
+				const output = completeLines(preview.output, validated.maxOutputBytes);
+				const diagnostic = completeLines(preview.stderr, 8 * 1024);
+				preview.truncated ||= output !== preview.output;
+				preview.stderrTruncated ||= diagnostic !== preview.stderr;
+				preview.output = output;
+				preview.stderr = diagnostic;
+				preview.returnedBytes = Buffer.byteLength(preview.output);
+				aiSerialCaptureView?.update(sessionId!, preview);
+			});
+		};
+		const rememberResult = (result: SerialCaptureResult): SerialCaptureResult => {
+			if (sessionId) { this.assistantCaptureViews.set(result, sessionId); }
+			return result;
+		};
+		const abort = () => { canceledByRequest = true; controller.abort(); };
 		signal.addEventListener('abort', abort, { once: true });
 		let preparationError: AiBridgeError | undefined;
 		let monitorStopped = false;
@@ -829,14 +872,21 @@ export class ArduinoCLI {
 			if (controller.signal.aborted) { controller.signal.removeEventListener('abort', canceled); canceled(); }
 		});
 		try {
-			if (!reset) { updateStateCompileUpload(); }
-			return await window.withProgress({ location: ProgressLocation.Notification,
+			observe(() => {
+				sessionId = aiSerialCaptureView?.begin({ sketchName: target.sketchName, request: validated, reset, onStop: () => {
+					userStopped = true;
+					stopController.abort();
+					if (!captureStarted) { controller.abort(); }
+				} });
+			});
+			if (!reset) { observe(updateStateCompileUpload); }
+			const captured = await window.withProgress({ location: ProgressLocation.Notification,
 				title: `${reset ? 'Resetting and capturing' : 'Capturing'} ${validated.port} at ${validated.baudRate} baud for assistant`, cancellable: true }, async (_progress, token) => {
 				const cancellation = token.onCancellationRequested(abort);
 				try {
-					if (signal.aborted || token.isCancellationRequested) { controller.abort(); }
+					if (signal.aborted || token.isCancellationRequested) { abort(); }
 					guard();
-					progress({ message: 'Checking the requested serial port...' });
+					captureProgress({ message: 'Checking the requested serial port...' });
 					const discovered = await this.runAssistantDiscovery(['board', 'list', '--json'], controller.signal);
 					guard();
 					const ports = (discovered as { detected_ports?: { port?: { address?: string; protocol?: string } }[] })?.detected_ports;
@@ -878,8 +928,9 @@ export class ArduinoCLI {
 						}
 					}
 					clearTimeout(preparationTimer);
-					const captureOptions = { signal: controller.signal, assertCurrent: guard, progress,
-						sensitiveValues: collectSensitiveValues(target.compileArgs) };
+					const captureOptions = { signal: controller.signal, stopSignal: stopController.signal, assertCurrent: guard,
+						progress: captureProgress, onUpdate: updateCapture, sensitiveValues };
+					captureStarted = true;
 					let result: SerialCaptureResult;
 					if (reset) {
 						if (!resetIdentity || !monitorExecutable) {
@@ -899,17 +950,39 @@ export class ArduinoCLI {
 					return result;
 				} finally { cancellation.dispose(); }
 			});
+			return rememberResult(captured);
 		} catch (error) {
-			const issue = preparationError ?? error;
+			let issue = preparationError ?? error;
+			// Stop during preparation finishes this request without starting capture or reset.
+			if (userStopped && !captureStarted && !canceledByRequest && !signal.aborted && workspace.isTrusted && !preparationError
+				&& issue instanceof AiBridgeError && issue.code === 'CANCELED') {
+				try { assertCurrent(); } catch (changed) { issue = changed; }
+				if (issue instanceof AiBridgeError && issue.code === 'CANCELED' && !signal.aborted) {
+					const result: SerialCaptureResult = { schemaVersion: 1, request: validated, status: 'success', stopReason: 'user_stop',
+						output: '', stderr: '', receivedBytes: 0, returnedBytes: 0, truncated: false, stderrTruncated: false,
+						startedAt: new Date(started).toISOString(), completedAt: new Date().toISOString(), durationMs: Date.now() - started,
+						exitCode: null, signal: null, notes: ['Capture was stopped by the user during preparation; no capture or reset was started.'] };
+					if (monitorStopRequested) { result.notes.push('Serial Monitor may have been stopped on this port; reopen it when needed.'); }
+					if (reset) {
+						Object.assign(result, { reset: { method: 'esp32-rts', status: 'not_attempted', startedAt: null, completedAt: null },
+							connection: { readyAt: null, initialPort: validated.port, finalPort: validated.port, reconnectCount: 0 }, startupOutputMayBeIncomplete: true });
+					}
+					return rememberResult(result);
+				}
+			}
 			if (monitorStopped && issue instanceof Error) { issue.message += ' Serial Monitor was stopped on this port; use start_serial_monitor or reopen it in VS Code when needed.'; }
 			else if (monitorStopRequested && issue instanceof Error) { issue.message += ' Serial Monitor may have been stopped on this port; use start_serial_monitor or reopen it in VS Code when needed.'; }
+			if (sessionId) { observe(() => aiSerialCaptureView?.fail(sessionId!, {
+				code: issue instanceof AiBridgeError ? issue.code : 'SERIAL_CAPTURE_FAILED',
+				message: redactText(issue instanceof Error ? issue.message : String(issue), sensitiveValues) })); }
 			throw issue;
 		} finally {
+			if (sessionId) { observe(() => aiSerialCaptureView?.detachStop(sessionId!)); }
 			clearTimeout(preparationTimer);
 			signal.removeEventListener('abort', abort);
 			this.assistantSerialCaptureRunning = false;
 			this.compileOrUploadRunning = false;
-			if (!reset) { updateStateCompileUpload(); }
+			if (!reset) { observe(updateStateCompileUpload); }
 		}
 	}
 

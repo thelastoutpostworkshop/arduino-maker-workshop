@@ -28,6 +28,7 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult>;
     resetCapture(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ResetSerialCaptureResult>;
+    captureCompleted?(original: SerialCaptureResult | ResetSerialCaptureResult, final: SerialCaptureResult | ResetSerialCaptureResult): void;
     startMonitor(target: ProjectInspection, request: SerialMonitorStartRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult>;
     stopMonitor(target: ProjectInspection, request: SerialMonitorStopRequest, signal: AbortSignal,
@@ -245,7 +246,13 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                     redacted.truncated = true;
                     if ('startupOutputMayBeIncomplete' in redacted) { redacted.startupOutputMayBeIncomplete = true; }
                 }
+                const diagnosticBytes = Buffer.from(redacted.stderr, 'utf8');
+                if (diagnosticBytes.length > 8 * 1024) {
+                    redacted.stderr = new StringDecoder('utf8').write(diagnosticBytes.subarray(0, 8 * 1024));
+                    redacted.stderrTruncated = true;
+                }
                 redacted.returnedBytes = Buffer.byteLength(redacted.output, 'utf8');
+                try { dependencies.captureCompleted?.(result, redacted); } catch { /* A display observer cannot change the capture outcome. */ }
                 return redacted;
             } finally { discoveryPending = false; }
         }

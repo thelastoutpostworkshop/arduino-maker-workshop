@@ -44,6 +44,7 @@
     "workspaceContains:.vscode/arduino.json",
     "onView:quickAccessView",
     "onView:arduinoMakerWorkshop.compileOutput",
+    "onView:arduinoMakerWorkshop.aiSerialCapture",
     "onWebviewPanel:vueWebview",
     "onCommand:arduinoMakerWorkshop.decodeEsp32Backtrace",
     "onCommand:arduinoMakerWorkshop.clearCache"
@@ -62,6 +63,11 @@
           "id": "arduinoCliOutput",
           "title": "Arduino CLI Output",
           "icon": "resources/arduino.svg"
+        },
+        {
+          "id": "aiSerialCapture",
+          "title": "AI Serial Capture",
+          "icon": "resources/arduino.svg"
         }
       ]
     },
@@ -79,9 +85,21 @@
           "name": "Compile Output",
           "type": "webview"
         }
+      ],
+      "aiSerialCapture": [
+        {
+          "id": "arduinoMakerWorkshop.aiSerialCapture",
+          "name": "AI Serial Capture",
+          "type": "webview"
+        }
       ]
     },
     "commands": [
+      {
+        "command": "arduinoMakerWorkshop.showAiSerialCapture",
+        "title": "Show AI Serial Capture",
+        "category": "Arduino Maker Workshop"
+      },
       {
         "command": "arduinoMakerWorkshop.enableAiIntegration",
         "title": "Enable AI Integration",

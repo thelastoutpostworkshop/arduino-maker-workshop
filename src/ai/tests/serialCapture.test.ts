@@ -5,9 +5,85 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, statSync
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import { AiBridgeError, type SerialCaptureRequest } from '../contracts';
-import { captureSerialOutput, type SerialCaptureOptions } from '../serialCapture';
+import { captureSerialOutput, type SerialCaptureOptions, type SerialCaptureSnapshot } from '../serialCapture';
+import { serialSnapshotText } from '../serialCaptureUpdates';
 
 const request: SerialCaptureRequest = { port: 'COM7', baudRate: 115200, durationMs: 1000, maxOutputBytes: 1024 };
+
+test('live snapshot redaction holds known multiline credential prefixes and excludes partial bounded lines', () => {
+    assert.equal(serialSnapshotText('safe\nsecret first\n', 1024, ['secret first\nsecret second']).text, 'safe\n');
+    assert.equal(serialSnapshotText('safe\nsecret first\nsecret second\n', 1024, ['secret first\nsecret second']).text, 'safe\n<redacted>\n');
+    assert.deepEqual(serialSnapshotText('token=x\n'.repeat(10), 20, []), { text: 'token=<redacted>\n', truncated: true });
+    assert.deepEqual(serialSnapshotText('private\n', 1024, ['x'.repeat(4097)]), { text: '', truncated: true });
+});
+
+test('user stop before ordinary capture starts returns success without launching or inspecting', async () => {
+    const stop = new AbortController();
+    stop.abort();
+    const snapshots: SerialCaptureSnapshot[] = [];
+    const result = await captureSerialOutput({ executable: process.execPath, request, signal: new AbortController().signal,
+        stopSignal: stop.signal, onUpdate: snapshot => snapshots.push(snapshot), assertCurrent: () => assert.fail('must not inspect')
+    }, { spawn: () => { throw new Error('must not spawn'); } });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'user_stop');
+    assert.equal(result.output, '');
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].captureStartedAt, undefined);
+});
+
+test('ordinary live capture publishes bounded complete redacted lines and a clean user stop', async () => {
+    const stop = new AbortController();
+    const snapshots: SerialCaptureSnapshot[] = [];
+    const times: number[] = [];
+    const result = await fixture('process.stdout.write("ready\\npassword=private-"); setTimeout(()=>{process.stdout.write("value\\nknown super-secret\\n");process.stdout.write(Buffer.from([0xc3]));setTimeout(()=>process.stdout.write(Buffer.from([0xa9,10])),10)},150); setInterval(()=>{},1000);', {
+        request: { ...request, durationMs: 5000 }, stopSignal: stop.signal, sensitiveValues: ['super-secret'],
+        onUpdate: snapshot => {
+            snapshots.push(snapshot); times.push(Date.now());
+            if (snapshot.output.endsWith('\u00e9\n')) { stop.abort(); }
+            throw new Error('a disposed view must not interrupt the capture');
+        }
+    });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'user_stop');
+    assert.equal(result.output, 'ready\npassword=<redacted>\nknown <redacted>\n\u00e9\n');
+    assert.ok(snapshots.some(snapshot => snapshot.output === 'ready\n' && !snapshot.truncated));
+    assert.ok(snapshots.length >= 3);
+    for (const snapshot of snapshots) {
+        assert.ok(snapshot.captureStartedAt && Date.parse(snapshot.captureStartedAt) >= Date.parse(result.startedAt));
+        assert.ok(snapshot.output === '' || snapshot.output.endsWith('\n'));
+        assert.ok(snapshot.returnedBytes <= request.maxOutputBytes);
+        assert.doesNotMatch(snapshot.output, /private-|super-secret|\ufffd/);
+    }
+    for (let index = 1; index < times.length - 1; index++) { assert.ok(times[index] - times[index - 1] >= 80); }
+    assert.equal(snapshots.at(-1)?.output, result.output);
+});
+
+test('ordinary capture supports stop during startup and gives external cancellation precedence during teardown', async () => {
+    const stop = new AbortController();
+    const controller = new AbortController();
+    const result = await fixture('setInterval(()=>{},1000);', {
+        stopSignal: stop.signal, signal: controller.signal,
+        onUpdate: () => { stop.abort(); controller.abort(); }
+    });
+    assert.equal(result.status, 'canceled');
+    assert.equal(result.stopReason, 'canceled');
+    assert.equal(result.output, '');
+});
+
+test('ordinary snapshots omit incomplete final lines and redaction-expanded tails without changing final result semantics', async () => {
+    const snapshots: SerialCaptureSnapshot[] = [];
+    const failed = await fixture('process.stdout.write("complete\\nlast partial");process.stderr.write("diagnostic\\npassword=private-value");', {
+        onUpdate: snapshot => snapshots.push(snapshot)
+    });
+    assert.equal(failed.output, 'complete\nlast partial');
+    assert.equal(snapshots.at(-1)?.output, 'complete\n');
+    assert.equal(snapshots.at(-1)?.stderr, 'diagnostic\n');
+    const expanded: SerialCaptureSnapshot[] = [];
+    await fixture('process.stdout.write("token=x\\n".repeat(128));setInterval(()=>{},1000);', { onUpdate: snapshot => expanded.push(snapshot) });
+    assert.ok(expanded.length > 0);
+    assert.ok(expanded.at(-1)!.truncated);
+    assert.ok(expanded.every(snapshot => snapshot.output.endsWith('\n') && snapshot.returnedBytes <= request.maxOutputBytes));
+});
 
 function fixture(script: string, overrides: Partial<SerialCaptureOptions> = {}) {
     return captureSerialOutput({

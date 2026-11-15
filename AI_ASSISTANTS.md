@@ -110,8 +110,8 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `compile_sketch` | Compiles the requested sketch and profile with live output in VS Code, returning errors and warnings with source locations, flash/RAM usage, libraries and board platforms used with their versions and paths, the Arduino CLI version, and build artifact paths when available. You can also request a clean build. |
 | `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. Distinguishes CLI upload completion from any subsequent build-verification failure. It does not compile or change selections. |
 | `decode_esp32_backtrace` | Decodes a pasted ESP32 crash log using the matching sketch/profile build, returning functions, files, and line numbers where available. It does not compile or access your board. |
-| `capture_serial_output` | Captures serial text from an explicit port at a specified baud rate, for a limited duration and output size. Returns the text, timing, stop reason, and any truncation. |
-| `reset_and_capture_serial` | Opens the selected native ESP32 USB Serial/JTAG port, confirms it is listening, applies one reset signal, and captures startup text. Reports reset-signal outcome, reconnection, and possible gaps, without compiling or uploading firmware. |
+| `capture_serial_output` | Captures serial text from an explicit port at a specified baud rate, for a limited duration and output size. Opens the AI Serial Capture panel with a live preview and Stop capture button. Returns the collected text, timing, stop reason, and any truncation when capture finishes. |
+| `reset_and_capture_serial` | Opens the selected native ESP32 USB Serial/JTAG port, confirms it is listening, applies one reset signal, and captures startup text. Shows the same AI Serial Capture panel. Reports reset-signal outcome, reconnection, and possible gaps, without compiling or uploading firmware. |
 | `start_serial_monitor` | Opens and starts VS Code's visible Serial Monitor on an explicit detected local serial port at the requested baud rate. Leaves it running after the request and reports its state; it does not return the monitor's text to the assistant. |
 | `stop_serial_monitor` | Stops VS Code's Serial Monitor on an explicit local serial port, including a port whose board has been unplugged. Reports whether monitoring was stopped or was not running. |
 
@@ -288,12 +288,32 @@ include CLI startup messages. An unfinished final line may be omitted when captu
 stops, and the result reports truncation. Empty output does not prove the port
 opened successfully; check the baud rate and that the firmware prints lines.
 
+Both capture tools automatically open an **AI Serial Capture** panel in VS Code.
+It shows a redacted preview of complete text lines, the requested port and capture
+settings, and the current status. The panel follows the capture already in progress;
+it does not open another serial connection. The assistant receives the bounded
+transcript only when capture finishes, rather than receiving each live line.
+
+To finish early while testing buttons or a touchscreen, press **Stop capture**
+in that panel. This completes collection and returns the text collected so far to
+the assistant for analysis, with a successful result and stop reason `user_stop`.
+The time and output limits still apply and may end capture first. After cleanup,
+the panel displays the final transcript, status, timing, stop reason, and any
+truncation or errors. **Copy** and **Save** are available for the finished output;
+Save lets you choose the destination. Only the latest capture is retained in memory,
+until the next capture or VS Code reload. Closing the panel does not stop capture.
+To reopen it, run **Arduino Maker Workshop: Show AI Serial Capture** from the
+Command Palette.
+
 Wait for compilation, upload, or library operations to finish first. If VS Code's
 Serial Monitor is using the requested port, capture stops it and leaves it stopped;
 ask your assistant to start it afterward if needed. Other applications can keep the port busy.
 Compilation and upload in this extension's window are blocked while capture runs.
-You can cancel capture in VS Code or your AI client. Completion, cancellation,
-client disconnect, and detected device removal release the capture process.
+You can also cancel capture in VS Code or your AI client. Cancellation is different
+from **Stop capture**: the result remains canceled, and delivery of partial output
+to the assistant is not guaranteed after cancellation or client disconnect.
+Completion, cancellation, client disconnect, and detected device removal release
+the capture process.
 
 Capture sends no serial commands and does not intentionally reset the board, but
 opening a serial port can reset some boards. It does not upload firmware or change
@@ -359,6 +379,11 @@ one reset pulse. The capture window is 1 to 60 seconds, starting with that reset
 attempt, and includes any reconnection time. Output is limited to 1 to 64 KiB.
 Preparation and cleanup add to the reported elapsed time. The tool sends no
 firmware commands and does not compile, upload, erase, or change your selections.
+The **AI Serial Capture** panel shows startup lines as they arrive, then the final
+bounded transcript and reset details. You can press **Stop capture** to finish
+collection early and let the assistant analyze the available text. This does not
+undo or repeat a reset; the reported reset outcome still matters. Copy, Save, and
+panel retention work as described under [Serial capture](#serial-capture).
 
 If USB disconnects, the tool waits up to five seconds within the remaining capture
 window for the original port with matching available device metadata. It does not

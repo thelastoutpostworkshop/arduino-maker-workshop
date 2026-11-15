@@ -6,6 +6,7 @@ import { ARDUINO_ERRORS, ARDUINO_MESSAGES, ArduinoExtensionChannelName, PROFILES
 import { ArduinoCLI } from "./cli";
 import { SketchProfileManager } from "./sketchProfileManager";
 import { CliOutputView } from "./cliOutputView";
+import { AiSerialCaptureView } from './aiSerialCaptureView';
 import { registerAiConnection } from './ai/connection';
 import { createAiOperationHandler } from './ai/operations';
 import { AI_INPUT_GLOB, inspectProject, isAiSourceFile } from './ai/projectInspection';
@@ -41,6 +42,7 @@ export const arduinoProject: ArduinoProject = new ArduinoProject();
 export const arduinoYaml: SketchProfileManager = new SketchProfileManager();
 export let arduinoCLI: ArduinoCLI;
 export let compileOutputView: CliOutputView;
+export let aiSerialCaptureView: AiSerialCaptureView;
 export let compileOutputProvider: Disposable;
 
 let debounceTimeout: NodeJS.Timeout | undefined; // To debounce changes to settings
@@ -167,6 +169,7 @@ export async function activate(context: ExtensionContext) {
 		decode: (target, log, signal, progress) => arduinoCLI.decodeBacktraceForAssistant(target, log, signal, progress),
 		capture: (target, request, signal, progress, assertCurrent) => arduinoCLI.captureSerialForAssistant(target, request, signal, progress, assertCurrent),
 		resetCapture: (target, request, signal, progress, assertCurrent) => arduinoCLI.resetAndCaptureSerialForAssistant(target, request, signal, progress, assertCurrent),
+		captureCompleted: (original, result) => arduinoCLI.publishCaptureResultForAssistant(original, result),
 		startMonitor: (target, request, signal, progress, assertCurrent) => arduinoCLI.startSerialMonitorForAssistant(target, request, signal, progress, assertCurrent),
 		stopMonitor: (target, request, signal, progress, assertCurrent) => arduinoCLI.stopSerialMonitorForAssistant(target, request, signal, progress, assertCurrent),
 		upload: (target, request, signal, progress, assertCurrent) => arduinoCLI.uploadForAssistant(target, request, signal, progress, assertCurrent),
@@ -219,6 +222,10 @@ export async function activate(context: ExtensionContext) {
 	compileOutputView = new CliOutputView(context);
 	compileOutputProvider = window.registerWebviewViewProvider(CliOutputView.viewType, compileOutputView);
 	context.subscriptions.push(compileOutputView, compileOutputProvider);
+	aiSerialCaptureView = new AiSerialCaptureView(context);
+	context.subscriptions.push(aiSerialCaptureView,
+		window.registerWebviewViewProvider(AiSerialCaptureView.viewType, aiSerialCaptureView),
+		commands.registerCommand('arduinoMakerWorkshop.showAiSerialCapture', () => aiSerialCaptureView.show()));
 
 	arduinoCLI = new ArduinoCLI(context);
 	if (await arduinoCLI.isCLIReady()) {
