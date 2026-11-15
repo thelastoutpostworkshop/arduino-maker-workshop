@@ -10,6 +10,7 @@ import { unavailableCompileDependencies } from './compileDependencies';
 import type { BacktraceDecodeResult } from './backtrace';
 import type { LibraryInstallationResult } from './libraryInstallation';
 import type { SerialCaptureResult } from './serialCapture';
+import type { ResetSerialCaptureResult } from './resetSerialCapture';
 
 export interface AiOperationDependencies {
     isTrusted(): boolean;
@@ -25,6 +26,8 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<LibraryInstallationResult>;
     capture(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult>;
+    resetCapture(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ResetSerialCaptureResult>;
     upload(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     discover(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
@@ -65,15 +68,21 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
         if (!dependencies.isReady()) {
             throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready. Resolve its setup in Arduino Home and reconnect.');
         }
-        if (name === 'capture_serial_output') {
+        if (name === 'capture_serial_output' || name === 'reset_and_capture_serial') {
+            const resetting = name === 'reset_and_capture_serial';
             if (compilePending || discoveryPending) {
                 throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
+            }
+            if (resetting && !target.fqbn?.startsWith('esp32:esp32:')) {
+                throw new AiBridgeError('UNSUPPORTED_RESET_TARGET', 'Select the ESP32 board for the requested native USB Serial/JTAG port before resetting and capturing.');
             }
             discoveryPending = true;
             try {
                 const toolchain = JSON.stringify(dependencies.cliInfo());
-                // Capture reads the running device. Editing source or selecting a
-                // different board/profile does not change the explicitly chosen port.
+                const resetFqbn = target.fqbn;
+                let inspectedRevision = dependencies.revision();
+                // Ordinary capture reads the running device independently of source
+                // edits or board selections. Reset also pins the selected board.
                 const assertCurrent = () => {
                     assertAvailable();
                     if (!dependencies.isReady()) {
@@ -82,12 +91,23 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                     if (dependencies.activeSketchPath() !== activePath || JSON.stringify(dependencies.cliInfo()) !== toolchain) {
                         throw new AiBridgeError('STALE_INPUT', 'The active sketch or toolchain changed during serial capture. Request fresh context before capturing again.');
                     }
+                    if (resetting && dependencies.revision() !== inspectedRevision) {
+                        const revision = dependencies.revision();
+                        let current: ProjectInspection | undefined;
+                        try { current = dependencies.inspect(inspectionInput, activePath); } catch { /* A changed or removed selection is stale. */ }
+                        if (!current || current.fqbn !== resetFqbn) {
+                            throw new AiBridgeError('STALE_INPUT', 'The selected board changed during reset and capture. Request fresh context before another operation.');
+                        }
+                        inspectedRevision = revision;
+                    }
                 };
                 const request: SerialCaptureRequest = { port: input.port!, baudRate: input.baudRate!,
                     durationMs: input.durationMs!, maxOutputBytes: input.maxOutputBytes! };
                 progress({ message: 'Checking the selected serial port...' });
                 assertCurrent();
-                const result = await dependencies.capture(target, request, signal, progress, assertCurrent);
+                const result = resetting
+                    ? await dependencies.resetCapture(target, request, signal, progress, assertCurrent)
+                    : await dependencies.capture(target, request, signal, progress, assertCurrent);
                 // Keep observations already received from the device if the context
                 // changes at the completion boundary; they are still useful partial logs.
                 if (result.status === 'success') {
@@ -96,14 +116,16 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                         result.status = issue.code === 'CANCELED' ? 'canceled' : 'failed';
                         result.stopReason = issue.code === 'CANCELED' ? 'canceled' : 'context_changed';
                         result.error = { code: issue.code, message: issue.message };
+                        if ('startupOutputMayBeIncomplete' in result) { result.startupOutputMayBeIncomplete = true; }
                         result.notes.push('Captured output is retained from the explicitly requested port; it does not establish which sketch or firmware is running.');
                     }
                 }
-                const redacted = redactForAssistant(result, sensitiveValues) as SerialCaptureResult;
+                const redacted = redactForAssistant(result, sensitiveValues) as SerialCaptureResult | ResetSerialCaptureResult;
                 const outputBytes = Buffer.from(redacted.output, 'utf8');
                 if (outputBytes.length > request.maxOutputBytes) {
                     redacted.output = new StringDecoder('utf8').write(outputBytes.subarray(0, request.maxOutputBytes));
                     redacted.truncated = true;
+                    if ('startupOutputMayBeIncomplete' in redacted) { redacted.startupOutputMayBeIncomplete = true; }
                 }
                 redacted.returnedBytes = Buffer.byteLength(redacted.output, 'utf8');
                 return redacted;

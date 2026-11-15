@@ -7,6 +7,7 @@ export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'decode_esp32_backtrace',
     'install_library',
     'capture_serial_output',
+    'reset_and_capture_serial',
     'upload_sketch',
 ];
 
@@ -77,7 +78,8 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
         input.sketchPath.length > 32768 || /[\x00-\x1f\x7f]/.test(input.sketchPath)) {
         throw new AiBridgeError('INVALID_ARGUMENTS', 'An absolute sketchPath is required.');
     }
-    const allowed = name === 'capture_serial_output' ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
+    const serialCapture = name === 'capture_serial_output' || name === 'reset_and_capture_serial';
+    const allowed = serialCapture ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
         ['sketchPath', 'profile', ...(name === 'compile_sketch' ? ['clean'] :
         name === 'upload_sketch' ? ['port'] :
         name === 'install_library' ? ['library', 'version'] :
@@ -94,7 +96,7 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
         throw new AiBridgeError('INVALID_ARGUMENTS', 'The operation arguments are invalid.');
     }
     const installation = name === 'install_library' ? validateLibraryInstall(input.library, input.version) : {};
-    const capture = name === 'capture_serial_output' ? validateSerialCapture(input.port, input.baudRate, input.durationMs, input.maxOutputBytes) : {};
+    const capture = serialCapture ? validateSerialCapture(input.port, input.baudRate, input.durationMs, input.maxOutputBytes) : {};
     const upload = name === 'upload_sketch' ? validateUploadRequest(input.port) : {};
     return {
         name: name as AiToolName,

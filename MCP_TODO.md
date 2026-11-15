@@ -12,6 +12,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 5. Library installation (completed)
 - [ ] 6. Firmware upload (implemented; hardware validation pending)
 - [ ] 7. Serial capture (implemented and committed; hardware validation pending)
+- [ ] 7a. Firmware restart and startup capture (implemented; hardware validation pending)
 - [ ] 8. Reproducible build profile creation
 - [ ] 9. Board-platform discovery and installation
 - [ ] 10. Serial command and response
@@ -145,6 +146,24 @@ Suggested commit: `Add MCP firmware upload`
 
 Suggested commit: `Add bounded MCP serial capture`
 
+## 7a. Firmware restart and startup capture
+
+Let an assistant restart the running firmware and inspect its startup messages.
+Initial support targets native ESP32 USB Serial/JTAG ports (VID 303A, PID 1001).
+
+- [x] Add `reset_and_capture_serial` with explicit sketch, port, baud rate, duration, and output limit; require the selected ESP32 target and supported detected USB interface.
+- [x] Reuse the installed Arduino pluggable serial monitor, confirm port readiness with an active reader before one reset pulse, and keep ordinary capture behavior unchanged.
+- [x] Bound setup, capture, reconnect, control responses, and cleanup; coordinate port ownership with uploads, package operations, and Serial Monitor.
+- [x] Reconnect only at the original port with matching available identity; never migrate to another port or automatically repeat a reset. Attempt to release reset control signals during cancellation and cleanup, reporting uncertainty when release cannot be confirmed.
+- [x] Return captured text, reset-signal outcome, readiness timing and reconnection details, stop reason, truncation, and known startup gaps without claiming firmware initialization or identity from reset success alone.
+- [x] Run automated protocol, readiness, reset-once, cancellation, reconnect, identity, redaction, output-limit, target, packaging, and lifecycle checks (493 AI tests passed; extension/bridge build and typechecking passed).
+- [x] Update `AI_ASSISTANTS.md`, `AI_PROMPTS.md`, and `README.md` with implemented support, prerequisites, and expected outcomes.
+- [ ] Verify the restart-and-startup prompt with the physical ESP32 in an AI client; inspect startup logs and reset outcome, including USB reconnection and port reuse afterward.
+- [ ] Verify cancellation during reset/capture, silent firmware, output limits, disconnection, unsupported adapters, and changed-device rejection in an AI client; confirm no repeated reset and that Serial Monitor can reopen.
+- [ ] Commit this step.
+
+Suggested commit: `Add ESP32 reset and startup capture`
+
 ## 8. Reproducible build profile creation
 
 Let an assistant save a working board configuration and its resolved dependency
@@ -184,7 +203,7 @@ Let an assistant query firmware that implements serial commands and collect a
 bounded response, enabling active diagnosis and later hardware self-tests.
 
 - [ ] Complete upload and capture hardware validation before implementing `serial_exchange`.
-- [ ] Establish reliable port-open/readiness reporting before sending commands; the current CLI capture transport does not provide a readiness event.
+- [ ] Reuse the reset-and-capture transport's port-open/readiness reporting for command exchange; the ordinary CLI capture transport does not provide a readiness event.
 - [ ] Add `serial_exchange` with explicit sketch, port, baud rate, command text, line ending, bounded startup/response timeouts, and input/output byte limits.
 - [ ] Send the requested command once; never replay it automatically after failure, cancellation, or reconnection. Coordinate port ownership with uploads and Serial Monitor and release resources on every exit path.
 - [ ] Return the response, timing, stop reason, truncation, and write outcome, distinguishing bytes handed to the transport from firmware acknowledgement. Report possible partial writes without claiming the command was processed.

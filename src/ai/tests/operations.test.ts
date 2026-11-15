@@ -6,6 +6,7 @@ import { collectSensitiveValues, redactForAssistant, redactText } from '../redac
 import type { BacktraceDecodeResult } from '../backtrace';
 import type { LibraryInstallationResult } from '../libraryInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
+import type { ResetSerialCaptureResult } from '../resetSerialCapture';
 
 function fixture(overrides: Partial<AiOperationDependencies> = {}) {
     const target: ProjectInspection = {
@@ -33,6 +34,7 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         decode: async () => { throw new Error('Unexpected decoder invocation.'); },
         install: async () => { throw new Error('Unexpected library installation.'); },
         capture: async () => { throw new Error('Unexpected serial capture.'); },
+        resetCapture: async () => { throw new Error('Unexpected reset and capture.'); },
         upload: async () => { throw new Error('Unexpected firmware upload.'); },
         discover: async () => ({ boards: [], password: 'hidden' }),
         query: async () => ({ installed_libraries: [] }),
@@ -431,6 +433,139 @@ function captured(request: SerialCaptureRequest = serialRequest): SerialCaptureR
         durationMs: 1000, exitCode: null, signal: 'SIGTERM', notes: ['private password'],
     };
 }
+
+function resetCaptured(request: SerialCaptureRequest = serialRequest): ResetSerialCaptureResult {
+    return { ...captured(request),
+        reset: { method: 'esp32-rts', status: 'signal_sent', startedAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-01T00:00:00.200Z' },
+        connection: { readyAt: '2025-12-31T23:59:59.999Z', initialPort: request.port, finalPort: request.port, reconnectCount: 0 },
+        startupOutputMayBeIncomplete: false,
+    };
+}
+
+test('reset and capture routes one explicit action without compilation and preserves redacted reset evidence', async () => {
+    let resets = 0;
+    const messages: string[] = [];
+    const f = fixture({ hasUnsavedSketchDocuments: () => true, resetCapture: async (target, request, _signal, progress, assertCurrent) => {
+        resets++;
+        assert.equal(target.fqbn, 'esp32:esp32:esp32s3');
+        assert.deepEqual(request, serialRequest);
+        assertCurrent();
+        progress({ message: 'Serial reader ready; resetting once.' });
+        return resetCaptured(request);
+    } });
+    f.target.fqbn = 'esp32:esp32:esp32s3';
+    f.target.canCompile = false;
+    const result = await f.handler('reset_and_capture_serial', serialInput, new AbortController().signal,
+        value => messages.push(value.message)) as ResetSerialCaptureResult;
+    assert.equal(result.status, 'success');
+    assert.equal(result.output, 'Booted with <redacted>\n');
+    assert.deepEqual(result.reset, resetCaptured().reset);
+    assert.deepEqual(result.connection, resetCaptured().connection);
+    assert.equal(result.startupOutputMayBeIncomplete, false);
+    assert.ok(messages.includes('Serial reader ready; resetting once.'));
+    assert.equal(resets, 1);
+    assert.equal(f.compiles(), 0);
+    assert.equal(f.invalidated(), 0);
+});
+
+test('reset and capture rejects missing or unsupported board selections before hardware access', async () => {
+    for (const fqbn of [undefined, 'arduino:avr:uno', 'esp32:other:esp32s3']) {
+        const f = fixture({ resetCapture: async () => assert.fail('Unsupported target must not be reset.') });
+        f.target.fqbn = fqbn;
+        await assert.rejects(f.handler('reset_and_capture_serial', serialInput, new AbortController().signal, () => {}), code('UNSUPPORTED_RESET_TARGET'));
+    }
+});
+
+test('reset guards allow source edits but reject changed board selections without repeatedly scanning sources', async () => {
+    let revision = 0, inspections = 0;
+    const f = fixture({ revision: () => revision, resetCapture: async (_target, request, _signal, _progress, assertCurrent) => {
+        for (let i = 0; i < 100; i++) { assertCurrent(); }
+        assert.equal(inspections, 1);
+        revision++;
+        f.target.fingerprint = 'edited-source';
+        assertCurrent();
+        assert.equal(inspections, 2);
+        for (let i = 0; i < 100; i++) { assertCurrent(); }
+        assert.equal(inspections, 2);
+        revision++;
+        f.target.fqbn = 'esp32:esp32:esp32c3';
+        assert.throws(assertCurrent, code('STALE_INPUT'));
+        return resetCaptured(request);
+    } });
+    f.target.fqbn = 'esp32:esp32:esp32s3';
+    f.dependencies.inspect = () => { inspections++; return f.target; };
+    const result = await f.handler('reset_and_capture_serial', serialInput, new AbortController().signal, () => {}) as ResetSerialCaptureResult;
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'STALE_INPUT');
+    assert.equal(result.reset.status, 'signal_sent');
+    assert.equal(result.startupOutputMayBeIncomplete, true);
+    assert.equal(result.output, 'Booted with <redacted>\n');
+});
+
+test('reset and capture preserves observations and reset outcome when context is lost at completion', async () => {
+    for (const change of ['toolchain', 'active', 'trust', 'readiness', 'cancellation']) {
+        let trusted = true, ready = true, version = 'initial';
+        let active: string | undefined = '/sketch';
+        const controller = new AbortController();
+        const f = fixture({ isTrusted: () => trusted, isReady: () => ready, activeSketchPath: () => active,
+            cliInfo: () => ({ executable: '/tools/cli', version }), resetCapture: async (_target, request) => {
+                if (change === 'toolchain') { version = 'changed'; }
+                if (change === 'active') { active = undefined; }
+                if (change === 'trust') { trusted = false; }
+                if (change === 'readiness') { ready = false; }
+                if (change === 'cancellation') { controller.abort(); }
+                return resetCaptured(request);
+            } });
+        f.target.fqbn = 'esp32:esp32:esp32s3';
+        const result = await f.handler('reset_and_capture_serial', serialInput, controller.signal, () => {}) as ResetSerialCaptureResult;
+        assert.equal(result.status, change === 'cancellation' ? 'canceled' : 'failed');
+        assert.equal(result.reset.status, 'signal_sent');
+        assert.equal(result.connection.readyAt, resetCaptured().connection.readyAt);
+        assert.equal(result.output, 'Booted with <redacted>\n');
+        assert.equal(result.startupOutputMayBeIncomplete, true);
+        assert.equal(f.invalidated(), 0);
+    }
+});
+
+test('reset and capture keeps the window lock until cleanup finishes and does not replay the reset', async () => {
+    let finish!: () => void;
+    let resets = 0;
+    const controller = new AbortController();
+    const f = fixture({ resetCapture: async (_target, request) => {
+        resets++;
+        await new Promise<void>(resolve => { finish = resolve; });
+        return resetCaptured(request);
+    } });
+    f.target.fqbn = 'esp32:esp32:esp32s3';
+    const pending = f.handler('reset_and_capture_serial', serialInput, controller.signal, () => {});
+    await assert.rejects(call(f), code('BUSY'));
+    await assert.rejects(call(f, 'list_ports'), code('BUSY'));
+    await assert.rejects(f.handler('capture_serial_output', serialInput, new AbortController().signal, () => {}), code('BUSY'));
+    await assert.rejects(f.handler('reset_and_capture_serial', serialInput, new AbortController().signal, () => {}), code('BUSY'));
+    controller.abort();
+    await assert.rejects(call(f, 'list_ports'), code('BUSY'));
+    finish();
+    const canceled = await pending as ResetSerialCaptureResult;
+    assert.equal(canceled.status, 'canceled');
+    assert.equal(canceled.reset.status, 'signal_sent');
+    assert.equal(resets, 1);
+    await call(f, 'list_ports');
+    f.dependencies.resetCapture = async () => { throw new AiBridgeError('SERIAL_PORT_BUSY', 'The port is busy.'); };
+    await assert.rejects(f.handler('reset_and_capture_serial', serialInput, new AbortController().signal, () => {}), code('SERIAL_PORT_BUSY'));
+    await call(f, 'list_ports');
+});
+
+test('reset and capture flags incomplete startup text if final redaction expands beyond its output limit', async () => {
+    const f = fixture({ resetCapture: async (_target, request) => ({ ...resetCaptured(request), output: 'x'.repeat(request.maxOutputBytes) }) });
+    f.target.fqbn = 'esp32:esp32:esp32s3';
+    f.target.compileArgs = ['--build-property', 'build.extra_flags=-DWIFI_PASSWORD="x"'];
+    const result = await f.handler('reset_and_capture_serial', serialInput, new AbortController().signal, () => {}) as ResetSerialCaptureResult;
+    assert.equal(result.truncated, true);
+    assert.equal(result.startupOutputMayBeIncomplete, true);
+    assert.ok(result.returnedBytes <= serialRequest.maxOutputBytes);
+    assert.equal(result.returnedBytes, Buffer.byteLength(result.output));
+    assert.doesNotMatch(result.output, /x/);
+});
 
 test('serial capture routes explicit settings without compilation and redacts device observations', async () => {
     let captures = 0, inspections = 0;

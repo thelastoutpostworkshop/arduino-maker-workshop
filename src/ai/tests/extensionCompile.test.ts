@@ -13,6 +13,8 @@ import * as compileArtifacts from '../compileArtifacts';
 import * as backtrace from '../backtrace';
 import * as libraryInstallation from '../libraryInstallation';
 import * as serialCapture from '../serialCapture';
+import * as resetSerialCapture from '../resetSerialCapture';
+import * as serialResetTarget from '../serialResetTarget';
 import * as toolInputs from '../toolInputs';
 import * as uploadArtifacts from '../uploadArtifacts';
 
@@ -34,6 +36,8 @@ interface TestedCli {
     getUploadFieldsForUpload(profile: boolean): Promise<Record<string, string>>;
     captureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<serialCapture.SerialCaptureResult>;
+    resetAndCaptureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<resetSerialCapture.ResetSerialCaptureResult>;
     uploadForAssistant(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
 }
@@ -83,6 +87,8 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     let onDiscovery: (() => void) | undefined;
     let onDecode = backtrace.decodeEsp32Backtrace;
     let onCapture: typeof serialCapture.captureSerialOutput = async () => { throw new Error('Unexpected serial capture.'); };
+    let onResetCapture: typeof resetSerialCapture.resetAndCaptureSerial = async () => { throw new Error('Unexpected reset and capture.'); };
+    let onFindSerialMonitor: typeof serialResetTarget.findSerialMonitorExecutable = async () => path.join(temporary, 'serial-monitor');
     let onStopMonitor = async (_port: string) => false;
     let onStartMonitor = async (_settings: unknown) => ({});
     const stoppedMonitorPorts: string[] = [];
@@ -158,6 +164,8 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/uploadArtifacts': uploadArtifacts,
         './ai/toolInputs': toolInputs,
         './ai/serialCapture': { captureSerialOutput: (options: Parameters<typeof serialCapture.captureSerialOutput>[0]) => onCapture(options) },
+        './ai/resetSerialCapture': { resetAndCaptureSerial: (options: Parameters<typeof resetSerialCapture.resetAndCaptureSerial>[0]) => onResetCapture(options) },
+        './ai/serialResetTarget': { ...serialResetTarget, findSerialMonitorExecutable: (...args: Parameters<typeof serialResetTarget.findSerialMonitorExecutable>) => onFindSerialMonitor(...args) },
         './ai/processRunner': {
             runProcess: (executable: string, args: string[], options: ProcessOptions) => {
                 calls.push({ executable, args: [...args], options });
@@ -198,11 +206,15 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         onDiscovery: (callback: () => void) => { onDiscovery = callback; },
         onDecode: (callback: typeof backtrace.decodeEsp32Backtrace) => { onDecode = callback; },
         onCapture: (callback: typeof serialCapture.captureSerialOutput) => { onCapture = callback; },
+        onResetCapture: (callback: typeof resetSerialCapture.resetAndCaptureSerial) => { onResetCapture = callback; },
+        onFindSerialMonitor: (callback: typeof serialResetTarget.findSerialMonitorExecutable) => { onFindSerialMonitor = callback; },
         onStopMonitor: (callback: typeof onStopMonitor) => { onStopMonitor = callback; },
         onStartMonitor: (callback: typeof onStartMonitor) => { onStartMonitor = callback; },
         stoppedMonitorPorts,
         capture: (request: SerialCaptureRequest = serialRequest, signal = new AbortController().signal, guard = () => {}) =>
             cli.captureSerialForAssistant(target(), request, signal, value => progress.push(value), guard),
+        resetCapture: (request: SerialCaptureRequest = serialRequest, signal = new AbortController().signal, guard = () => {}) =>
+            cli.resetAndCaptureSerialForAssistant(target(), request, signal, value => progress.push(value), guard),
         assistantUpload: (request: UploadRequest = { port: 'COM7' }, signal = new AbortController().signal,
             selected = target(), guard = () => {}) =>
             cli.uploadForAssistant(selected, request, signal, value => progress.push(value), guard),
@@ -712,6 +724,149 @@ test('assistant capture rejects invalid, missing and network ports before touchi
     f.setDiscovery({ stdout: '{}' });
     await assert.rejects(f.capture(), { code: 'INVALID_CLI_OUTPUT' });
     assert.deepEqual(f.stoppedMonitorPorts, []);
+});
+
+const resetDiscovery = { detected_ports: [{ port: { address: 'COM7', protocol: 'serial',
+    properties: { vid: '0x303A', pid: '0x1001', serialNumber: '' } } }] };
+
+function resetCaptureHost(t: TestContext) {
+    const f = host(t);
+    fs.writeFileSync(f.configurationPath, JSON.stringify({ board: 'esp32:esp32:esp32s3' }));
+    f.onProcess(async args => libraryProcessResult(args[0] === 'board' ? resetDiscovery
+        : { config: { directories: { data: path.join(f.sketch, 'ArduinoData') } } }));
+    return f;
+}
+
+function resetCaptureResult(request = serialRequest): resetSerialCapture.ResetSerialCaptureResult {
+    return { ...serialResult(), request,
+        reset: { method: 'esp32-rts', status: 'signal_sent', startedAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-01T00:00:00.200Z' },
+        connection: { readyAt: '2026-01-01T00:00:00.000Z', initialPort: request.port, finalPort: request.port, reconnectCount: 0 },
+        startupOutputMayBeIncomplete: false };
+}
+
+test('reset capture verifies the native ESP32 port, coordinates its monitor, and keeps the target fixed', async t => {
+    const f = resetCaptureHost(t);
+    const originalConfiguration = fs.readFileSync(f.configurationPath, 'utf8');
+    let captured = 0;
+    let monitorStopped = false;
+    f.onStopMonitor(async () => { monitorStopped = true; return true; });
+    f.onFindSerialMonitor(async (dataDir, signal) => {
+        assert.equal(dataDir, path.join(f.sketch, 'ArduinoData'));
+        assert.equal(signal.aborted, false);
+        assert.equal(monitorStopped, false);
+        return path.join(dataDir, 'serial-monitor');
+    });
+    f.onResetCapture(async options => {
+        captured++;
+        options.assertCurrent();
+        assert.equal(monitorStopped, true);
+        assert.equal(options.request.port, 'COM7');
+        assert.equal(options.monitorExecutable, path.join(f.sketch, 'ArduinoData', 'serial-monitor'));
+        assert.equal((await f.compile()).status, 'busy');
+        await assert.rejects(f.cli.runArduinoCommand(() => ['core', 'install', 'esp32:esp32'], 'install', { caching: 1, ttl: 0 }), { code: 'BUSY' });
+        assert.equal(await options.reconnectPort(options.signal), 'COM7');
+        f.onProcess(async () => libraryProcessResult({ detected_ports: [{ port: { ...resetDiscovery.detected_ports[0].port, address: 'COM8' } }] }));
+        assert.equal(await options.reconnectPort(options.signal), null, 'reconnection cannot migrate to another address');
+        return resetCaptureResult(options.request);
+    });
+    const result = await f.resetCapture({ ...serialRequest, port: 'com7' });
+    assert.equal(result.status, 'success');
+    assert.equal(result.reset.status, 'signal_sent');
+    assert.equal(captured, 1);
+    assert.match(result.notes.join(' '), /Serial Monitor was stopped/);
+    assert.deepEqual(f.stoppedMonitorPorts, ['COM7']);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+    assert.equal(f.invalidations(), 0);
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), originalConfiguration);
+});
+
+test('reset capture rejects unsupported targets and missing monitor tools before opening or stopping ports', async t => {
+    const unsupported = host(t);
+    await assert.rejects(unsupported.resetCapture(), { code: 'UNSUPPORTED_RESET_TARGET' });
+    assert.equal(unsupported.calls.length, 0);
+    const f = resetCaptureHost(t);
+    f.onProcess(async () => libraryProcessResult({ detected_ports: [{ port: { address: 'COM7', protocol: 'serial', properties: { vid: '0x10C4', pid: '0xEA60' } } }] }));
+    await assert.rejects(f.resetCapture(), error => error instanceof AiBridgeError);
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+    f.onProcess(async args => libraryProcessResult(args[0] === 'board' ? resetDiscovery : { directories: { data: path.join(f.sketch, 'ArduinoData') } }));
+    f.onFindSerialMonitor(async () => { throw new AiBridgeError('SERIAL_MONITOR_NOT_FOUND', 'Monitor tool is unavailable.'); });
+    await assert.rejects(f.resetCapture(), { code: 'SERIAL_MONITOR_NOT_FOUND' });
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('reset capture rechecks trust after helper resolution and preserves a stopped monitor on failure', async t => {
+    const f = resetCaptureHost(t);
+    f.onFindSerialMonitor(async () => { f.workspace.isTrusted = false; return 'serial-monitor'; });
+    await assert.rejects(f.resetCapture(), { code: 'WORKSPACE_UNTRUSTED' });
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+    f.workspace.isTrusted = true;
+    f.onFindSerialMonitor(async () => 'serial-monitor');
+    f.onStopMonitor(async () => true);
+    f.onResetCapture(async () => { throw new AiBridgeError('RESET_FAILED', 'Control signal failed.'); });
+    await assert.rejects(f.resetCapture(), error => error instanceof AiBridgeError && error.code === 'RESET_FAILED' && /Serial Monitor was stopped/.test(error.message));
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('reset capture rechecks device identity after asynchronous Serial Monitor preparation', async t => {
+    const f = resetCaptureHost(t);
+    let resetCalls = 0;
+    f.onResetCapture(async () => { resetCalls++; return resetCaptureResult(); });
+    f.onStopMonitor(async () => {
+        f.onProcess(async () => libraryProcessResult({ detected_ports: [{ port: {
+            address: 'COM7', protocol: 'serial', properties: { vid: '0x10C4', pid: '0xEA60' }
+        } }] }));
+        return true;
+    });
+    await assert.rejects(f.resetCapture(), { code: 'SERIAL_DEVICE_CHANGED' });
+    assert.equal(resetCalls, 0);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('reset capture cancellation during monitor preparation never starts a reset later', async t => {
+    const f = resetCaptureHost(t);
+    let entered!: () => void;
+    const stopping = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const stopped = new Promise<void>(resolve => { release = resolve; });
+    f.onStopMonitor(async () => { entered(); await stopped; return true; });
+    let resetCalls = 0;
+    f.onResetCapture(async () => { resetCalls++; return resetCaptureResult(); });
+    const controller = new AbortController();
+    const pending = f.resetCapture(serialRequest, controller.signal);
+    await stopping;
+    controller.abort();
+    await assert.rejects(pending, { code: 'CANCELED' });
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(resetCalls, 0);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('reset capture holds the operation lock until reset cleanup finishes and retains partial evidence', async t => {
+    const f = resetCaptureHost(t);
+    let entered!: () => void;
+    const capturing = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    f.onResetCapture(async options => {
+        entered();
+        await new Promise<void>(resolve => options.signal.addEventListener('abort', () => resolve(), { once: true }));
+        await cleanup;
+        return { ...resetCaptureResult(), status: 'canceled', stopReason: 'canceled', output: 'Partial boot output\n',
+            reset: { ...resetCaptureResult().reset, status: 'uncertain' }, startupOutputMayBeIncomplete: true };
+    });
+    const pending = f.resetCapture();
+    await capturing;
+    f.cancelUi();
+    assert.equal(f.cli.compileOrUploadRunning, true);
+    release();
+    const result = await pending;
+    assert.equal(result.status, 'canceled');
+    assert.equal(result.reset.status, 'uncertain');
+    assert.equal(result.output, 'Partial boot output\n');
+    assert.equal(f.cli.compileOrUploadRunning, false);
 });
 
 test('lowercase COM capture coordinates with the canonical discovered Serial Monitor name', async t => {

@@ -17,6 +17,8 @@ import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileAr
 import { createBacktraceBuildRecord, decodeEsp32Backtrace, type BacktraceBuildRecord, type BacktraceDecodeResult } from './ai/backtrace';
 import { installLibraryForTarget, type LibraryInstallationResult } from './ai/libraryInstallation';
 import { captureSerialOutput, type SerialCaptureResult } from './ai/serialCapture';
+import { resetAndCaptureSerial, type ResetSerialCaptureResult } from './ai/resetSerialCapture';
+import { findResetReconnectPort, findSerialMonitorExecutable, identifyResetPort } from './ai/serialResetTarget';
 import { validateSerialCapture, validateUploadRequest } from './ai/toolInputs';
 import { createUploadBuildRecord, requireMatchingUploadBuild, snapshotUploadSourceHash, type UploadBuildRecord } from './ai/uploadArtifacts';
 
@@ -509,7 +511,25 @@ export class ArduinoCLI {
 	/** Temporarily owns the requested physical serial port; never writes to it. */
 	public async captureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
 		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult> {
+		return this.runSerialCaptureForAssistant(false, target, request, signal, progress, assertCurrent);
+	}
+
+	/** Listen first, then apply one supported ESP32 reset and capture startup text. */
+	public async resetAndCaptureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ResetSerialCaptureResult> {
+		return this.runSerialCaptureForAssistant(true, target, request, signal, progress, assertCurrent);
+	}
+
+	private runSerialCaptureForAssistant(reset: true, target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ResetSerialCaptureResult>;
+	private runSerialCaptureForAssistant(reset: false, target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult>;
+	private async runSerialCaptureForAssistant(reset: boolean, target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult> {
 		const validated = validateSerialCapture(request.port, request.baudRate, request.durationMs, request.maxOutputBytes);
+		if (reset && !target.fqbn?.startsWith('esp32:esp32:')) {
+			throw new AiBridgeError('UNSUPPORTED_RESET_TARGET', 'Select an ESP32 board or profile before requesting reset and capture.');
+		}
 		if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Trust this workspace before capturing serial output.'); }
 		if (signal.aborted) { throw new AiBridgeError('CANCELED', 'Serial capture was canceled.'); }
 		if (!this.arduinoCLIPath) { throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready.'); }
@@ -543,9 +563,9 @@ export class ArduinoCLI {
 			if (controller.signal.aborted) { controller.signal.removeEventListener('abort', canceled); canceled(); }
 		});
 		try {
-			updateStateCompileUpload();
+			if (!reset) { updateStateCompileUpload(); }
 			return await window.withProgress({ location: ProgressLocation.Notification,
-				title: `Capturing ${validated.port} at ${validated.baudRate} baud for assistant`, cancellable: true }, async (_progress, token) => {
+				title: `${reset ? 'Resetting and capturing' : 'Capturing'} ${validated.port} at ${validated.baudRate} baud for assistant`, cancellable: true }, async (_progress, token) => {
 				const cancellation = token.onCancellationRequested(abort);
 				try {
 					if (signal.aborted || token.isCancellationRequested) { controller.abort(); }
@@ -561,6 +581,18 @@ export class ArduinoCLI {
 					if (!detectedPort) {
 						throw new AiBridgeError('SERIAL_PORT_NOT_FOUND', 'The requested serial port is not connected. List ports again and choose a physical serial port.');
 					}
+					const resetIdentity = reset ? identifyResetPort(discovered, detectedPort) : undefined;
+					let monitorExecutable: string | undefined;
+					if (reset) {
+						const config = await this.runAssistantDiscovery(['config', 'dump', '--json'], controller.signal) as { config?: { directories?: { data?: unknown } }; directories?: { data?: unknown } };
+						guard();
+						const dataDir = config?.config?.directories?.data ?? config?.directories?.data;
+						if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir) || /[\x00-\x1f\x7f]/.test(dataDir)) {
+							throw new AiBridgeError('INVALID_CLI_CONFIG', 'Arduino CLI did not report a valid data directory for reset and capture.');
+						}
+						monitorExecutable = await findSerialMonitorExecutable(dataDir, controller.signal);
+						guard();
+					}
 					await abortable(this.serialMonitorReady);
 					guard();
 					if (this.serialMonitorAPI) {
@@ -572,9 +604,31 @@ export class ArduinoCLI {
 						}
 					}
 					guard();
+					if (resetIdentity) {
+						const currentPorts = await this.runAssistantDiscovery(['board', 'list', '--json'], controller.signal);
+						guard();
+						if (!findResetReconnectPort(currentPorts, resetIdentity)) {
+							throw new AiBridgeError('SERIAL_PORT_NOT_FOUND', 'The requested reset port disconnected during preparation. List ports again before resetting.');
+						}
+					}
 					clearTimeout(preparationTimer);
-					const result = await captureSerialOutput({ executable: this.arduinoCLIPath, request: validated,
-						signal: controller.signal, assertCurrent: guard, progress, sensitiveValues: collectSensitiveValues(target.compileArgs) });
+					const captureOptions = { signal: controller.signal, assertCurrent: guard, progress,
+						sensitiveValues: collectSensitiveValues(target.compileArgs) };
+					let result: SerialCaptureResult;
+					if (reset) {
+						if (!resetIdentity || !monitorExecutable) {
+							throw new AiBridgeError('SERIAL_MONITOR_UNAVAILABLE', 'Reset and capture could not resolve its supported port and monitor helper.');
+						}
+						result = await resetAndCaptureSerial({ ...captureOptions, monitorExecutable, request: { ...validated, port: detectedPort },
+							reconnectPort: async reconnectSignal => {
+								guard();
+								const ports = await this.runAssistantDiscovery(['board', 'list', '--json'], reconnectSignal);
+								guard();
+								return findResetReconnectPort(ports, resetIdentity);
+							} });
+					} else {
+						result = await captureSerialOutput({ ...captureOptions, executable: this.arduinoCLIPath, request: validated });
+					}
 					if (monitorStopped) { result.notes.push('Serial Monitor was stopped on this port for capture. Restart it manually when needed.'); }
 					return result;
 				} finally { cancellation.dispose(); }
@@ -589,7 +643,7 @@ export class ArduinoCLI {
 			signal.removeEventListener('abort', abort);
 			this.assistantSerialCaptureRunning = false;
 			this.compileOrUploadRunning = false;
-			updateStateCompileUpload();
+			if (!reset) { updateStateCompileUpload(); }
 		}
 	}
 

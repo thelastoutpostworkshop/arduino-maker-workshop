@@ -14,6 +14,7 @@ import { AiBridgeError, type AiDiscoveryQuery, type ProjectInspection, type Seri
 import type { BacktraceDecodeResult } from '../backtrace';
 import type { LibraryInstallationResult } from '../libraryInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
+import type { ResetSerialCaptureResult } from '../resetSerialCapture';
 import { CompileOutputCollector } from '../compileOutput';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts } from '../compileArtifacts';
 
@@ -32,6 +33,7 @@ async function fixture() {
     const decodes: { target: ProjectInspection; log: string }[] = [];
     const installations: { target: ProjectInspection; library: string; version: string }[] = [];
     const captures: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
+    const resets: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
     const uploads: { target: ProjectInspection; request: UploadRequest }[] = [];
     let partialDecode = false;
     let started!: () => void;
@@ -108,6 +110,28 @@ async function fixture() {
                 truncated: false, stderrTruncated: false, startedAt: '2026-01-01T00:00:00.000Z',
                 completedAt: '2026-01-01T00:00:10.000Z', durationMs: 10000, exitCode: null, signal: null,
                 notes: ['The running firmware is not verified against this sketch.'] };
+        },
+        resetCapture: async (target, request, signal, progress, assertCurrent): Promise<ResetSerialCaptureResult> => {
+            assertCurrent();
+            resets.push({ target, request });
+            progress({ message: 'Resetting once after the fixture serial reader is ready.' });
+            if (mode === 'waiting') {
+                started();
+                await new Promise<void>((_resolve, reject) => signal.addEventListener('abort', () => {
+                    reject(new AiBridgeError('CANCELED', 'Reset capture canceled'));
+                }, { once: true }));
+            }
+            const resetAt = '2026-01-01T00:00:00.000Z';
+            return { schemaVersion: 1, request, status: mode === 'failure' ? 'failed' : 'success', stopReason: 'duration',
+                output: 'Boot complete\n', stderr: '', receivedBytes: 14, returnedBytes: 14,
+                truncated: false, stderrTruncated: false, startedAt: resetAt,
+                completedAt: '2026-01-01T00:00:10.000Z', durationMs: 10000, exitCode: 0, signal: null,
+                reset: { method: 'esp32-rts', status: mode === 'failure' ? 'uncertain' : 'signal_sent', startedAt: resetAt,
+                    completedAt: mode === 'failure' ? null : '2026-01-01T00:00:00.200Z' },
+                connection: { readyAt: resetAt, initialPort: request.port, finalPort: request.port, reconnectCount: mode === 'failure' ? 1 : 0 },
+                startupOutputMayBeIncomplete: mode === 'failure',
+                ...(mode === 'failure' ? { error: { code: 'RESET_UNCONFIRMED', message: 'The reset outcome is uncertain.' } } : {}),
+                notes: ['Reset signaling does not establish successful firmware initialization.'] };
         },
         upload: async (target, request, signal, progress, assertCurrent): Promise<UploadResult> => {
             assertCurrent();
@@ -192,7 +216,8 @@ async function fixture() {
     await request(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'simulated-client', version: 'test' } });
     send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     return {
-        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, uploads, input: child.stdin,
+        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, resets, uploads, input: child.stdin,
+        selectEsp32: () => fs.writeFile(path.join(sketchPath, '.vscode', 'arduino.json'), JSON.stringify({ board: 'esp32:esp32:esp32s3' })),
         addProfile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  release:\n    fqbn: arduino:avr:uno\n    platforms:\n      - platform: arduino:avr (1.8.6)\n    libraries:\n      - Missing (1.0.0)\n'),
         addEsp32Profile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  debug:\n    fqbn: esp32:esp32:esp32\n    platforms:\n      - platform: esp32:esp32 (3.3.2)\n'),
         mode: (value: typeof mode) => { mode = value; },
@@ -223,7 +248,7 @@ test('standalone packaged bridge reaches extension operations and reports compil
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 13);
+        assert.equal(tools.result.tools.length, 14);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });
@@ -460,6 +485,52 @@ test('standalone packaged bridge returns serial output, explicit capture setting
         assert.equal(invalid.error?.code, -32602);
         assert.equal(f.captures.length, 1);
         assert.equal(f.compiles(), 0, 'Serial capture must not create a build or imply firmware provenance');
+    } finally { await f.close(); }
+});
+
+test('packaged bridge returns reset outcome and startup gaps without compiling or replaying a reset', async () => {
+    for (const mode of ['success', 'failure'] as const) {
+        const f = await fixture();
+        try {
+            await f.selectEsp32();
+            f.mode(mode);
+            const settings = { port: 'COM8', baudRate: 115200, durationMs: 10000, maxOutputBytes: 8192 };
+            const response = await f.request(2, 'tools/call', { name: 'reset_and_capture_serial',
+                arguments: { sketchPath: f.sketchPath, ...settings }, _meta: { progressToken: 'reset-progress' } });
+            assert.equal(response.error, undefined, JSON.stringify(response));
+            assert.equal(response.result.isError, mode === 'failure');
+            const capture = response.result.structuredContent;
+            assert.equal(capture.status, mode === 'failure' ? 'failed' : 'success');
+            assert.equal(capture.reset.status, mode === 'failure' ? 'uncertain' : 'signal_sent');
+            assert.equal(capture.reset.method, 'esp32-rts');
+            assert.equal(capture.connection.initialPort, 'COM8');
+            assert.equal(capture.connection.finalPort, 'COM8');
+            assert.equal(capture.startupOutputMayBeIncomplete, mode === 'failure');
+            assert.equal(capture.output, 'Boot complete\n');
+            assert.deepEqual(capture.request, settings);
+            assert.deepEqual(JSON.parse(response.result.content[0].text), capture);
+            assert.ok(f.notifications.some(frame => frame.method === 'notifications/progress' && frame.params.progressToken === 'reset-progress'));
+            assert.equal(f.resets.length, 1);
+            assert.equal(f.captures.length, 0);
+            assert.equal(f.compiles(), 0);
+        } finally { await f.close(); }
+    }
+});
+
+test('packaged bridge forwards MCP cancellation to reset and capture without retrying', async () => {
+    const f = await fixture();
+    try {
+        await f.selectEsp32();
+        f.mode('waiting');
+        const capture = f.request(2, 'tools/call', { name: 'reset_and_capture_serial', arguments: {
+            sketchPath: f.sketchPath, port: 'COM8', baudRate: 115200, durationMs: 10000, maxOutputBytes: 8192,
+        } });
+        await f.startedPromise;
+        f.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+        assert.equal((await capture).error.code, -32800);
+        assert.equal(f.resets.length, 1);
+        assert.equal(f.captures.length, 0);
+        assert.equal(f.compiles(), 0);
     } finally { await f.close(); }
 });
 

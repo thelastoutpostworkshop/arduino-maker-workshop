@@ -187,6 +187,25 @@ Opening the port can reset some boards. The capture duration includes startup;
 early boot messages may be missed. See [serial capture limits](AI_ASSISTANTS.md#serial-capture)
 if you need a different duration or output size.
 
+## Understand why my ESP32 fails during startup
+
+Select an ESP32 board or profile in Arduino Home and use its native USB Serial/JTAG
+port (VID `303A`, PID `1001`). The running firmware must print serial text. Replace
+`[port]` with that detected port and `115200` with the firmware's baud rate. Wait
+for other Arduino operations to finish; this action restarts the running firmware.
+
+> Restart the firmware for my current sketch on [port] and capture startup output
+> at 115200 baud for 30 seconds, with a 16384-byte limit. Analyze initialization
+> messages and errors, show the relevant lines, and explain whether startup appears
+> successful. Report any uncertain reset or missing output, and do not repeat the reset.
+
+**What you get:** One reset attempt after the serial connection is listening,
+followed by captured startup text and analysis. The result reports the reset-signal
+outcome, any reconnection, why capture stopped, and possible missing messages.
+Successful signal delivery or an empty log does not establish successful startup.
+It does not rebuild or upload firmware. Serial Monitor remains stopped afterward.
+See [reset and capture limitations](AI_ASSISTANTS.md#restart-firmware-and-inspect-startup).
+
 ## Locate an ESP32 crash in my code
 
 Keep the unchanged successful AI compilation that matches the firmware producing

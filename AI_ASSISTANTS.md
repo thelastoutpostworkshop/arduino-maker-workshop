@@ -3,7 +3,7 @@
 Connect Codex, Claude Code, or Copilot to inspect your Arduino projects, discover
 boards, libraries, and examples, check dependencies, install indexed libraries,
 compile sketches, upload firmware over a local serial connection, capture serial
-output, and decode ESP32 crash logs.
+output, restart supported ESP32 boards to inspect startup, and decode ESP32 crash logs.
 Compile and upload progress appears in VS Code's Arduino CLI Output panel and status bar,
 with the usual cancel control.
 
@@ -105,9 +105,10 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. Distinguishes CLI upload completion from any subsequent build-verification failure. It does not compile or change selections. |
 | `decode_esp32_backtrace` | Decodes a pasted ESP32 crash log using the matching sketch/profile build, returning functions, files, and line numbers where available. It does not compile or access your board. |
 | `capture_serial_output` | Captures serial text from an explicit port at a specified baud rate, for a limited duration and output size. Returns the text, timing, stop reason, and any truncation. |
+| `reset_and_capture_serial` | Opens the selected native ESP32 USB Serial/JTAG port, confirms it is listening, applies one reset signal, and captures startup text. Reports reset-signal outcome, reconnection, and possible gaps, without compiling or uploading firmware. |
 
 This integration does not currently provide OTA/network uploads, uploads through
-a programmer or requiring authentication fields, standalone board reset or erase,
+a programmer or requiring authentication fields, general-purpose board reset or erase,
 bootloader flashing, continuous serial monitoring, sending serial commands,
 board-platform installation, or library
 installation from Git repositories, ZIP files, URLs, or local paths.
@@ -230,6 +231,40 @@ client disconnect, and detected device removal release the capture process.
 Capture sends no serial commands and does not intentionally reset the board, but
 opening a serial port can reset some boards. It does not upload firmware or change
 your selected port or profile. Interrupted capture is never restarted automatically.
+
+### Restart firmware and inspect startup
+
+`reset_and_capture_serial` supports ESP32 boards connected through their native
+USB Serial/JTAG interface (USB VID `303A`, PID `1001`). Select an ESP32 board or
+profile in Arduino Home, list ports, and specify that interface's exact port and
+the baud rate used by your firmware. USB-to-serial adapters and other reset
+methods are not supported by this tool. It uses Arduino's installed builtin
+serial-monitor helper and does not accept an executable path. CLI discovery during
+preparation can initialize built-in tools, as described below.
+
+The tool confirms the serial connection is open and listening before applying
+one reset pulse. The capture window is 1 to 60 seconds, starting with that reset
+attempt, and includes any reconnection time. Output is limited to 1 to 64 KiB.
+Preparation and cleanup add to the reported elapsed time. The tool sends no
+firmware commands and does not compile, upload, erase, or change your selections.
+
+If USB disconnects, the tool waits up to five seconds within the remaining capture
+window for the original port with matching available device metadata. It does not
+switch to another port or repeat the reset. Reconnection, truncation, or interrupted
+capture can leave startup messages missing; the result reports this uncertainty.
+USB metadata does not prove which firmware is running.
+
+The reset outcome distinguishes a reset that was not attempted, acknowledged
+reset-control operations, and an uncertain reset. A sent reset signal does not
+prove that firmware initialized successfully. Ask your assistant to inspect the
+captured startup messages and identify missing evidence as inconclusive.
+
+Other Arduino operations must finish first. An existing VS Code Serial Monitor
+on the port is stopped and left stopped. Cancel from VS Code or your AI client;
+cleanup attempts to release the reset signal and closes the capture resources.
+Cancellation cannot undo a reset already sent. Early boot messages can still be
+missed when USB disconnects or the operating system changes control signals while
+opening the port.
 
 ### Boards, libraries, and examples
 

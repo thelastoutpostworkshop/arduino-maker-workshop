@@ -144,6 +144,7 @@ export async function activate(context: ExtensionContext) {
 		query: (query, signal) => arduinoCLI.queryForAssistant(query, signal),
 		decode: (target, log, signal, progress) => arduinoCLI.decodeBacktraceForAssistant(target, log, signal, progress),
 		capture: (target, request, signal, progress, assertCurrent) => arduinoCLI.captureSerialForAssistant(target, request, signal, progress, assertCurrent),
+		resetCapture: (target, request, signal, progress, assertCurrent) => arduinoCLI.resetAndCaptureSerialForAssistant(target, request, signal, progress, assertCurrent),
 		upload: (target, request, signal, progress, assertCurrent) => arduinoCLI.uploadForAssistant(target, request, signal, progress, assertCurrent),
 		install: (target, library, version, signal, progress, assertCurrent) => arduinoCLI.installLibraryForAssistant(
 			target, library, version, signal, progress, assertCurrent, (inventory, outdated) => {

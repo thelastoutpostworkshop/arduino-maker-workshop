@@ -156,7 +156,7 @@ export interface OperationProgress {
 
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'decode_esp32_backtrace' | 'install_library' |
-    'capture_serial_output' | 'upload_sketch';
+    'capture_serial_output' | 'reset_and_capture_serial' | 'upload_sketch';
 
 export type AiToolHandler = (
     name: AiToolName,
