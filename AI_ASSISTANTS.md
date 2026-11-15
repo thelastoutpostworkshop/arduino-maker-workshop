@@ -79,6 +79,9 @@ request it again; interrupted operations are never retried automatically.
 
 AI compilation follows the **Verbose Compile** setting
 (`arduinoMakerWorkshop.verboseCompile`) and can be canceled in VS Code.
+Arduino CLI Output keeps showing new output throughout compilation, upload, and
+library installation. For long logs, it removes older entries and keeps the most
+recent output visible, with a note when earlier entries have been removed.
 
 ## Available tools
 
@@ -98,7 +101,7 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `search_libraries` | Searches the Arduino library index and shows available versions without installing libraries. |
 | `install_library` | Installs an exact indexed library version and its dependencies in the shared user libraries. Checks any selected profile's declaration first and reports the outcome. |
 | `list_examples` | Lists names and paths of board and installed-library examples, optionally filtered by library name. It does not open, copy, or run them. |
-| `compile_sketch` | Compiles the requested sketch and profile, returning errors and warnings with source locations, flash/RAM usage, libraries and board platforms used with their versions and paths, the Arduino CLI version, and build artifact paths when available. You can also request a clean build. |
+| `compile_sketch` | Compiles the requested sketch and profile with live output in VS Code, returning errors and warnings with source locations, flash/RAM usage, libraries and board platforms used with their versions and paths, the Arduino CLI version, and build artifact paths when available. You can also request a clean build. |
 | `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. It does not compile or change selections. |
 | `decode_esp32_backtrace` | Decodes a pasted ESP32 crash log using the matching sketch/profile build, returning functions, files, and line numbers where available. It does not compile or access your board. |
 | `capture_serial_output` | Captures serial text from an explicit port at a specified baud rate, for a limited duration and output size. Returns the text, timing, stop reason, and any truncation. |
@@ -111,7 +114,9 @@ installation from Git repositories, ZIP files, URLs, or local paths.
 
 ### Compile results
 
-Compile results retain logs and report when details are unavailable or shortened.
+Compile results retain up to 64 KiB each of recent standard output and error output
+and report when details are unavailable or shortened. These result limits do not
+stop live output in VS Code.
 Memory summaries recognize standard English and French Arduino CLI output;
 other formats may leave flash/RAM usage unavailable. Artifact paths include only
 new or changed files from a successful build whose inputs stayed unchanged;

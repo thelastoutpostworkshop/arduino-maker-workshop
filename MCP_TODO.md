@@ -76,6 +76,8 @@ Suggested commit: `Add MCP board and library discovery`
 - [x] Include libraries and board platforms reported by the compilation, with available versions and installation paths.
 - [x] Include the known Arduino CLI version with each compile result.
 - [x] Preserve existing logs and report when structured details are unavailable.
+- [x] Keep compilation, upload, and installation output live after long logs by retaining recent entries in a bounded output view; test continued output, retained history, and view restoration separately from bounded assistant results (447 AI tests, typecheck, lint, and extension/bridge builds pass; lint retains 52 existing warnings).
+- [ ] Verify a long verbose compilation through an AI client: new output and the final result stay visible after older entries are removed; check search, auto-scroll, and closing/reopening the output view.
 - [x] Test successful and failed builds, different output formats, truncation, and stale artifacts (256 AI bridge tests passing).
 - [x] Update the compilation prompts and expected results (now in `AI_PROMPTS.md`), including unavailable details and artifact freshness limits in `AI_ASSISTANTS.md`.
 - [x] Test used dependencies across output formats, missing versions, profile installation paths, failed builds, and truncation; update the dependency prompt and limitations.

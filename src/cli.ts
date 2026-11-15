@@ -705,22 +705,10 @@ export class ArduinoCLI {
 					compileOutputView?.setStatus('info', 'Uploading the verified build...');
 					uploadStatusBarItem.text = uploadStatusBarExecuting;
 					progress({ message: `Uploading the verified build on ${detectedPort}...` });
-					let displayedBytes = 0;
-					let displayTruncated = false;
 					let lastProgress = 0;
 					const append = (text: string) => {
-						const bytes = Buffer.from(text, 'utf8');
-						const remaining = Math.max(0, 128 * 1024 - displayedBytes);
-						if (remaining > 0) {
-							const visible = bytes.subarray(0, remaining).toString('utf8');
-							displayedBytes += Math.min(bytes.length, remaining);
-							this.arduinoCLIChannel.append(visible);
-							compileOutputView?.append(visible);
-						}
-						if (bytes.length > remaining && !displayTruncated) {
-							displayTruncated = true;
-							compileOutputView?.appendInfo('\nUpload display limit reached. The result retains the final output tail.\n');
-						}
+						this.arduinoCLIChannel.append(text);
+						compileOutputView?.append(text);
 						if (Date.now() - lastProgress >= 250) {
 							lastProgress = Date.now();
 							progress({ message: text.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 240) });
@@ -816,22 +804,10 @@ export class ArduinoCLI {
 							guard();
 							compileOutputView?.setStatus('info', 'Installing shared Arduino libraries...');
 							compileOutputView?.showCommand(this.arduinoCLIPath, args);
-							let displayedBytes = 0;
-							let displayTruncated = false;
 							let lastProgress = 0;
 							const append = (text: string) => {
-								const bytes = Buffer.from(text, 'utf8');
-								const remaining = Math.max(0, 128 * 1024 - displayedBytes);
-								if (remaining > 0) {
-									const visible = bytes.subarray(0, remaining).toString('utf8');
-									displayedBytes += Math.min(bytes.length, remaining);
-									this.arduinoCLIChannel.append(visible);
-									compileOutputView?.append(visible);
-								}
-								if (bytes.length > remaining && !displayTruncated) {
-									displayTruncated = true;
-									compileOutputView?.appendInfo('\nInstallation display limit reached. The result retains the final output tail.\n');
-								}
+								this.arduinoCLIChannel.append(text);
+								compileOutputView?.append(text);
 								if (Date.now() - lastProgress >= 250) {
 									lastProgress = Date.now();
 									progress({ message: text.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 240) });
@@ -965,23 +941,9 @@ export class ArduinoCLI {
 						artifactSnapshot = await snapshotCompileArtifacts(target);
 						uploadSourceHash = await snapshotUploadSourceHash(target, controller.signal);
 						if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed before compilation.'); }
-						let displayedBytes = 0;
-						let displayTruncated = false;
 						const append = (text: string) => {
-							const bytes = Buffer.from(text, 'utf8');
-							const remaining = Math.max(0, 128 * 1024 - displayedBytes);
-							if (remaining > 0) {
-								const visible = bytes.subarray(0, remaining).toString('utf8');
-								displayedBytes += Math.min(bytes.length, remaining);
-								this.arduinoCLIChannel.append(visible);
-								compileOutputView?.append(visible);
-							}
-							if (bytes.length > remaining && !displayTruncated) {
-								displayTruncated = true;
-								const notice = '\nInfo: Compiler output shortened for readability. Compilation continues; your assistant will receive the build result and recent output.\n';
-								this.arduinoCLIChannel.append(notice);
-								compileOutputView?.appendInfo(notice);
-							}
+							this.arduinoCLIChannel.append(text);
+							compileOutputView?.append(text);
 						};
 						return await runProcess(this.arduinoCLIPath, target.compileArgs, {
 							cwd: target.sketchPath, signal: controller.signal, sensitiveValues, maxOutputBytes: 64 * 1024,

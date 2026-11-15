@@ -554,8 +554,11 @@ test('assistant upload returns bounded redacted logs and visible progress from t
     assert.equal(result.truncated, true);
     assert.ok(Buffer.byteLength(result.stdout) <= 64 * 1024);
     assert.ok(Buffer.byteLength(result.stderr) <= 64 * 1024);
-    assert.doesNotMatch(JSON.stringify(result) + f.displayed.join('') + JSON.stringify(f.progress), /private-output-secret|private-error-secret/);
-    assert.match(f.displayed.join(''), /Upload display limit reached/);
+    assert.doesNotMatch(JSON.stringify(result) + f.displayed.join('') + f.channel.join('') + JSON.stringify(f.progress), /private-output-secret|private-error-secret/);
+    for (const text of [f.displayed.join(''), f.channel.join('')]) {
+        assert.match(text, /Writing firmware block 4999/);
+        assert.match(text, /Checking firmware block 4999/);
+    }
     assert.ok(f.progress.some(item => /Writing firmware block|password=<redacted>/.test(item.message)));
     assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
 });
@@ -810,6 +813,8 @@ test('assistant library installation uses fixed argv, refreshes inventory and in
             assert.equal(options.maxOutputBytes, 64 * 1024);
             installed = true;
             options.onStdout?.('Downloaded ArduinoJson\n');
+            options.onStdout?.('Downloading dependencies...\n'.repeat(10000));
+            options.onStdout?.('Finished installing dependencies\n');
             return libraryProcessResult(null, { stdout: 'Library installed\n' });
         }
         assert.deepEqual(args, ['lib', 'list', '--all', '--json']);
@@ -826,6 +831,8 @@ test('assistant library installation uses fixed argv, refreshes inventory and in
     assert.deepEqual(f.inventories.at(-1), { installed_libraries: [installedUserLibrary()] });
     assert.deepEqual(f.outdatedInventories.at(-1), { libraries: [], platforms: [] });
     assert.ok(f.displayed.join('').includes('Downloaded ArduinoJson'));
+    assert.match(f.displayed.join(''), /Finished installing dependencies/);
+    assert.match(f.channel.join(''), /Finished installing dependencies/);
     assert.ok(f.progress.some(value => value.message.includes('Downloaded ArduinoJson')));
     assert.equal(f.cli.compileOrUploadRunning, false);
     assert.equal(f.saves(), 0);
@@ -1267,20 +1274,43 @@ test('actual extension rechecks trust after asynchronous output setup', async (t
     assert.equal(f.marker().result, false);
 });
 
-test('actual extension bounds displayed output and retained results before stale-input invalidation', async (t) => {
-    const f = host(t, 'process.stdout.write(("x".repeat(200)+"\\n").repeat(1200)); process.stderr.write("password=dummy-value\\n");');
+test('actual extension streams late compile progress while bounding retained results before stale-input invalidation', async (t) => {
+    const f = host(t, `
+        process.stdout.write(("x".repeat(200)+"\\n").repeat(1200));
+        process.stdout.write("Linking finished\\n");
+        process.stderr.write("password=dummy-value\\n");
+    `);
     const result = await f.compile();
     assert.equal(result.status, 'success');
     assert.equal(result.truncated, true);
     assert.ok(Buffer.byteLength(result.stdout) <= 64 * 1024);
     assert.ok(Buffer.byteLength(result.stderr) <= 64 * 1024);
-    assert.ok(Buffer.byteLength(f.displayed.join('')) < 129 * 1024);
-    assert.ok(!f.displayed.join('').includes('dummy-value'));
+    for (const text of [f.displayed.join(''), f.channel.join('')]) {
+        assert.match(text, /Linking finished/);
+        assert.doesNotMatch(text, /dummy-value/);
+    }
+    assert.match(f.displayed.at(-1) ?? '', /compilation completed successfully/);
     assert.match(result.stderr, /password=<redacted>/);
     f.cli.invalidateAssistantBuild(result.target);
     assert.equal(f.marker().result, false);
     assert.equal(f.statuses.at(-1)?.state, 'failure');
     assert.match(f.displayed.at(-1) ?? '', /Inputs changed.*Compile again/);
+});
+
+test('actual extension shows final compiler errors after a long verbose log', async (t) => {
+    const f = host(t, `
+        process.stdout.write('Compiling library source...\\n'.repeat(10000));
+        process.stderr.write('Blink.ino:2:3: error: missing declaration\\n');
+        process.exitCode = 1;
+    `);
+    const result = await f.compile();
+    assert.equal(result.status, 'failed');
+    assert.equal(result.truncated, true);
+    assert.equal(result.exitCode, 1);
+    assert.match(f.displayed.join(''), /Blink.ino:2:3: error: missing declaration/);
+    assert.match(f.channel.join(''), /Blink.ino:2:3: error: missing declaration/);
+    assert.match(f.displayed.at(-1) ?? '', /compilation failed/);
+    assert.equal(f.statuses.at(-1)?.state, 'failure');
 });
 
 test('actual extension discovery uses fixed JSON argv and keeps stdout data separate from diagnostic warnings', async (t) => {

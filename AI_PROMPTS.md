@@ -62,9 +62,11 @@ the library must already be declared there and match any pinned version.
 > or what prevented the installation.
 
 **What you get:** Installation of that indexed version and its required dependencies,
-or a report that it is already installed or conflicts with the profile. Installation
-uses shared user libraries and can replace a version used by other sketches. It does
-not edit profile declarations or populate a profile's separate dependency cache.
+or a report that it is already installed or conflicts with the profile. Follow live
+installation output in Arduino CLI Output; long logs keep the latest entries.
+Installation uses shared user libraries and can replace a version used by other
+sketches. It does not edit profile declarations or populate a profile's separate
+dependency cache.
 
 To target another existing profile, add "using the [profile name] profile" and
 replace `[profile name]` with a name from your project's profile list.
@@ -95,8 +97,9 @@ Save your sketch and select a valid board or profile in Arduino Home first.
 > reported flash and RAM usage, generated firmware paths, and Arduino CLI version.
 
 **What you get:** A build result, recognized errors and warnings, and available
-memory and artifact information. The output also appears in Arduino CLI Output in
-VS Code. Missing details are identified as unavailable; a successful build does not
+memory and artifact information. Follow live output in Arduino CLI Output in
+VS Code through completion; long logs keep the latest entries as older ones are
+removed. Missing details are identified as unavailable; a successful build does not
 test the firmware's behavior on the board.
 
 If you need to rule out old build output, use this follow-up:
@@ -119,9 +122,10 @@ configuration matches your hardware and wait for other Arduino operations to fin
 > that was sent to the board.
 
 **What you get:** A compilation followed by upload of its matching current build,
-with progress in VS Code and a result identifying the target, build files, and any
-errors. A stale or changed build is rejected. The upload does not change your
-selected port or profile, and it does not verify the firmware's runtime behavior.
+with live output in VS Code through completion, even for long logs, and a result
+identifying the target, build files, and any errors. A stale or changed build is
+rejected. The upload does not change your selected port or profile, and it does not
+verify the firmware's runtime behavior.
 
 For an existing profile, add "using the [profile name] profile for both compilation
 and upload" and replace `[profile name]` with its exact name. The port you specify
