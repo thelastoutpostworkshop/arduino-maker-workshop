@@ -622,7 +622,7 @@ export class ArduinoCLI {
 			}
 			const args = [...target.compileArgs];
 			args.splice(1, 0, '--dump-profile', '--json');
-			const title = `Creating build profile ${request.name} for assistant`;
+			const title = `Creating build profile ${request.name} - Requested by AI assistant`;
 			contextTimer = setInterval(() => {
 				try { guard(); } catch (error) {
 					interruption ??= error instanceof AiBridgeError ? error : new AiBridgeError('STALE_INPUT', 'Profile inputs changed during compilation.');
@@ -743,7 +743,7 @@ export class ArduinoCLI {
 		};
 		try {
 			return await window.withProgress({ location: ProgressLocation.Notification,
-				title: `${action === 'start' ? 'Starting' : 'Stopping'} Serial Monitor on ${request.port} for assistant`, cancellable: true }, async (_progress, token) => {
+				title: `${action === 'start' ? 'Starting' : 'Stopping'} Serial Monitor on ${request.port} - Requested by AI assistant`, cancellable: true }, async (_progress, token) => {
 				const cancellation = token.onCancellationRequested(abort);
 				try {
 					if (signal.aborted || token.isCancellationRequested) { controller.abort(); }
@@ -881,7 +881,7 @@ export class ArduinoCLI {
 			});
 			if (!reset) { observe(updateStateCompileUpload); }
 			const captured = await window.withProgress({ location: ProgressLocation.Notification,
-				title: `${reset ? 'Resetting and capturing' : 'Capturing'} ${validated.port} at ${validated.baudRate} baud for assistant`, cancellable: true }, async (_progress, token) => {
+				title: `${reset ? 'Resetting and capturing' : 'Capturing'} ${validated.port} at ${validated.baudRate} baud - Requested by AI assistant`, cancellable: true }, async (_progress, token) => {
 				const cancellation = token.onCancellationRequested(abort);
 				try {
 					if (signal.aborted || token.isCancellationRequested) { abort(); }
@@ -1047,7 +1047,7 @@ export class ArduinoCLI {
 				error => { controller.signal.removeEventListener('abort', canceled); reject(error); });
 			if (controller.signal.aborted) { controller.signal.removeEventListener('abort', canceled); canceled(); }
 		});
-		const title = redactText(`Uploading ${target.sketchName}${target.resolvedProfile ? ` (${target.resolvedProfile})` : ''} on ${validated.port} for assistant`, sensitiveValues);
+		const title = redactText(`Uploading ${target.sketchName}${target.resolvedProfile ? ` (${target.resolvedProfile})` : ''} on ${validated.port} - Requested by AI assistant`, sensitiveValues);
 		try {
 			guard();
 			contextTimer = setInterval(() => {
@@ -1170,7 +1170,7 @@ export class ArduinoCLI {
 		let mutated = false;
 		let inventory: unknown;
 		const sensitiveValues = collectSensitiveValues(target.compileArgs);
-		const title = redactText(`Installing ${library} ${version} in shared Arduino libraries for assistant`, sensitiveValues);
+		const title = redactText(`Installing ${library} ${version} in shared Arduino libraries - Requested by AI assistant`, sensitiveValues);
 		const guard = () => {
 			if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed during library installation.'); }
 			if (controller.signal.aborted) { throw new AiBridgeError('CANCELED', 'Library installation was canceled.'); }
@@ -1260,7 +1260,7 @@ export class ArduinoCLI {
 		const abort = () => controller.abort();
 		signal.addEventListener('abort', abort, { once: true });
 		try {
-			return await window.withProgress({ location: ProgressLocation.Notification, title: 'Decoding ESP32 crash log for assistant', cancellable: true }, async (_progress, token) => {
+			return await window.withProgress({ location: ProgressLocation.Notification, title: 'Decoding ESP32 crash log - Requested by AI assistant', cancellable: true }, async (_progress, token) => {
 				const cancellation = token.onCancellationRequested(abort);
 				try {
 					if (signal.aborted || token.isCancellationRequested) { controller.abort(); }
@@ -1316,7 +1316,7 @@ export class ArduinoCLI {
 		const abort = () => controller.abort();
 		signal.addEventListener('abort', abort, { once: true });
 		const sensitiveValues = collectSensitiveValues(target.compileArgs);
-		const title = redactText(`Compiling ${target.sketchName}${target.resolvedProfile ? ` (profile ${target.resolvedProfile})` : ` (${target.fqbn})`} for assistant`, sensitiveValues);
+		const title = redactText(`Compiling ${target.sketchName}${target.resolvedProfile ? ` (profile ${target.resolvedProfile})` : ` (${target.fqbn})`} - Requested by AI assistant`, sensitiveValues);
 		const output = new CompileOutputCollector(target.sketchPath);
 		let artifactSnapshot: CompileArtifactSnapshot | undefined;
 		let uploadSourceHash: string | undefined;
