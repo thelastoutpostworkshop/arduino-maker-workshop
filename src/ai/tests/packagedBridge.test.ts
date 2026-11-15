@@ -10,7 +10,7 @@ import { createAiOperationHandler } from '../operations';
 import { inspectProject } from '../projectInspection';
 import { runProcess } from '../processRunner';
 import { collectSensitiveValues } from '../redaction';
-import { AiBridgeError, type AiDiscoveryQuery, type ProjectInspection, type SerialCaptureRequest, type UploadRequest, type UploadResult } from '../contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorResult, type UploadRequest, type UploadResult } from '../contracts';
 import type { BacktraceDecodeResult } from '../backtrace';
 import type { LibraryInstallationResult } from '../libraryInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
@@ -34,14 +34,34 @@ async function fixture() {
     const installations: { target: ProjectInspection; library: string; version: string }[] = [];
     const captures: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
     const resets: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
+    const monitors: { action: 'start' | 'stop'; request: { port: string; baudRate?: number } }[] = [];
     const uploads: { target: ProjectInspection; request: UploadRequest }[] = [];
     let partialDecode = false;
     let started!: () => void;
     const startedPromise = new Promise<void>(resolve => { started = resolve; });
+    const monitor = async (action: 'start' | 'stop', request: { port: string; baudRate?: number }, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult> => {
+        assertCurrent();
+        monitors.push({ action, request });
+        progress({ message: `${action === 'start' ? 'Starting' : 'Stopping'} the visible monitor.` });
+        if (mode === 'waiting') {
+            started();
+            await new Promise<void>((_resolve, reject) => signal.addEventListener('abort', () => {
+                reject(new AiBridgeError('CANCELED', 'Monitor operation canceled'));
+            }, { once: true }));
+        }
+        return { schemaVersion: 1, action, status: mode === 'failure' ? 'failed' : 'success', ...request,
+            monitorState: mode === 'failure' ? 'unknown' : action === 'start' ? 'running' : 'stopped', pending: false,
+            startedAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-01T00:00:00.010Z', durationMs: 10,
+            ...(mode === 'failure' ? { error: { code: 'SERIAL_MONITOR_FAILED', message: 'Monitor API failed.' } } : {}),
+            notes: ['The visible monitor does not provide a transcript to the assistant.'] };
+    };
     const handler = createAiOperationHandler({
         isTrusted: () => true, activeSketchPath: () => sketchPath, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
+        startMonitor: (_target, request, signal, progress, assertCurrent) => monitor('start', request, signal, progress, assertCurrent),
+        stopMonitor: (_target, request, signal, progress, assertCurrent) => monitor('stop', request, signal, progress, assertCurrent),
         discover: async kind => kind === 'cores'
             ? { platforms: [{ id: 'arduino:avr', installed_version: '1.8.6' }] }
             : kind === 'libraries' ? { installed_libraries: [] } : { kind, entries: [] }, invalidateBuild: () => {},
@@ -216,7 +236,7 @@ async function fixture() {
     await request(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'simulated-client', version: 'test' } });
     send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     return {
-        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, resets, uploads, input: child.stdin,
+        sketchPath, request, send, notifications, startedPromise, queries, decodes, installations, captures, resets, monitors, uploads, input: child.stdin,
         selectEsp32: () => fs.writeFile(path.join(sketchPath, '.vscode', 'arduino.json'), JSON.stringify({ board: 'esp32:esp32:esp32s3' })),
         addProfile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  release:\n    fqbn: arduino:avr:uno\n    platforms:\n      - platform: arduino:avr (1.8.6)\n    libraries:\n      - Missing (1.0.0)\n'),
         addEsp32Profile: () => fs.writeFile(path.join(sketchPath, 'sketch.yaml'), 'profiles:\n  debug:\n    fqbn: esp32:esp32:esp32\n    platforms:\n      - platform: esp32:esp32 (3.3.2)\n'),
@@ -248,7 +268,7 @@ test('standalone packaged bridge reaches extension operations and reports compil
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 14);
+        assert.equal(tools.result.tools.length, 16);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });
@@ -513,6 +533,55 @@ test('packaged bridge returns reset outcome and startup gaps without compiling o
             assert.equal(f.resets.length, 1);
             assert.equal(f.captures.length, 0);
             assert.equal(f.compiles(), 0);
+        } finally { await f.close(); }
+    }
+});
+
+test('packaged bridge restarts once then opens and stops the visible monitor with structured outcomes', async () => {
+    const f = await fixture();
+    try {
+        await f.selectEsp32();
+        const reset = await f.request(2, 'tools/call', { name: 'reset_and_capture_serial', arguments: {
+            sketchPath: f.sketchPath, port: 'COM8', baudRate: 115200, durationMs: 1000, maxOutputBytes: 1024,
+        } });
+        assert.equal(reset.result.structuredContent.status, 'success');
+        const start = await f.request(3, 'tools/call', { name: 'start_serial_monitor', arguments: {
+            sketchPath: f.sketchPath, port: 'COM8', baudRate: 115200,
+        }, _meta: { progressToken: 'monitor-progress' } });
+        assert.equal(start.result.isError, false);
+        assert.equal(start.result.structuredContent.monitorState, 'running');
+        assert.equal('output' in start.result.structuredContent, false);
+        assert.equal(start.result.structuredContent.pending, false);
+        assert.deepEqual(JSON.parse(start.result.content[0].text), start.result.structuredContent);
+        assert.ok(f.notifications.some(frame => frame.method === 'notifications/progress' && frame.params.progressToken === 'monitor-progress'));
+        const stop = await f.request(4, 'tools/call', { name: 'stop_serial_monitor', arguments: { sketchPath: f.sketchPath, port: 'COM8' } });
+        assert.equal(stop.result.structuredContent.monitorState, 'stopped');
+        assert.deepEqual(f.monitors, [{ action: 'start', request: { port: 'COM8', baudRate: 115200 } }, { action: 'stop', request: { port: 'COM8' } }]);
+        f.mode('failure');
+        const failed = await f.request(5, 'tools/call', { name: 'start_serial_monitor', arguments: {
+            sketchPath: f.sketchPath, port: 'COM8', baudRate: 115200,
+        } });
+        assert.equal(failed.result.isError, true);
+        assert.equal(failed.result.structuredContent.monitorState, 'unknown');
+        assert.equal(failed.result.structuredContent.error.code, 'SERIAL_MONITOR_FAILED');
+        assert.equal(f.resets.length, 1, 'Monitor operations never replay reset');
+        assert.equal(f.compiles(), 0);
+    } finally { await f.close(); }
+});
+
+test('packaged bridge cancels pending monitor start and stop without replaying either operation', async () => {
+    for (const name of ['start_serial_monitor', 'stop_serial_monitor'] as const) {
+        const f = await fixture();
+        try {
+            f.mode('waiting');
+            const response = f.request(2, 'tools/call', { name, arguments: {
+                sketchPath: f.sketchPath, port: 'COM8', ...(name === 'start_serial_monitor' ? { baudRate: 115200 } : {}),
+            } });
+            await f.startedPromise;
+            f.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+            assert.equal((await response).error.code, -32800);
+            assert.equal(f.monitors.length, 1);
+            assert.equal(f.resets.length, 0);
         } finally { await f.close(); }
     }
 });

@@ -62,8 +62,8 @@ revoke access across windows in the same profile; saved client entries stay inta
 
 Ask your assistant to inspect projects and board options, find libraries and examples,
 check dependencies, compile sketches, upload a matching build to a local serial
-port, capture serial output, or restart a supported ESP32 and analyze its startup
-messages. See the
+port, capture serial output, open or stop VS Code's live Serial Monitor, or restart
+a supported ESP32 and analyze its startup messages. See the
 [AI assistant guide](AI_ASSISTANTS.md) for setup and limitations, and
 [AI prompts for your Arduino projects](AI_PROMPTS.md) for practical goals and copyable prompts.
 

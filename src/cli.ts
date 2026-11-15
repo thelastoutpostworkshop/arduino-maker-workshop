@@ -10,7 +10,7 @@ import { ArduinoDebugInfo, createCortexDebugConfiguration, findCortexDebugConfig
 import type { CliOutputView } from "./cliOutputView";
 import { randomUUID } from 'node:crypto';
 import { runProcess } from './ai/processRunner';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type UploadRequest, type UploadResult } from './ai/contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult } from './ai/contracts';
 import { collectSensitiveValues, redactText } from './ai/redaction';
 import { CompileOutputCollector, unavailableCompileOutput } from './ai/compileOutput';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts, type CompileArtifactSnapshot } from './ai/compileArtifacts';
@@ -19,8 +19,9 @@ import { installLibraryForTarget, type LibraryInstallationResult } from './ai/li
 import { captureSerialOutput, type SerialCaptureResult } from './ai/serialCapture';
 import { resetAndCaptureSerial, type ResetSerialCaptureResult } from './ai/resetSerialCapture';
 import { findResetReconnectPort, findSerialMonitorExecutable, identifyResetPort } from './ai/serialResetTarget';
-import { validateSerialCapture, validateUploadRequest } from './ai/toolInputs';
+import { validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop } from './ai/toolInputs';
 import { createUploadBuildRecord, requireMatchingUploadBuild, snapshotUploadSourceHash, type UploadBuildRecord } from './ai/uploadArtifacts';
+import { controlSerialMonitor } from './ai/serialMonitorControl';
 
 const CPP_PROPERTIES: string = "c_cpp_properties.json";
 
@@ -508,6 +509,68 @@ export class ArduinoCLI {
 		} catch { throw new AiBridgeError('INVALID_CLI_OUTPUT', 'Arduino CLI discovery did not return valid JSON.'); }
 	}
 
+	public startSerialMonitorForAssistant(target: ProjectInspection, request: SerialMonitorStartRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult> {
+		return this.runSerialMonitorForAssistant('start', target, validateSerialMonitorStart(request.port, request.baudRate), signal, progress, assertCurrent);
+	}
+
+	public stopSerialMonitorForAssistant(target: ProjectInspection, request: SerialMonitorStopRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult> {
+		return this.runSerialMonitorForAssistant('stop', target, validateSerialMonitorStop(request.port), signal, progress, assertCurrent);
+	}
+
+	private async runSerialMonitorForAssistant(action: 'start' | 'stop', target: ProjectInspection,
+		request: SerialMonitorStartRequest | SerialMonitorStopRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult> {
+		if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Trust this workspace before controlling Serial Monitor.'); }
+		if (signal.aborted) { throw new AiBridgeError('CANCELED', 'Serial Monitor request was canceled.'); }
+		if (action === 'start' && !this.arduinoCLIPath) { throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready.'); }
+		if (this.compileOrUploadRunning || this.packageOperations > 0) { throw new AiBridgeError('BUSY', 'Another Arduino operation is running in this window.'); }
+		assertCurrent();
+		this.compileOrUploadRunning = true;
+		this.assistantSerialCaptureRunning = true;
+		const controller = new AbortController();
+		const abort = () => controller.abort();
+		signal.addEventListener('abort', abort, { once: true });
+		let deferredRelease = false;
+		const release = () => {
+			this.assistantSerialCaptureRunning = false;
+			this.compileOrUploadRunning = false;
+		};
+		try {
+			return await window.withProgress({ location: ProgressLocation.Notification,
+				title: `${action === 'start' ? 'Starting' : 'Stopping'} Serial Monitor on ${request.port} for assistant`, cancellable: true }, async (_progress, token) => {
+				const cancellation = token.onCancellationRequested(abort);
+				try {
+					if (signal.aborted || token.isCancellationRequested) { controller.abort(); }
+					const shared = { signal: controller.signal, assertCurrent: () => {
+						if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed during Serial Monitor control.'); }
+						assertCurrent();
+					}, getApi: async () => { await this.serialMonitorReady; return this.serialMonitorAPI; },
+						discover: (discoverySignal: AbortSignal) => this.runAssistantDiscovery(['board', 'list', '--json'], discoverySignal),
+						progress, sensitiveValues: collectSensitiveValues(target.compileArgs),
+						backgroundError: (message: string) => arduinoExtensionChannel.appendLine(message) };
+					const control = action === 'start'
+						? controlSerialMonitor({ ...shared, action, request: request as SerialMonitorStartRequest })
+						: controlSerialMonitor({ ...shared, action, request });
+					// The result can return on cancellation while the external API is still
+					// opening/stopping a port. Keep every shared lock until late cleanup ends.
+					deferredRelease = true;
+					const settled = control.settled.then(release, error => {
+						arduinoExtensionChannel.appendLine(`Serial Monitor request settlement failed: ${redactText(String(error))}`);
+						release();
+					});
+					const result = await control.result;
+					if (!result.pending) { await settled; }
+					return result;
+				} finally { cancellation.dispose(); }
+			});
+		} finally {
+			signal.removeEventListener('abort', abort);
+			if (!deferredRelease) { release(); }
+		}
+	}
+
 	/** Temporarily owns the requested physical serial port; never writes to it. */
 	public async captureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
 		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult> {
@@ -629,14 +692,14 @@ export class ArduinoCLI {
 					} else {
 						result = await captureSerialOutput({ ...captureOptions, executable: this.arduinoCLIPath, request: validated });
 					}
-					if (monitorStopped) { result.notes.push('Serial Monitor was stopped on this port for capture. Restart it manually when needed.'); }
+					if (monitorStopped) { result.notes.push('Serial Monitor was stopped on this port for capture. Use start_serial_monitor or reopen it in VS Code when needed.'); }
 					return result;
 				} finally { cancellation.dispose(); }
 			});
 		} catch (error) {
 			const issue = preparationError ?? error;
-			if (monitorStopped && issue instanceof Error) { issue.message += ' Serial Monitor was stopped on this port; restart it manually when needed.'; }
-			else if (monitorStopRequested && issue instanceof Error) { issue.message += ' Serial Monitor may have been stopped on this port; restart it manually when needed.'; }
+			if (monitorStopped && issue instanceof Error) { issue.message += ' Serial Monitor was stopped on this port; use start_serial_monitor or reopen it in VS Code when needed.'; }
+			else if (monitorStopRequested && issue instanceof Error) { issue.message += ' Serial Monitor may have been stopped on this port; use start_serial_monitor or reopen it in VS Code when needed.'; }
 			throw issue;
 		} finally {
 			clearTimeout(preparationTimer);
@@ -805,8 +868,8 @@ export class ArduinoCLI {
 			clearTimeout(deadline);
 			if (contextTimer) { clearInterval(contextTimer); }
 			signal.removeEventListener('abort', abort);
-			if (monitorStopped) { result.notes.push('Serial Monitor was stopped on this port and remains stopped. Reopen it manually when needed.'); }
-			else if (monitorStopRequested && result.status !== 'success') { result.notes.push('Serial Monitor may have been stopped on this port. Reopen it manually when needed.'); }
+			if (monitorStopped) { result.notes.push('Serial Monitor was stopped on this port and remains stopped. Use start_serial_monitor or reopen it in VS Code when needed.'); }
+			else if (monitorStopRequested && result.status !== 'success') { result.notes.push('Serial Monitor may have been stopped on this port. Use start_serial_monitor or reopen it in VS Code when needed.'); }
 			uploadStatusBarItem.text = uploadStatusBarNotExecuting;
 			this.assistantUploadRunning = false;
 			this.compileOrUploadRunning = false;

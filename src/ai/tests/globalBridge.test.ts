@@ -149,7 +149,7 @@ test('global packaged bridge lists and routes changing connected sketches withou
     const f = await fixture(t);
     const tools = await f.request('tools/list');
     assert.deepEqual(tools.result.tools.map((tool: any) => tool.name).sort(),
-        ['capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'upload_sketch']);
+        ['capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch']);
     assertSketches(await f.list(), []);
     assertSketches(await f.request('tools/call', { name: 'list_connected_sketches' }), []);
 
@@ -177,8 +177,15 @@ test('global packaged bridge lists and routes changing connected sketches withou
     const reset = (await f.call(f.beta, 'reset_and_capture_serial', captureInput)).result.structuredContent;
     assert.equal(reset.session, 'beta-window');
     assert.deepEqual(reset.input, { sketchPath: f.beta, ...captureInput });
+    const monitorInput = { port: 'COM5', baudRate: 115200 };
+    const startedMonitor = (await f.call(f.beta, 'start_serial_monitor', monitorInput)).result.structuredContent;
+    assert.equal(startedMonitor.session, 'beta-window');
+    assert.deepEqual(startedMonitor.input, { sketchPath: f.beta, ...monitorInput });
+    const stoppedMonitor = (await f.call(f.beta, 'stop_serial_monitor', { port: 'COM5' })).result.structuredContent;
+    assert.equal(stoppedMonitor.session, 'beta-window');
+    assert.deepEqual(stoppedMonitor.input, { sketchPath: f.beta, port: 'COM5' });
     assert.deepEqual(alpha.calls, ['get_project_context', 'get_board_details']);
-    assert.deepEqual(beta.calls, ['list_ports', 'list_dependencies', 'search_libraries', 'list_examples', 'decode_esp32_backtrace', 'install_library', 'capture_serial_output', 'reset_and_capture_serial']);
+    assert.deepEqual(beta.calls, ['list_ports', 'list_dependencies', 'search_libraries', 'list_examples', 'decode_esp32_backtrace', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor']);
 
     // Simulate one window switching folders while a second window stays connected.
     await alpha.server.dispose();

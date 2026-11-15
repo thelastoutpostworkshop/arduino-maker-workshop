@@ -83,6 +83,30 @@ export interface UploadRequest {
     port: string;
 }
 
+export interface SerialMonitorStartRequest {
+    port: string;
+    baudRate: number;
+}
+
+export interface SerialMonitorStopRequest {
+    port: string;
+}
+
+export interface SerialMonitorResult {
+    schemaVersion: 1;
+    action: 'start' | 'stop';
+    status: 'success' | 'failed' | 'canceled';
+    port: string;
+    baudRate?: number;
+    monitorState: 'running' | 'stopped' | 'not_running' | 'unknown';
+    pending: boolean;
+    startedAt: string;
+    completedAt: string;
+    durationMs: number;
+    error?: AiIssue;
+    notes: string[];
+}
+
 export interface UploadResult {
     schemaVersion: 1;
     operationId: string;
@@ -156,7 +180,7 @@ export interface OperationProgress {
 
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'decode_esp32_backtrace' | 'install_library' |
-    'capture_serial_output' | 'reset_and_capture_serial' | 'upload_sketch';
+    'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch';
 
 export type AiToolHandler = (
     name: AiToolName,

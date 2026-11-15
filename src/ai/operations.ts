@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, UploadRequest, UploadResult } from './contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult } from './contracts';
 import { collectSensitiveValues, redactForAssistant } from './redaction';
 import { buildDependencyReport } from './dependencies';
 import { buildBoardDetails, buildLibrarySearch, buildExamples } from './discovery';
@@ -28,6 +28,10 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult>;
     resetCapture(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ResetSerialCaptureResult>;
+    startMonitor(target: ProjectInspection, request: SerialMonitorStartRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult>;
+    stopMonitor(target: ProjectInspection, request: SerialMonitorStopRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialMonitorResult>;
     upload(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     discover(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
@@ -65,8 +69,40 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
         if (name === 'get_project_context') {
             return redactForAssistant({ ...target, cli: dependencies.cliInfo(), ready: dependencies.isReady() }, sensitiveValues);
         }
-        if (!dependencies.isReady()) {
+        if (name !== 'stop_serial_monitor' && !dependencies.isReady()) {
             throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready. Resolve its setup in Arduino Home and reconnect.');
+        }
+        if (name === 'start_serial_monitor' || name === 'stop_serial_monitor') {
+            const starting = name === 'start_serial_monitor';
+            if (compilePending || discoveryPending) {
+                throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
+            }
+            discoveryPending = true;
+            try {
+                const toolchain = JSON.stringify(dependencies.cliInfo());
+                const assertCurrent = () => {
+                    assertAvailable();
+                    if (starting && !dependencies.isReady()) {
+                        throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is no longer ready. Resolve its setup before controlling Serial Monitor.');
+                    }
+                    if (dependencies.activeSketchPath() !== activePath || (starting && JSON.stringify(dependencies.cliInfo()) !== toolchain)) {
+                        throw new AiBridgeError('STALE_INPUT', 'The active sketch or toolchain changed during Serial Monitor control. Request fresh context before another operation.');
+                    }
+                };
+                assertCurrent();
+                const result = name === 'start_serial_monitor'
+                    ? await dependencies.startMonitor(target, { port: input.port!, baudRate: input.baudRate! }, signal, progress, assertCurrent)
+                    : await dependencies.stopMonitor(target, { port: input.port! }, signal, progress, assertCurrent);
+                if (result.status === 'success') {
+                    try { assertCurrent(); } catch (error) {
+                        const issue = error instanceof AiBridgeError ? error : new AiBridgeError('STALE_INPUT', 'Serial Monitor context changed at completion.');
+                        result.status = issue.code === 'CANCELED' ? 'canceled' : 'failed';
+                        result.error = { code: issue.code, message: issue.message };
+                        result.notes.push('The reported monitor state was observed before the context changed. It may still be active; cancellation does not establish that monitoring stopped.');
+                    }
+                }
+                return redactForAssistant(result, sensitiveValues);
+            } finally { discoveryPending = false; }
         }
         if (name === 'capture_serial_output' || name === 'reset_and_capture_serial') {
             const resetting = name === 'reset_and_capture_serial';

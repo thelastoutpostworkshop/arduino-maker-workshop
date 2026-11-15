@@ -137,7 +137,8 @@ An existing Serial Monitor on that port is stopped and left stopped. Uploading m
 reset the board, and a failed or canceled upload may leave firmware partially
 written. Interrupted uploads are not automatically repeated. See
 [firmware upload requirements](AI_ASSISTANTS.md#firmware-upload) for supported
-targets and build requirements.
+targets and build requirements. To watch the uploaded firmware yourself, use the
+live-output prompt below after the upload succeeds.
 
 ## Find out which dependency versions my build actually uses
 
@@ -187,6 +188,32 @@ Opening the port can reset some boards. The capture duration includes startup;
 early boot messages may be missed. See [serial capture limits](AI_ASSISTANTS.md#serial-capture)
 if you need a different duration or output size.
 
+## Watch my board's live output in VS Code
+
+Install and enable Microsoft's Serial Monitor extension in VS Code. Replace
+`[port]` with the exact detected local serial port and `115200` with your
+firmware's baud rate. Wait for other Arduino operations to finish. This works
+with supported local serial ports and does not require an ESP32 or selected profile.
+
+> Open Serial Monitor for my current sketch on [port] at 115200 baud and leave it
+> running so I can watch the output in VS Code. Use the integration directly and
+> report whether monitoring started.
+
+**What you get:** The visible Serial Monitor opens and keeps running after the
+assistant responds. The assistant receives its status, not the live transcript;
+use the capture prompt above when you want the assistant to analyze output.
+Opening the port can reset some boards. See
+[live monitor behavior](AI_ASSISTANTS.md#watch-live-output-in-vs-code).
+
+When you want to free that port for another program:
+
+> Stop Serial Monitor on [port] and tell me whether it was stopped or was already
+> not running.
+
+**What you get:** VS Code releases its monitor on that port. The stop request also
+works if you have unplugged the board. The panel stays open, and other programs
+using the port are unaffected.
+
 ## Understand why my ESP32 fails during startup
 
 Select an ESP32 board or profile in Arduino Home and use its native USB Serial/JTAG
@@ -205,6 +232,26 @@ outcome, any reconnection, why capture stopped, and possible missing messages.
 Successful signal delivery or an empty log does not establish successful startup.
 It does not rebuild or upload firmware. Serial Monitor remains stopped afterward.
 See [reset and capture limitations](AI_ASSISTANTS.md#restart-firmware-and-inspect-startup).
+
+## Restart my ESP32 and keep watching its output
+
+Use a supported native ESP32 USB Serial/JTAG port as described above, with
+Microsoft's Serial Monitor extension installed and enabled. Replace `[port]`
+and `115200` with the detected port and firmware baud rate. Select the ESP32 board
+or profile in Arduino Home and wait for other Arduino operations to finish.
+
+> Restart the board for my current sketch on [port] once and capture its startup
+> output at 115200 baud for 5 seconds, with a 16384-byte limit. If that succeeds,
+> open Serial Monitor on the same port and baud rate and leave it running in
+> VS Code. Show me the captured startup messages and report whether monitoring
+> started. If either step fails, explain the problem and stop. Do not repeat the
+> reset or use computer control.
+
+**What you get:** Startup capture followed by the visible live monitor, using only
+the integration. The capture connection closes before the monitor opens. Captured
+startup text appears in the assistant's response, not in the monitor pane, and
+messages during the handoff can be missed. Starting the monitor can itself reset
+some boards. A successful reset signal does not prove that firmware initialized.
 
 ## Locate an ESP32 crash in my code
 

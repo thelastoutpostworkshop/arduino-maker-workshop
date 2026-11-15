@@ -317,6 +317,8 @@ test('header edits during assistant preflight or compilation reject stale builds
         install: async () => { throw new Error('Unexpected library installation.'); },
         capture: async () => { throw new Error('Unexpected serial capture.'); }, invalidateBuild: () => { invalidations++; },
         resetCapture: async () => { throw new Error('Unexpected reset and capture.'); },
+        startMonitor: async () => { throw new Error('Unexpected monitor start.'); },
+        stopMonitor: async () => { throw new Error('Unexpected monitor stop.'); },
         upload: async () => { throw new Error('Unexpected firmware upload.'); },
     });
     const compile = () => handler('compile_sketch', { sketchPath: f.sketch }, new AbortController().signal, () => {

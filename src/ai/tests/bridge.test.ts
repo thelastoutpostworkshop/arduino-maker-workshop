@@ -202,26 +202,28 @@ test('MCP negotiates supported versions and offers discovery plus twelve explici
                 const listed = await bridge.waitFor(message => message.id === 1);
                 assert.deepEqual(listed.result.tools.map((tool: Record<string, unknown>) => tool.name).sort(), [
                     'capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards',
-                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'upload_sketch'
+                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
                 ]);
                 for (const tool of listed.result.tools) {
                     assert.deepEqual(tool.inputSchema.required, tool.name === 'list_connected_sketches' ? undefined
                         : tool.name === 'search_libraries' ? ['sketchPath', 'query']
                         : tool.name === 'install_library' ? ['sketchPath', 'library', 'version']
                         : tool.name === 'upload_sketch' ? ['sketchPath', 'port']
+                        : tool.name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate']
+                        : tool.name === 'stop_serial_monitor' ? ['sketchPath', 'port']
                         : ['capture_serial_output', 'reset_and_capture_serial'].includes(tool.name) ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']
                         : tool.name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath']);
                     assert.equal(tool.inputSchema.additionalProperties, false);
-                    const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'upload_sketch'].includes(tool.name);
-                    assert.equal(tool.annotations.readOnlyHint, !initializesCli);
+                    const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch'].includes(tool.name);
+                    assert.equal(tool.annotations.readOnlyHint, !initializesCli && tool.name !== 'stop_serial_monitor');
                     assert.equal(tool.annotations.idempotentHint, !initializesCli);
                     assert.equal(tool.annotations.openWorldHint, initializesCli);
-                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'upload_sketch'].includes(tool.name));
+                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'].includes(tool.name));
                     assert.equal('clean' in tool.inputSchema.properties, tool.name === 'compile_sketch');
                 }
             } finally { await bridge.dispose(); }
         }
-        assert.equal(getMcpTools().length, 14);
+        assert.equal(getMcpTools().length, 16);
     } finally { await context.dispose(); }
 });
 
@@ -361,6 +363,54 @@ test('MCP reset and capture explicitly describes a single supported reset with b
     assert.match(tool.description, /reader is ready before one ESP32 RTS reset/);
     assert.match(tool.description, /never replays the reset/);
     assert.match(tool.inputSchema.properties.durationMs.description, /reset initiation, including reconnection/);
+});
+
+test('MCP Serial Monitor tools expose only explicit port settings and direct UI control', () => {
+    const tools = getMcpTools() as Record<string, any>[];
+    const start = tools.find(value => value.name === 'start_serial_monitor');
+    const stop = tools.find(value => value.name === 'stop_serial_monitor');
+    assert.ok(start);
+    assert.ok(stop);
+    assert.deepEqual(Object.keys(start.inputSchema.properties).sort(), ['baudRate', 'port', 'sketchPath']);
+    assert.deepEqual(Object.keys(stop.inputSchema.properties).sort(), ['port', 'sketchPath']);
+    assert.equal(start.inputSchema.properties.baudRate.minimum, 300);
+    assert.equal(start.inputSchema.properties.baudRate.maximum, 2000000);
+    assert.deepEqual(stop.annotations, { title: 'Stop VS Code Serial Monitor', readOnlyHint: false,
+        destructiveHint: true, idempotentHint: true, openWorldHint: false });
+    assert.match(start.description, /no computer use or UI automation/);
+    assert.match(start.description, /not serial text/);
+    assert.match(start.description, /persists after this request/);
+    assert.match(stop.description, /device is unplugged/);
+});
+
+test('MCP and authenticated IPC reject invalid monitor settings before extension dispatch', async () => {
+    let calls = 0;
+    const context = await fixture(async () => { calls++; return {}; });
+    const bridge = await harness(context.sessionDirectory);
+    const client = await AiIpcClient.connect(context.server.sessionFile);
+    try {
+        const initialization = await bridge.initialize();
+        assert.match(initialization.result.instructions, /start_serial_monitor and stop_serial_monitor/);
+        assert.match(initialization.result.instructions, /instead of falling back to computer control/);
+        let id = 1;
+        for (const name of ['start_serial_monitor', 'stop_serial_monitor'] as const) {
+            const valid = { sketchPath: context.sketchPath, port: 'COM8', ...(name === 'start_serial_monitor' ? { baudRate: 115200 } : {}) };
+            const cases = [
+                ...[undefined, '', 'COM0', 'COM8\n', 'COM8;command', 'tcp://localhost:8000', '/dev/serial/../ttyUSB0'].map(port => ({ port })),
+                { profile: 'release' }, { command: 'reset' }, { dtr: false }, { durationMs: 1000 }, { maxOutputBytes: 1024 },
+                ...(name === 'start_serial_monitor' ? [undefined, 299, 2000001, '115200', 115200.5].map(baudRate => ({ baudRate })) : [{ baudRate: 115200 }]),
+            ];
+            for (const override of cases) {
+                const args = { ...valid, ...override };
+                const requestId = id++;
+                bridge.send({ jsonrpc: '2.0', id: requestId, method: 'tools/call', params: { name, arguments: args } });
+                assert.equal((await bridge.waitFor(message => message.id === requestId)).error?.code, -32602, JSON.stringify(override));
+                await assert.rejects(client.call(name, args as Parameters<AiIpcClient['call']>[1],
+                    new AbortController().signal, () => {}), { code: 'INVALID_ARGUMENTS' });
+            }
+        }
+        assert.equal(calls, 0);
+    } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
 });
 
 test('MCP and authenticated IPC reject unsafe serial addresses, missing bounds and extra options', async () => {

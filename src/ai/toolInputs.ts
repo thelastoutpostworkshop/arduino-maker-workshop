@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type UploadRequest } from './contracts';
+import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest } from './contracts';
 
 export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'get_project_context', 'list_dependencies', 'list_boards', 'list_ports',
@@ -8,6 +8,8 @@ export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'install_library',
     'capture_serial_output',
     'reset_and_capture_serial',
+    'start_serial_monitor',
+    'stop_serial_monitor',
     'upload_sketch',
 ];
 
@@ -18,6 +20,21 @@ export const SERIAL_CAPTURE_MIN_DURATION_MS = 1000;
 export const SERIAL_CAPTURE_MAX_DURATION_MS = 60000;
 export const SERIAL_CAPTURE_MIN_OUTPUT_BYTES = 1024;
 export const SERIAL_CAPTURE_MAX_OUTPUT_BYTES = 65536;
+
+export function validateSerialMonitorStop(port: unknown): SerialMonitorStopRequest {
+    if (typeof port !== 'string' || port.length > 256 || !new RegExp(SERIAL_CAPTURE_PORT_PATTERN).test(port)) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Serial Monitor requires an explicit local serial port.');
+    }
+    return { port };
+}
+
+export function validateSerialMonitorStart(port: unknown, baudRate: unknown): SerialMonitorStartRequest {
+    const validated = validateSerialMonitorStop(port);
+    if (typeof baudRate !== 'number' || !Number.isInteger(baudRate) || baudRate < SERIAL_CAPTURE_MIN_BAUD_RATE || baudRate > SERIAL_CAPTURE_MAX_BAUD_RATE) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Serial Monitor requires an integer baud rate from 300 to 2000000.');
+    }
+    return { ...validated, baudRate };
+}
 
 /** Upload accepts a discovered local serial port, never network addresses or CLI flags. */
 export function validateUploadRequest(port: unknown): UploadRequest {
@@ -80,6 +97,8 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     }
     const serialCapture = name === 'capture_serial_output' || name === 'reset_and_capture_serial';
     const allowed = serialCapture ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
+        name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate'] :
+        name === 'stop_serial_monitor' ? ['sketchPath', 'port'] :
         ['sketchPath', 'profile', ...(name === 'compile_sketch' ? ['clean'] :
         name === 'upload_sketch' ? ['port'] :
         name === 'install_library' ? ['library', 'version'] :
@@ -98,9 +117,11 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     const installation = name === 'install_library' ? validateLibraryInstall(input.library, input.version) : {};
     const capture = serialCapture ? validateSerialCapture(input.port, input.baudRate, input.durationMs, input.maxOutputBytes) : {};
     const upload = name === 'upload_sketch' ? validateUploadRequest(input.port) : {};
+    const monitor = name === 'start_serial_monitor' ? validateSerialMonitorStart(input.port, input.baudRate) :
+        name === 'stop_serial_monitor' ? validateSerialMonitorStop(input.port) : {};
     return {
         name: name as AiToolName,
         input: { ...input, ...(typeof input.query === 'string' ? { query: input.query.trim() } : {}),
-            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...capture, ...upload } as unknown as AiToolInput,
+            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...capture, ...upload, ...monitor } as unknown as AiToolInput,
     };
 }

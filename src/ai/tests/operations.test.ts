@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, UploadRequest, UploadResult } from '../contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, SerialMonitorResult, UploadRequest, UploadResult } from '../contracts';
 import { AiOperationDependencies, createAiOperationHandler } from '../operations';
 import { collectSensitiveValues, redactForAssistant, redactText } from '../redaction';
 import type { BacktraceDecodeResult } from '../backtrace';
@@ -35,6 +35,8 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         install: async () => { throw new Error('Unexpected library installation.'); },
         capture: async () => { throw new Error('Unexpected serial capture.'); },
         resetCapture: async () => { throw new Error('Unexpected reset and capture.'); },
+        startMonitor: async () => { throw new Error('Unexpected monitor start.'); },
+        stopMonitor: async () => { throw new Error('Unexpected monitor stop.'); },
         upload: async () => { throw new Error('Unexpected firmware upload.'); },
         discover: async () => ({ boards: [], password: 'hidden' }),
         query: async () => ({ installed_libraries: [] }),
@@ -46,6 +48,102 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
 function call(f: ReturnType<typeof fixture>, tool: Parameters<typeof f.handler>[0] = 'compile_sketch', signal = new AbortController().signal) {
     return f.handler(tool, { sketchPath: '/sketch' }, signal, () => {});
 }
+
+function monitored(action: 'start' | 'stop', port = 'COM8'): SerialMonitorResult {
+    return { schemaVersion: 1, action, status: 'success', port, ...(action === 'start' ? { baudRate: 115200 } : {}),
+        monitorState: action === 'start' ? 'running' : 'stopped', pending: false,
+        startedAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-01T00:00:00.010Z', durationMs: 10,
+        notes: ['value private password'] };
+}
+
+test('Serial Monitor tools route explicit settings without requiring a board or modifying builds', async () => {
+    let revision = 0, starts = 0, stops = 0;
+    const f = fixture({ revision: () => revision, hasUnsavedSketchDocuments: () => true,
+        startMonitor: async (target, request, _signal, progress, assertCurrent) => {
+            assert.equal(target, f.target);
+            assert.deepEqual(request, { port: 'COM8', baudRate: 115200 });
+            revision++;
+            assertCurrent();
+            starts++;
+            progress({ message: 'Starting visible monitor' });
+            return monitored('start');
+        }, stopMonitor: async (_target, request, _signal, _progress, assertCurrent) => {
+            assert.deepEqual(request, { port: 'COM8' });
+            assertCurrent();
+            stops++;
+            return monitored('stop');
+        }, discover: async () => assert.fail('Monitor backend owns discovery; stop does not require it.') });
+    f.target.fqbn = undefined;
+    f.target.canCompile = false;
+    const progress: string[] = [];
+    const start = await f.handler('start_serial_monitor', { sketchPath: '/sketch', port: 'COM8', baudRate: 115200 },
+        new AbortController().signal, value => progress.push(value.message)) as SerialMonitorResult;
+    const stop = await f.handler('stop_serial_monitor', { sketchPath: '/sketch', port: 'COM8' },
+        new AbortController().signal, () => {}) as SerialMonitorResult;
+    assert.equal(start.monitorState, 'running');
+    assert.equal(stop.monitorState, 'stopped');
+    assert.deepEqual(start.notes, ['value <redacted>']);
+    assert.deepEqual(progress, ['Starting visible monitor']);
+    assert.equal(starts, 1); assert.equal(stops, 1);
+    assert.equal(f.compiles(), 0); assert.equal(f.invalidated(), 0);
+});
+
+test('Serial Monitor stop does not require CLI readiness while start does', async () => {
+    const f = fixture({ isReady: () => false, stopMonitor: async (_target, request, _signal, _progress, guard) => {
+        guard(); return { ...monitored('stop', request.port), monitorState: 'not_running' };
+    } });
+    const result = await f.handler('stop_serial_monitor', { sketchPath: '/sketch', port: 'COM8' },
+        new AbortController().signal, () => {}) as SerialMonitorResult;
+    assert.equal(result.monitorState, 'not_running');
+    await assert.rejects(f.handler('start_serial_monitor', { sketchPath: '/sketch', port: 'COM8', baudRate: 115200 },
+        new AbortController().signal, () => {}), code('CLI_NOT_READY'));
+});
+
+test('Serial Monitor completion preserves observed state when trust, context or cancellation changes', async () => {
+    for (const change of ['trust', 'sketch', 'toolchain', 'cancel']) {
+        let trusted = true, active = '/sketch', version = '1';
+        const controller = new AbortController();
+        const f = fixture({ isTrusted: () => trusted, activeSketchPath: () => active,
+            cliInfo: () => ({ executable: '/tools/cli', version }), startMonitor: async () => {
+                if (change === 'trust') { trusted = false; }
+                if (change === 'sketch') { active = '/other'; }
+                if (change === 'toolchain') { version = '2'; }
+                if (change === 'cancel') { controller.abort(); }
+                return monitored('start');
+            } });
+        const result = await f.handler('start_serial_monitor', { sketchPath: '/sketch', port: 'COM8', baudRate: 115200 },
+            controller.signal, () => {}) as SerialMonitorResult;
+        assert.equal(result.status, change === 'cancel' ? 'canceled' : 'failed');
+        assert.equal(result.monitorState, 'running');
+        assert.equal(result.pending, false);
+        assert.match(result.notes.join(' '), /may still be active/);
+        assert.doesNotMatch(JSON.stringify(result), /private password/);
+    }
+});
+
+test('Serial Monitor operations preserve shared locking, pending uncertainty and backend failures', async () => {
+    let finish!: () => void, starts = 0;
+    const f = fixture({ startMonitor: async () => {
+        starts++;
+        await new Promise<void>(resolve => { finish = resolve; });
+        return { ...monitored('start'), status: 'canceled', monitorState: 'unknown', pending: true,
+            error: { code: 'CANCELED', message: 'Monitor start is still settling.' } };
+    } });
+    const input = { sketchPath: '/sketch', port: 'COM8', baudRate: 115200 };
+    const pending = f.handler('start_serial_monitor', input, new AbortController().signal, () => {});
+    await assert.rejects(call(f), code('BUSY'));
+    await assert.rejects(call(f, 'list_ports'), code('BUSY'));
+    await assert.rejects(f.handler('stop_serial_monitor', { sketchPath: '/sketch', port: 'COM8' }, new AbortController().signal, () => {}), code('BUSY'));
+    finish();
+    const result = await pending as SerialMonitorResult;
+    assert.equal(result.pending, true); assert.equal(result.monitorState, 'unknown'); assert.equal(starts, 1);
+    // The backend retains its independent shared port lock until its late API work settles.
+    f.dependencies.startMonitor = async () => { throw new AiBridgeError('BUSY', 'Late monitor operation is pending.'); };
+    await assert.rejects(f.handler('start_serial_monitor', input, new AbortController().signal, () => {}), code('BUSY'));
+    f.dependencies.startMonitor = async () => { throw new AiBridgeError('SERIAL_MONITOR_UNAVAILABLE', 'Serial Monitor is unavailable.'); };
+    await assert.rejects(f.handler('start_serial_monitor', input, new AbortController().signal, () => {}), code('SERIAL_MONITOR_UNAVAILABLE'));
+    await call(f, 'list_ports');
+});
 
 function code(expected: string) {
     return (error: unknown) => error instanceof AiBridgeError && error.code === expected;

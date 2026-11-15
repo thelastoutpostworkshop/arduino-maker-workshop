@@ -3,7 +3,8 @@
 Connect Codex, Claude Code, or Copilot to inspect your Arduino projects, discover
 boards, libraries, and examples, check dependencies, install indexed libraries,
 compile sketches, upload firmware over a local serial connection, capture serial
-output, restart supported ESP32 boards to inspect startup, and decode ESP32 crash logs.
+output, open the live Serial Monitor in VS Code, restart supported ESP32 boards
+to inspect startup, and decode ESP32 crash logs.
 Compile and upload progress appears in VS Code's Arduino CLI Output panel and status bar,
 with the usual cancel control.
 
@@ -106,10 +107,12 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `decode_esp32_backtrace` | Decodes a pasted ESP32 crash log using the matching sketch/profile build, returning functions, files, and line numbers where available. It does not compile or access your board. |
 | `capture_serial_output` | Captures serial text from an explicit port at a specified baud rate, for a limited duration and output size. Returns the text, timing, stop reason, and any truncation. |
 | `reset_and_capture_serial` | Opens the selected native ESP32 USB Serial/JTAG port, confirms it is listening, applies one reset signal, and captures startup text. Reports reset-signal outcome, reconnection, and possible gaps, without compiling or uploading firmware. |
+| `start_serial_monitor` | Opens and starts VS Code's visible Serial Monitor on an explicit detected local serial port at the requested baud rate. Leaves it running after the request and reports its state; it does not return the monitor's text to the assistant. |
+| `stop_serial_monitor` | Stops VS Code's Serial Monitor on an explicit local serial port, including a port whose board has been unplugged. Reports whether monitoring was stopped or was not running. |
 
 This integration does not currently provide OTA/network uploads, uploads through
 a programmer or requiring authentication fields, general-purpose board reset or erase,
-bootloader flashing, continuous serial monitoring, sending serial commands,
+bootloader flashing, continuous serial streaming to the assistant, sending serial commands,
 board-platform installation, or library
 installation from Git repositories, ZIP files, URLs, or local paths.
 
@@ -164,8 +167,8 @@ sketch's board configuration.
 
 Wait for other compilation, upload, library installation, or serial capture
 operations to finish. If VS Code's Serial Monitor is using the requested port,
-upload stops it and leaves it stopped. Reopen it afterward if needed; another
-application can still keep the port busy.
+upload stops it and leaves it stopped. Ask your assistant to start Serial Monitor
+afterward if needed; another application can still keep the port busy.
 
 Preparation has a 30-second limit, and the complete request has a 10-minute limit.
 The result retains up to 64 KiB each of standard output and error output and reports
@@ -223,7 +226,7 @@ opened successfully; check the baud rate and that the firmware prints lines.
 
 Wait for compilation, upload, or library operations to finish first. If VS Code's
 Serial Monitor is using the requested port, capture stops it and leaves it stopped;
-reopen it normally afterward if needed. Other applications can keep the port busy.
+ask your assistant to start it afterward if needed. Other applications can keep the port busy.
 Compilation and upload in this extension's window are blocked while capture runs.
 You can cancel capture in VS Code or your AI client. Completion, cancellation,
 client disconnect, and detected device removal release the capture process.
@@ -231,6 +234,51 @@ client disconnect, and detected device removal release the capture process.
 Capture sends no serial commands and does not intentionally reset the board, but
 opening a serial port can reset some boards. It does not upload firmware or change
 your selected port or profile. Interrupted capture is never restarted automatically.
+
+### Watch live output in VS Code
+
+`start_serial_monitor` opens and focuses Microsoft's Serial Monitor extension in
+VS Code, then starts monitoring. Install and enable that extension first; the
+tool does not install it.
+Specify a detected local serial port and the firmware's baud rate, from 300 to
+2,000,000. The monitor uses 8-N-1 and no line ending for manual input. These tools
+send no serial data. No board selection, build, or profile is required, and your
+Arduino Home port and profile selections stay unchanged.
+Starting stops an existing monitor on that same port before applying the requested
+settings. Monitors on other ports stay unchanged.
+
+Once the start request succeeds, the visible monitor keeps running after the
+assistant's request ends or its client disconnects. You can stop it yourself or
+ask the assistant to call `stop_serial_monitor` for that exact port. Stopping works
+even if the board has been unplugged; it still requires the trusted sketch
+connection and working Serial Monitor extension.
+Stopping releases the connection but leaves the Serial Monitor panel open.
+Capture and upload can also stop the monitor when they need the same port. Other
+programs may still keep that port busy.
+
+The result reports the requested port, settings for a start request, and monitor
+state. It does not include the monitor's transcript or let the assistant keep
+reading it. For analysis, request a bounded serial capture instead. Opening or
+closing the port may reset some boards, although these monitor tools do not send
+an intentional reset signal or upload firmware.
+
+Wait for other Arduino operations to finish before starting or stopping the
+monitor. Cancel from VS Code or your AI client if necessary. The Serial Monitor
+request waits up to 30 seconds, including preparation. Its API cannot cancel an
+action already submitted: a timed-out or canceled request can report that it is
+still pending, with its final state unknown. Other Arduino
+operations stay blocked until that action and any cleanup finish. If a canceled
+start finishes late, cleanup attempts to stop the monitor it opened; a transient
+monitor window can still appear. A successfully completed start remains running
+until you stop it or another operation takes the port.
+
+Starting and stopping the visible monitor use the integration directly; no
+computer-control skill is needed. For a supported ESP32, your assistant can first
+complete `reset_and_capture_serial`, release its capture connection, and then
+start the visible monitor. Startup text from the capture is returned to the
+assistant, not copied into the monitor pane. Messages during the handoff can be
+missed. If reset or capture fails, the assistant should report that result without
+repeating the reset or automatically proceeding to start the monitor.
 
 ### Restart firmware and inspect startup
 
@@ -262,6 +310,8 @@ captured startup messages and identify missing evidence as inconclusive.
 Other Arduino operations must finish first. An existing VS Code Serial Monitor
 on the port is stopped and left stopped. Cancel from VS Code or your AI client;
 cleanup attempts to release the reset signal and closes the capture resources.
+You can then ask the assistant to start the visible Serial Monitor as a separate
+step after successful capture, as described above.
 Cancellation cannot undo a reset already sent. Early boot messages can still be
 missed when USB disconnects or the operating system changes control signals while
 opening the port.

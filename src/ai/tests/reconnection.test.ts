@@ -128,7 +128,7 @@ test('packaged bridge starts disconnected, reconnects on later calls, and never 
     const listed = await f.request('tools/list');
     assert.deepEqual(listed.result.tools.map((tool: any) => tool.name).sort(), [
         'capture_serial_output', 'compile_sketch', 'decode_esp32_backtrace', 'get_board_details', 'get_project_context', 'install_library', 'list_boards', 'list_connected_sketches',
-        'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'upload_sketch'
+        'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
     ]);
     const unavailable = await f.call();
     assertToolError(unavailable, 'SESSION_UNAVAILABLE');
@@ -150,7 +150,7 @@ test('packaged bridge starts disconnected, reconnects on later calls, and never 
     assert.deepEqual(replacement.calls, ['get_project_context']);
     await replacement.server.dispose();
     assertToolError(await f.call(), 'SESSION_UNAVAILABLE');
-    assert.equal((await f.request('tools/list')).result.tools.length, 14, 'Session loss does not terminate the MCP process');
+    assert.equal((await f.request('tools/list')).result.tools.length, 16, 'Session loss does not terminate the MCP process');
 });
 
 test('packaged bridge does not send operations to a different sketch than requested', { timeout: 20000 }, async t => {

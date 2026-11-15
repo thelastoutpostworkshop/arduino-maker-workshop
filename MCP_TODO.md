@@ -13,6 +13,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [ ] 6. Firmware upload (implemented; hardware validation pending)
 - [ ] 7. Serial capture (implemented and committed; hardware validation pending)
 - [ ] 7a. Firmware restart and startup capture (startup workflow verified; hardware edge cases pending)
+- [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
 - [ ] 8. Reproducible build profile creation
 - [ ] 9. Board-platform discovery and installation
 - [ ] 10. Serial command and response
@@ -163,6 +164,24 @@ Initial support targets native ESP32 USB Serial/JTAG ports (VID 303A, PID 1001).
 - [x] Commit the implementation (`338fa61`).
 
 Suggested commit: `Add ESP32 reset and startup capture`
+
+## 7b. Persistent Serial Monitor controls
+
+Let an assistant open or stop VS Code's visible Serial Monitor through MCP,
+including opening it after a successful ESP32 restart and startup capture.
+
+- [x] Add `start_serial_monitor` with explicit sketch, detected local serial port, and baud rate, plus `stop_serial_monitor` with explicit sketch and local serial port. Allow stopping after device removal without a new port discovery command.
+- [x] Reuse the installed Microsoft Serial Monitor API to open/focus the monitor with fixed 8-N-1 settings and stop only the requested port, without computer control, automatic installation, serial writes, or changes to Arduino Home selections.
+- [x] Keep monitoring after a successful start request and client disconnect; return structured monitor state without claiming access to the live transcript.
+- [x] Preserve trust, context, and shared operation guards; bound request waiting, report pending noncancelable API calls honestly, clean up late canceled starts, and hold operation locks until unresolved calls and cleanup settle.
+- [x] Support reset-and-watch by composing successful `reset_and_capture_serial` with `start_serial_monitor` only after capture releases the port. Never retry reset automatically; describe the gap and separate captured startup text from the monitor pane.
+- [x] Run automated input, routing, packaging, lifecycle, port coordination, missing-extension, failure, cancellation, context-change, and late-completion checks (517 AI tests passed; extension/bridge build, typechecking, and lint passed with 52 existing warnings).
+- [x] Update the tool reference, limitations, goal-based prompts, and README with direct integration support for visible monitoring.
+- [ ] Verify start, stop, and restart-then-watch prompts with physical hardware in an AI client; confirm that Serial Monitor opens visibly, remains running after the response, uses the requested baud rate, and requires no computer-control skill.
+- [ ] Verify busy ports, missing Serial Monitor extension, cancellation, delayed completion, client disconnect, device removal, and Serial Monitor reuse with an AI client. Confirm that failures do not cause reset replay or another port to be stopped.
+- [ ] Commit this step.
+
+Suggested commit: `Add MCP Serial Monitor controls`
 
 ## 8. Reproducible build profile creation
 
