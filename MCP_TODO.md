@@ -124,7 +124,7 @@ Suggested commit: `Add MCP library installation`
 - [x] Add an upload prompt in `AI_PROMPTS.md` with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
 - [x] Update `AI_ASSISTANTS.md` and `README.md` with upload behavior and limitations, including build identity, monitor handling, and partial writes after interruption.
 - [x] Verify the basic compile-then-upload prompt with a physical board in an AI client (compile and upload succeeded, confirmed by the user).
-- [ ] Repeat the ESP32 upload in an AI client after the reference-copy fix; confirm a successful result and matching submitted build identity.
+- [x] Repeat the ESP32 upload in an AI client after the reference-copy fix; confirm a successful result and matching submitted build identity (confirmed by the user: ESP32-S3 on `COM8`, profile `avi-player`, ESP32 3.3.12, GFX 1.6.9; compilation and upload returned `success`, firmware verification and reset completed, and `COM8` was rediscovered; neither the COM error nor `STALE_BUILD` recurred).
 - [ ] Verify an explicitly named profile and port differing from Home/profile defaults in an AI client; confirm progress, build identity, and unchanged selections.
 - [ ] Verify stale source/artifact and target-mismatch rejection, an unavailable port, an upload failure, and cancellation in an AI client. Check Serial Monitor reuse and that interrupted uploads are not automatically retried.
 - [x] Commit the implementation (`26ef425`).
