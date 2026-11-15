@@ -978,7 +978,7 @@ export class ArduinoCLI {
 							}
 							if (bytes.length > remaining && !displayTruncated) {
 								displayTruncated = true;
-								const notice = '\nAssistant compile display limit reached. The structured result retains the final output tail.\n';
+								const notice = '\nInfo: Compiler output shortened for readability. Compilation continues; your assistant will receive the build result and recent output.\n';
 								this.arduinoCLIChannel.append(notice);
 								compileOutputView?.appendInfo(notice);
 							}

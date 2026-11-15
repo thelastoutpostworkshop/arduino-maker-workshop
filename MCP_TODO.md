@@ -119,9 +119,10 @@ Suggested commit: `Add MCP library installation`
 - [x] Run automated tests for stale builds, changed artifacts, target/toolchain mismatches, unavailable ports, unsupported upload modes, upload failures, cancellation, concurrency, bounded logs, and port release (441 AI tests, typecheck, lint, and extension/bridge builds pass; lint retains 52 existing warnings). Windows process-tree tests required execution outside the sandbox because sandboxed `taskkill` was denied access.
 - [x] Add an upload prompt in `AI_PROMPTS.md` with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
 - [x] Update `AI_ASSISTANTS.md` and `README.md` with upload behavior and limitations, including build identity, monitor handling, and partial writes after interruption.
-- [ ] Verify the upload prompt with a physical board in an AI client, including an explicitly named profile and port differing from Home/profile defaults; confirm progress, build identity, and unchanged selections.
+- [x] Verify the basic compile-then-upload prompt with a physical board in an AI client (compile and upload succeeded, confirmed by the user).
+- [ ] Verify an explicitly named profile and port differing from Home/profile defaults in an AI client; confirm progress, build identity, and unchanged selections.
 - [ ] Verify stale source/artifact and target-mismatch rejection, an unavailable port, an upload failure, and cancellation in an AI client. Check Serial Monitor reuse and that interrupted uploads are not automatically retried.
-- [ ] Commit this step.
+- [x] Commit the implementation (`26ef425`).
 
 Suggested commit: `Add MCP firmware upload`
 
