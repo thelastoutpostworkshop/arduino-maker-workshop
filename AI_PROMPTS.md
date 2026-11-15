@@ -167,6 +167,24 @@ sketch; profile compilation may download its declared dependencies.
 versions, followed by its build result. Board-option inspection needs the platform
 installed normally, even when compilation can use a profile's separate installation.
 
+## Switch the profile I am working on
+
+Replace `[profile name]` with an existing named profile from your project's profile
+list, rather than the reserved `default_profile` selector. Save your sketch and
+configuration and wait for other Arduino operations to finish. If profiles are
+disabled, enable them in Arduino Home first.
+
+> Make [profile name] active for my current sketch and show the new selection.
+> Leave the default profile in sketch.yaml unchanged.
+
+**What you get:** The saved active profile changes in Arduino Home and the status
+bar, or the assistant reports that it was already selected. This does not compile,
+upload, or change the profile's contents. Later requests for your current sketch
+use this selection unless you name a different profile for that request.
+
+Naming a profile in a compile or inspection prompt applies only to that operation.
+Use this prompt when you want to keep working with that profile in Home.
+
 ## Save my working setup for later
 
 Save the sketch and configuration first. Replace `[new profile name]` with an unused
@@ -208,6 +226,17 @@ explicit port, programmer, build properties, and dependency declarations. This
 does not compile or verify those dependencies. The original profile is preserved;
 you can edit the copy's settings in Profiles Manager, then ask the assistant to
 compile that profile when ready.
+
+To start working with the copy immediately, use this version:
+
+> Duplicate [source profile name] in my current sketch as [new profile name], then
+> make the copy active. Preserve the source settings and the default profile in
+> sketch.yaml. If either step fails, explain which step failed and stop. Show the
+> saved copy and active selection.
+
+This creates the copy, then selects it in Home. If duplication fails, selection
+does not run. If the later selection fails, the created copy remains available
+and the assistant should report which step needs attention. Neither step compiles.
 
 ## Understand what my running board is reporting
 

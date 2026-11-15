@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest } from './contracts';
+import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type SelectBuildProfileRequest } from './contracts';
 
 export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'get_project_context', 'list_dependencies', 'list_boards', 'list_ports',
@@ -13,6 +13,7 @@ export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'upload_sketch',
     'create_build_profile',
     'duplicate_build_profile',
+    'select_build_profile',
 ];
 
 export const BUILD_PROFILE_NAME_PATTERN = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$(?![\\s\\S])';
@@ -35,6 +36,13 @@ export function validateDuplicateBuildProfile(name: unknown, sourceProfile: unkn
         throw new AiBridgeError('INVALID_ARGUMENTS', 'Duplication requires a valid source profile and a different new destination name.');
     }
     return { ...destination, sourceProfile };
+}
+
+export function validateSelectBuildProfile(profile: unknown): SelectBuildProfileRequest {
+    if (!validProfileMutationName(profile) || profile === 'default_profile') {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Selection requires an exact existing profile name, not default_profile or a reserved object name.');
+    }
+    return { profile };
 }
 
 export const SERIAL_CAPTURE_PORT_PATTERN = '^(?:[Cc][Oo][Mm][1-9][0-9]*|/dev/(?:tty[A-Za-z0-9._-]+|cu\\.[A-Za-z0-9._-]+|serial/(?:[A-Za-z0-9_-][A-Za-z0-9._:+-]*/)*[A-Za-z0-9_-][A-Za-z0-9._:+-]*))$(?![\\s\\S])';
@@ -146,7 +154,8 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     const monitor = name === 'start_serial_monitor' ? validateSerialMonitorStart(input.port, input.baudRate) :
         name === 'stop_serial_monitor' ? validateSerialMonitorStop(input.port) : {};
     const profileMutation = name === 'create_build_profile' ? validateCreateBuildProfile(input.name) :
-        name === 'duplicate_build_profile' ? validateDuplicateBuildProfile(input.name, input.sourceProfile) : {};
+        name === 'duplicate_build_profile' ? validateDuplicateBuildProfile(input.name, input.sourceProfile) :
+        name === 'select_build_profile' ? validateSelectBuildProfile(input.profile) : {};
     if (name === 'create_build_profile' && input.profile !== undefined && !validProfileMutationName(input.profile)) {
         throw new AiBridgeError('INVALID_ARGUMENTS', 'The source profile name is invalid.');
     }

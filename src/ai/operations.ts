@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult, CreateBuildProfileRequest, DuplicateBuildProfileRequest, ProfileMutationResult } from './contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult, CreateBuildProfileRequest, DuplicateBuildProfileRequest, ProfileMutationResult, SelectBuildProfileRequest, ProfileSelectionResult } from './contracts';
 import { collectSensitiveValues, redactForAssistant } from './redaction';
 import { buildDependencyReport } from './dependencies';
 import { buildBoardDetails, buildLibrarySearch, buildExamples } from './discovery';
@@ -36,6 +36,8 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
     duplicateProfile(target: ProjectInspection, request: DuplicateBuildProfileRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
+    selectProfile(target: ProjectInspection, request: SelectBuildProfileRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileSelectionResult>;
     upload(target: ProjectInspection, request: UploadRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     discover(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
@@ -74,8 +76,41 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
         if (name === 'get_project_context') {
             return redactForAssistant({ ...target, cli: dependencies.cliInfo(), ready: dependencies.isReady() }, sensitiveValues);
         }
-        if (!['stop_serial_monitor', 'duplicate_build_profile'].includes(name) && !dependencies.isReady()) {
+        if (!['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(name) && !dependencies.isReady()) {
             throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready. Resolve its setup in Arduino Home and reconnect.');
+        }
+        if (name === 'select_build_profile') {
+            if (compilePending || discoveryPending) {
+                throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
+            }
+            if (target.resolvedProfile !== input.profile) {
+                throw new AiBridgeError('PROFILE_NOT_FOUND', 'The requested named profile is unavailable. Enable build profiles in Arduino Home if sketch.yaml is disabled.');
+            }
+            if (!target.canCompile) {
+                throw new AiBridgeError('INVALID_TARGET', 'Resolve the requested profile configuration issues before selecting it.');
+            }
+            discoveryPending = true;
+            try {
+                const revision = dependencies.revision();
+                const assertCurrent = () => {
+                    assertAvailable();
+                    if (dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
+                        throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save sketch documents and configuration before selecting a profile.');
+                    }
+                    let current: ProjectInspection | undefined;
+                    if (dependencies.activeSketchPath() === activePath) {
+                        try { current = dependencies.inspect(inspectionInput, activePath); } catch { /* Removed or invalid configuration is stale. */ }
+                    }
+                    if (!current || current.fingerprint !== target.fingerprint || dependencies.revision() !== revision) {
+                        throw new AiBridgeError('STALE_INPUT', 'Sketch or configuration changed before the profile was selected. Request fresh context before another operation.');
+                    }
+                };
+                assertCurrent();
+                const result = await dependencies.selectProfile(target, { profile: input.profile! }, signal, progress, assertCurrent);
+                // Committing the selection intentionally changes configuration and revision.
+                // The backend guards immediately before saving; preserve its committed result.
+                return redactForAssistant(result, sensitiveValues);
+            } finally { discoveryPending = false; }
         }
         if (name === 'create_build_profile' || name === 'duplicate_build_profile') {
             const creating = name === 'create_build_profile';

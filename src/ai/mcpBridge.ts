@@ -25,6 +25,7 @@ function validId(value: unknown): value is RequestId {
 }
 
 const descriptions: Record<AiToolName, string> = {
+    select_build_profile: 'Select one exact existing named build profile as the active Arduino Home profile for the connected sketch. Requires active sketch.yaml, saved documents and a valid profile configuration; enable disabled build profiles in Home first. Updates only the saved compile-profile selection and refreshes Home/status display; preserves sketch.yaml, default_profile, port and board settings. Returns the selected and previous profile names, configuration paths and whether the selection changed. Does not invoke Arduino CLI, compile, install dependencies, upload, open hardware ports, create profiles or activate disabled profiles. Use this tool instead of editing configuration or computer use when the user asks to make a profile active. Creating or duplicating a profile does not select it; call this tool afterward only when selection was requested.',
     get_project_context: 'Inspect the connected Arduino sketch, available profiles and declared dependencies, resolved profile, FQBN, build arguments, toolchain and issues without changing settings or opening hardware ports.',
     list_dependencies: 'List standard Arduino CLI core/library installations and compare with the selected profile declarations. Does not inspect isolated profile caches or resolve build dependencies. CLI initialization may download indexes and built-in tools; does not explicitly install declared cores/libraries, compile or change project settings.',
     list_boards: 'List available Arduino boards using the connected VS Code toolchain. Does not select a board or install packages.',
@@ -57,6 +58,7 @@ const titles: Record<AiToolName, string> = {
     upload_sketch: 'Upload Arduino Sketch',
     create_build_profile: 'Create Arduino Build Profile',
     duplicate_build_profile: 'Duplicate Arduino Build Profile',
+    select_build_profile: 'Select Arduino Build Profile',
 };
 
 const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'];
@@ -71,6 +73,7 @@ export function getMcpTools(): unknown[] {
             properties: {
                 sketchPath: { type: 'string', description: 'Absolute path of the sketch connected by the user in VS Code.', minLength: 1, maxLength: 32768 },
                 ...(!['capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'duplicate_build_profile'].includes(name) ? { profile: { type: 'string', description: 'Optional existing sketch.yaml profile name.', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' } } : {}),
+                ...(name === 'select_build_profile' ? { profile: { type: 'string', description: 'Exact existing named profile to make active in Arduino Home. The default_profile selector and reserved object names are not accepted.', minLength: 1, maxLength: 64, pattern: BUILD_PROFILE_NAME_PATTERN } } : {}),
                 ...(['create_build_profile', 'duplicate_build_profile'].includes(name) ? {
                     name: { type: 'string', description: 'New destination profile name. Must not already exist or use default_profile or a reserved object name.', minLength: 1, maxLength: 64, pattern: BUILD_PROFILE_NAME_PATTERN },
                     ...(name === 'duplicate_build_profile' ? {
@@ -116,6 +119,7 @@ export function getMcpTools(): unknown[] {
             required: name === 'search_libraries' ? ['sketchPath', 'query']
                 : name === 'create_build_profile' ? ['sketchPath', 'name']
                 : name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile']
+                : name === 'select_build_profile' ? ['sketchPath', 'profile']
                 : name === 'upload_sketch' ? ['sketchPath', 'port']
                 : name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate']
                 : name === 'stop_serial_monitor' ? ['sketchPath', 'port']
@@ -127,8 +131,8 @@ export function getMcpTools(): unknown[] {
         annotations: {
             title: titles[name],
             // Inventory queries may initialize CLI indexes and built-in tools.
-            readOnlyHint: !initializingTools.includes(name) && !['stop_serial_monitor', 'duplicate_build_profile'].includes(name),
-            destructiveHint: ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile'].includes(name),
+            readOnlyHint: !initializingTools.includes(name) && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(name),
+            destructiveHint: ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(name),
             idempotentHint: !initializingTools.includes(name) && name !== 'duplicate_build_profile',
             openWorldHint: initializingTools.includes(name)
         }
@@ -222,7 +226,7 @@ export async function runMcpBridge(input: Readable, output: Writable, resolver: 
                 }
                 initializationRequested = true;
                 const version = PROTOCOL_VERSIONS.find(value => value === params.protocolVersion) ?? PROTOCOL_VERSIONS[0];
-                const instructions = 'Arduino Maker Workshop connects to enabled, trusted VS Code sketch windows. Call list_connected_sketches first, then pass the selected absolute sketchPath to other tools. Use the project requested by the user; ask if the target is unclear. If none are listed, enable AI integration in VS Code. AI operations run without extension approval dialogs. Interrupted operations are never replayed. Firmware upload requires an explicit discovered local serial port and a successful current AI build matching the sketch/profile; it replaces the board firmware and may reset the board. Serial capture requires an explicit discovered port, baud rate, duration and output limit; opening a port can reset some boards. Reset and capture intentionally resets once after confirming capture is listening; it supports selected ESP32 boards on native Espressif USB Serial/JTAG ports and reports possible startup gaps. Use start_serial_monitor and stop_serial_monitor to control the visible VS Code monitor through this integration; computer use is unnecessary. For restart followed by persistent monitoring, wait for successful reset_and_capture_serial completion before start_serial_monitor, and never repeat the reset automatically. A pending monitor result means its operation or cleanup has not settled; report uncertainty without another port operation. Monitor output is visible to the user, not returned as an AI transcript. If an action is unsupported, explain the missing capability instead of falling back to computer control unless the user explicitly requested that fallback. Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling. Use these profile tools instead of editing sketch.yaml directly for those actions; preserve the current Home/default selections and never overwrite another profile. Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and serial-write tools are unavailable.';
+                const instructions = 'Arduino Maker Workshop connects to enabled, trusted VS Code sketch windows. Call list_connected_sketches first, then pass the selected absolute sketchPath to other tools. Use the project requested by the user; ask if the target is unclear. If none are listed, enable AI integration in VS Code. AI operations run without extension approval dialogs. Interrupted operations are never replayed. Firmware upload requires an explicit discovered local serial port and a successful current AI build matching the sketch/profile; it replaces the board firmware and may reset the board. Serial capture requires an explicit discovered port, baud rate, duration and output limit; opening a port can reset some boards. Reset and capture intentionally resets once after confirming capture is listening; it supports selected ESP32 boards on native Espressif USB Serial/JTAG ports and reports possible startup gaps. Use start_serial_monitor and stop_serial_monitor to control the visible VS Code monitor through this integration; computer use is unnecessary. For restart followed by persistent monitoring, wait for successful reset_and_capture_serial completion before start_serial_monitor, and never repeat the reset automatically. A pending monitor result means its operation or cleanup has not settled; report uncertainty without another port operation. Monitor output is visible to the user, not returned as an AI transcript. If an action is unsupported, explain the missing capability instead of falling back to computer control unless the user explicitly requested that fallback. Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling. Creating and duplicating preserve the current Home/default selections and never overwrite another profile. When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles. Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and serial-write tools are unavailable.';
                 result(id, { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'arduino-maker-workshop-local', version: '1.0.0' }, instructions });
                 return;
             }

@@ -11,7 +11,7 @@ import type { CliOutputView } from "./cliOutputView";
 import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { runProcess } from './ai/processRunner';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult } from './ai/contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from './ai/contracts';
 import { collectSensitiveValues, redactText } from './ai/redaction';
 import { CompileOutputCollector, unavailableCompileOutput } from './ai/compileOutput';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts, type CompileArtifactSnapshot } from './ai/compileArtifacts';
@@ -20,12 +20,13 @@ import { installLibraryForTarget, type LibraryInstallationResult } from './ai/li
 import { captureSerialOutput, type SerialCaptureResult } from './ai/serialCapture';
 import { resetAndCaptureSerial, type ResetSerialCaptureResult } from './ai/resetSerialCapture';
 import { findResetReconnectPort, findSerialMonitorExecutable, identifyResetPort } from './ai/serialResetTarget';
-import { validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop, validateCreateBuildProfile, validateDuplicateBuildProfile } from './ai/toolInputs';
+import { validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop, validateCreateBuildProfile, validateDuplicateBuildProfile, validateSelectBuildProfile } from './ai/toolInputs';
 import { createUploadBuildRecord, requireMatchingUploadBuild, snapshotUploadSourceHash, type UploadBuildRecord } from './ai/uploadArtifacts';
 import { controlSerialMonitor } from './ai/serialMonitorControl';
 import { prepareProfileMutation, commitProfileMutation } from './ai/profileManagement';
 import { parseProfileCompilation, readProfileCompilationOutput } from './ai/profileCompilation';
 import { findProfilePlatformIndexes } from './ai/profileIndexes';
+import { selectBuildProfile } from './ai/profileSelection';
 
 const CPP_PROPERTIES: string = "c_cpp_properties.json";
 
@@ -512,6 +513,46 @@ export class ArduinoCLI {
 			}
 			return data;
 		} catch { throw new AiBridgeError('INVALID_CLI_OUTPUT', 'Arduino CLI discovery did not return valid JSON.'); }
+	}
+
+	public async selectBuildProfileForAssistant(target: ProjectInspection, request: SelectBuildProfileRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileSelectionResult> {
+		const started = Date.now();
+		const { profile } = validateSelectBuildProfile(request.profile);
+		if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Trust this workspace before selecting a build profile.'); }
+		if (signal.aborted) { throw new AiBridgeError('CANCELED', 'Profile selection was canceled.'); }
+		if (this.compileOrUploadRunning || this.packageOperations > 0) { throw new AiBridgeError('BUSY', 'Another Arduino operation is running in this window.'); }
+		if (target.resolvedProfile !== profile || !target.profilePath) {
+			throw new AiBridgeError('PROFILE_NOT_FOUND', 'Choose an existing named profile in active sketch.yaml. If profiles are disabled, enable them in Arduino Home first.');
+		}
+		if (!target.canCompile) { throw new AiBridgeError('INVALID_TARGET', 'Resolve the sketch and profile configuration issues before selecting this profile.'); }
+		const guard = () => {
+			if (signal.aborted) { throw new AiBridgeError('CANCELED', 'Profile selection was canceled.'); }
+			if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed before the profile was selected.'); }
+			if (workspace.textDocuments.some(document => {
+				const relative = path.relative(target.sketchPath, document.uri.fsPath);
+				return document.isDirty && document.uri.scheme === 'file' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+			})) { throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch and configuration before selecting a profile.'); }
+			assertCurrent();
+		};
+		this.compileOrUploadRunning = true;
+		this.assistantProfileMutationRunning = true;
+		try {
+			guard();
+			progress({ message: `Selecting build profile ${profile} in Arduino Home...` });
+			const saved = selectBuildProfile(target, profile, guard);
+			return { schemaVersion: 1, action: 'select', status: 'success', ...saved, fqbn: target.fqbn,
+				durationMs: Date.now() - started, notes: ['The active profile selection is saved. Profile definitions and the YAML default are unchanged; no compilation or upload was performed.'] };
+		} catch (error) {
+			const issue = error instanceof AiBridgeError ? error : new AiBridgeError('PROFILE_SELECTION_FAILED', error instanceof Error ? error.message : String(error));
+			return { schemaVersion: 1, action: 'select', status: issue.code === 'CANCELED' ? 'canceled' : 'failed', profileName: profile,
+				profilePath: path.join(target.sketchPath, 'sketch.yaml'), configurationPath: target.configurationPath, changed: false,
+				durationMs: Date.now() - started, error: { code: issue.code, message: redactText(issue.message, collectSensitiveValues(target.compileArgs)) },
+				notes: ['The requested profile selection was not saved.'] };
+		} finally {
+			this.assistantProfileMutationRunning = false;
+			this.compileOrUploadRunning = false;
+		}
 	}
 
 	public createBuildProfileForAssistant(target: ProjectInspection, request: CreateBuildProfileRequest, signal: AbortSignal,

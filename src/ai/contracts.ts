@@ -115,6 +115,25 @@ export interface ProfileMutationResult {
     notes: string[];
 }
 
+export interface SelectBuildProfileRequest {
+    profile: string;
+}
+
+export interface ProfileSelectionResult {
+    schemaVersion: 1;
+    action: 'select';
+    status: 'success' | 'failed' | 'canceled';
+    profileName: string;
+    previousProfile?: string;
+    profilePath: string;
+    configurationPath: string;
+    fqbn?: string;
+    changed: boolean;
+    durationMs: number;
+    error?: AiIssue;
+    notes: string[];
+}
+
 export interface SerialMonitorStartRequest {
     port: string;
     baudRate: number;
@@ -215,7 +234,7 @@ export interface OperationProgress {
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'decode_esp32_backtrace' | 'install_library' |
     'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch' |
-    'create_build_profile' | 'duplicate_build_profile';
+    'create_build_profile' | 'duplicate_build_profile' | 'select_build_profile';
 
 export type AiToolHandler = (
     name: AiToolName,

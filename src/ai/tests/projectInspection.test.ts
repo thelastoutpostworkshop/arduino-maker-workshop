@@ -321,6 +321,7 @@ test('header edits during assistant preflight or compilation reject stale builds
         stopMonitor: async () => { throw new Error('Unexpected monitor stop.'); },
         createProfile: async () => { throw new Error('Unexpected profile creation.'); },
         duplicateProfile: async () => { throw new Error('Unexpected profile duplication.'); },
+        selectProfile: async () => { throw new Error('Unexpected profile selection.'); },
         upload: async () => { throw new Error('Unexpected firmware upload.'); },
     });
     const compile = () => handler('compile_sketch', { sketchPath: f.sketch }, new AbortController().signal, () => {

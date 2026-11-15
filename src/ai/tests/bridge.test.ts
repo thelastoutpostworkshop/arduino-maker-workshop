@@ -188,7 +188,7 @@ test('descriptor validation refuses endpoint substitution without revealing its 
     } finally { await context.dispose(); }
 });
 
-test('MCP negotiates supported versions and offers discovery plus seventeen explicitly targeted tools', async () => {
+test('MCP negotiates supported versions and offers discovery plus eighteen explicitly targeted tools', async () => {
     const context = await fixture(async () => ({}));
     try {
         for (const version of ['2024-11-05', '2025-03-26', '2025-06-18', 'unsupported-version']) {
@@ -202,13 +202,14 @@ test('MCP negotiates supported versions and offers discovery plus seventeen expl
                 const listed = await bridge.waitFor(message => message.id === 1);
                 assert.deepEqual(listed.result.tools.map((tool: Record<string, unknown>) => tool.name).sort(), [
                     'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_project_context', 'install_library', 'list_boards',
-                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
+                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
                 ]);
                 for (const tool of listed.result.tools) {
                     assert.deepEqual(tool.inputSchema.required, tool.name === 'list_connected_sketches' ? undefined
                         : tool.name === 'search_libraries' ? ['sketchPath', 'query']
                         : tool.name === 'create_build_profile' ? ['sketchPath', 'name']
                         : tool.name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile']
+                        : tool.name === 'select_build_profile' ? ['sketchPath', 'profile']
                         : tool.name === 'install_library' ? ['sketchPath', 'library', 'version']
                         : tool.name === 'upload_sketch' ? ['sketchPath', 'port']
                         : tool.name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate']
@@ -217,27 +218,34 @@ test('MCP negotiates supported versions and offers discovery plus seventeen expl
                         : tool.name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath']);
                     assert.equal(tool.inputSchema.additionalProperties, false);
                     const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'].includes(tool.name);
-                    assert.equal(tool.annotations.readOnlyHint, !initializesCli && !['stop_serial_monitor', 'duplicate_build_profile'].includes(tool.name));
+                    assert.equal(tool.annotations.readOnlyHint, !initializesCli && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal(tool.annotations.idempotentHint, !initializesCli && tool.name !== 'duplicate_build_profile');
                     assert.equal(tool.annotations.openWorldHint, initializesCli);
-                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile'].includes(tool.name));
+                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal('clean' in tool.inputSchema.properties, tool.name === 'compile_sketch');
                 }
             } finally { await bridge.dispose(); }
         }
-        assert.equal(getMcpTools().length, 18);
+        assert.equal(getMcpTools().length, 19);
     } finally { await context.dispose(); }
 });
 
-test('MCP profile tools expose named creation and explicit duplication without arbitrary YAML', () => {
+test('MCP profile tools expose named creation, duplication and explicit Home selection without arbitrary YAML', () => {
     const tools = getMcpTools() as Record<string, any>[];
     const create = tools.find(value => value.name === 'create_build_profile');
     const duplicate = tools.find(value => value.name === 'duplicate_build_profile');
-    assert.ok(create); assert.ok(duplicate);
+    const select = tools.find(value => value.name === 'select_build_profile');
+    assert.ok(create); assert.ok(duplicate); assert.ok(select);
     assert.deepEqual(Object.keys(create.inputSchema.properties).sort(), ['name', 'profile', 'sketchPath']);
     assert.deepEqual(Object.keys(duplicate.inputSchema.properties).sort(), ['name', 'sketchPath', 'sourceProfile']);
     assert.deepEqual(create.inputSchema.required, ['sketchPath', 'name']);
     assert.deepEqual(duplicate.inputSchema.required, ['sketchPath', 'name', 'sourceProfile']);
+    assert.deepEqual(Object.keys(select.inputSchema.properties).sort(), ['profile', 'sketchPath']);
+    assert.deepEqual(select.inputSchema.required, ['sketchPath', 'profile']);
+    assert.deepEqual(select.annotations, { title: 'Select Arduino Build Profile', readOnlyHint: false,
+        destructiveHint: true, idempotentHint: true, openWorldHint: false });
+    assert.match(select.description, /Does not invoke Arduino CLI/);
+    assert.match(select.description, /Creating or duplicating a profile does not select it/);
     assert.match(create.description, /successful Arduino CLI dump-profile/);
     assert.match(duplicate.description, /without compiling/);
     assert.equal(duplicate.annotations.readOnlyHint, false);
@@ -252,7 +260,7 @@ test('MCP and authenticated IPC reject invalid profile mutation inputs before di
     const client = await AiIpcClient.connect(context.server.sessionFile);
     try {
         const initialization = await bridge.initialize();
-        assert.match(initialization.result.instructions, /profile tools instead of editing sketch.yaml/);
+        assert.match(initialization.result.instructions, /use select_build_profile instead of editing configuration or computer use/);
         let id = 1;
         for (const tool of ['create_build_profile', 'duplicate_build_profile'] as const) {
             const valid = { sketchPath: context.sketchPath, name: 'release', ...(tool === 'duplicate_build_profile' ? { sourceProfile: 'debug' } : {}) };
@@ -270,6 +278,18 @@ test('MCP and authenticated IPC reject invalid profile mutation inputs before di
                 await assert.rejects(client.call(tool, args as Parameters<AiIpcClient['call']>[1], new AbortController().signal, () => {}),
                     (error: unknown) => error instanceof AiBridgeError && error.code === 'INVALID_ARGUMENTS');
             }
+        }
+        for (const override of [
+            ...[undefined, null, '', 'missing profile', '../release', '-flag', 'name\n', '__proto__', 'constructor', 'prototype', 'default_profile', 'x'.repeat(65)].map(profile => ({ profile })),
+            { name: 'release' }, { sourceProfile: 'debug' }, { activate: true }, { default: true }, { setDefault: true },
+            { yaml: 'profiles: {}' }, { path: 'other.json' }, { port: 'COM8' }, { clean: true },
+        ]) {
+            const args = { sketchPath: context.sketchPath, profile: 'release', ...override };
+            const requestId = id++;
+            bridge.send({ jsonrpc: '2.0', id: requestId, method: 'tools/call', params: { name: 'select_build_profile', arguments: args } });
+            assert.equal((await bridge.waitFor(message => message.id === requestId)).error?.code, -32602, JSON.stringify(override));
+            await assert.rejects(client.call('select_build_profile', args as Parameters<AiIpcClient['call']>[1], new AbortController().signal, () => {}),
+                (error: unknown) => error instanceof AiBridgeError && error.code === 'INVALID_ARGUMENTS');
         }
         assert.equal(calls, 0);
     } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }

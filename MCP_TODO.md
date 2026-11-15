@@ -14,7 +14,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 7. Serial capture (completed)
 - [x] 7a. Firmware restart and startup capture (completed)
 - [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
-- [ ] 8. Build profile creation and duplication (implemented; AI-client validation pending)
+- [ ] 8. Build profile creation, duplication, and selection (implemented; AI-client validation pending)
 - [ ] 9. Board-platform discovery and installation
 - [ ] 10. Serial command and response
 - [ ] 11. Read installed examples
@@ -184,27 +184,34 @@ including opening it after a successful ESP32 restart and startup capture.
 
 Suggested commit: `Add MCP Serial Monitor controls`
 
-## 8. Build profile creation and duplication
+## 8. Build profile creation, duplication, and selection
 
 Let an assistant save a working board configuration and its resolved dependency
-versions as a named profile, or duplicate an existing profile without compiling.
+versions as a named profile, duplicate an existing profile without compiling,
+and explicitly select the profile to use in Arduino Home.
 
 - [x] Add `create_build_profile` with explicit sketch, source profile where applicable, and new destination profile name.
 - [x] Add `duplicate_build_profile` with explicit sketch, source profile, and destination name; preserve the source's declared settings without compiling or claiming resolved dependency versions.
+- [x] Add `select_build_profile` with explicit sketch and an existing exact named profile; persist the active selection and refresh Home/status without changing YAML defaults or profile contents. The selection backend uses saved local configuration without CLI, upload, reset, or serial operations. Report the previous/new selection and whether a change was needed.
 - [x] Reuse the CLI `--dump-profile --json` workflow; produce the profile from a successful current compilation with unchanged inputs, rather than the installed-package inventory. Complete omitted pins only from that compilation's confirmed dependency metadata and corroborated index URLs; missing platform URLs may be verified against configured, locally cached indexes containing the exact used platform version.
 - [x] Validate the generated board options and dependency versions; reject incomplete or conflicting evidence, local/unversioned dependencies, custom build-property overrides, and debug optimization. Do not claim modified-library verification or identical binaries.
-- [x] Preserve unrelated YAML, existing profiles, default profile, and the selection in Home. Reject existing destination names and unsaved or concurrently changed configuration; creation does not implicitly copy UI port or programmer settings.
+- [x] Creation and duplication preserve unrelated YAML, existing profiles, default profile, and the selection in Home. Reject existing destination names and unsaved or concurrently changed configuration; creation does not implicitly copy UI port or programmer settings.
 - [x] Return the created profile, configuration path, and dependency summary; refresh the profiles UI and require a new assistant compilation before upload.
 - [x] Run automated tests for standard and profile builds, exact dependency versions, incomplete metadata, failed or canceled builds, duplicate names, configuration changes, cached-index evidence, and unchanged selections (579 AI tests passed; typechecking and extension/bridge builds passed; lint retained 52 existing warnings).
 - [x] Validate export compatibility with installed Arduino CLI 1.6.0 using a disposable ESP32-S3 sketch with bundled Wire, ESP32 3.3.12, and actual configured cached-index evidence; no upload or user sketch changes.
 - [x] Add creation and duplication prompts to `AI_PROMPTS.md` with names to replace, prerequisites, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
+- [x] Add active-profile selection and duplicate-then-select prompts; explain persistent active selection versus per-request targeting and the YAML default.
+- [x] Run automated selection tests for active/no-op results, unchanged defaults and other settings, Home/status refresh, unknown/reserved names, disabled profiles, unsaved or stale configuration, cancellation, and operation locks (603 AI tests passed; typechecking and extension/bridge builds passed; lint retained 52 existing warnings).
 - [ ] Verify the creation prompt in an AI client, inspect the generated YAML and unchanged selections, and successfully compile the new profile.
 - [ ] Verify creation from an existing profile, including profile-cache libraries and dependency index URLs; confirm saved pins match actual compilation usage.
+- [x] Verify basic profile duplication in an AI client (user confirmed it worked).
 - [ ] Verify duplication in an AI client, including explicit port, programmer, build properties, unpinned dependencies, comments, and unchanged source/default/Home selections; compile the copy separately.
+- [ ] Verify direct selection and duplicate-then-select prompts in an AI client; confirm Home/status and subsequent unqualified requests use the new active profile while YAML defaults and profile contents stay unchanged. Verify repeated selection reports no change.
+- [ ] Verify selection rejection for unknown/reserved names, disabled profiles, unsaved or concurrently changed configuration, busy operations, and cancellation in an AI client; confirm the previous selection remains intact.
 - [ ] Verify duplicate-name, dirty/concurrent configuration, incomplete/local dependency, failed/canceled compile, and output-limit rejection in an AI client; confirm no destination is saved.
 - [ ] Commit this step.
 
-Suggested commit: `Add MCP profile creation and duplication`
+Suggested commit: `Add MCP active profile selection`
 
 ## 9. Board-platform discovery and installation
 

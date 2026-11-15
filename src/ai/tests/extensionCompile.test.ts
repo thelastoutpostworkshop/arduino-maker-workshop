@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as vm from 'node:vm';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult } from '../contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from '../contracts';
 import { inspectProject } from '../projectInspection';
 import { runProcess, type ProcessOptions, type ProcessResult } from '../processRunner';
 import * as redaction from '../redaction';
@@ -21,6 +21,7 @@ import * as serialMonitorControl from '../serialMonitorControl';
 import * as profileManagement from '../profileManagement';
 import * as profileCompilation from '../profileCompilation';
 import * as profileIndexes from '../profileIndexes';
+import * as profileSelection from '../profileSelection';
 import { parse as parseYaml } from 'yaml';
 
 interface TestedCli {
@@ -53,6 +54,8 @@ interface TestedCli {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
     duplicateBuildProfileForAssistant(target: ProjectInspection, request: DuplicateBuildProfileRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileMutationResult>;
+    selectBuildProfileForAssistant(target: ProjectInspection, request: SelectBuildProfileRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<ProfileSelectionResult>;
 }
 
 const filename = path.resolve(__dirname, '../../../src/cli.ts');
@@ -180,6 +183,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/uploadArtifacts': { ...uploadArtifacts, snapshotUploadSourceHash: (...args: Parameters<typeof uploadArtifacts.snapshotUploadSourceHash>) => onSourceHash(...args) },
         './ai/serialMonitorControl': serialMonitorControl,
         './ai/profileManagement': profileManagement,
+        './ai/profileSelection': profileSelection,
         './ai/profileCompilation': profileCompilation,
         './ai/profileIndexes': { ...profileIndexes, findProfilePlatformIndexes: (...args: Parameters<typeof profileIndexes.findProfilePlatformIndexes>) => onProfileIndexes(...args) },
         './ai/toolInputs': toolInputs,
@@ -239,6 +243,9 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         duplicateProfile: (request: DuplicateBuildProfileRequest = { name: 'copy', sourceProfile: 'uno' }, signal = new AbortController().signal,
             selected = inspectProject({ sketchPath: sketch, profile: request.sourceProfile }, sketch), guard = () => {}) =>
             cli.duplicateBuildProfileForAssistant(selected, request, signal, value => progress.push(value), guard),
+        selectProfile: (request: SelectBuildProfileRequest = { profile: 'debug' }, signal = new AbortController().signal,
+            selected = inspectProject({ sketchPath: sketch, profile: request.profile }, sketch), guard = () => {}) =>
+            cli.selectBuildProfileForAssistant(selected, request, signal, value => progress.push(value), guard),
         startMonitor: (request: SerialMonitorStartRequest = { port: 'COM7', baudRate: 115200 }, signal = new AbortController().signal, guard = () => {}) =>
             cli.startSerialMonitorForAssistant(target(), request, signal, value => progress.push(value), guard),
         stopMonitor: (request: SerialMonitorStopRequest = { port: 'COM7' }, signal = new AbortController().signal, guard = () => {}) =>
@@ -300,6 +307,87 @@ function profileHost(t: TestContext) {
 }
 
 const sourceProfiles = '# User profile comment\r\nprofiles:\r\n  uno:\r\n    fqbn: arduino:avr:uno\r\n    platforms:\r\n      - platform: arduino:avr (1.8.6)\r\n  debug:\r\n    fqbn: arduino:avr:mega\r\n    platforms:\r\n      - platform: arduino:avr (1.8.6)\r\n    libraries:\r\n      - Sensor (1.2.3)\r\n    port: COM4\r\n    programmer: atmel_ice\r\ndefault_profile: uno\r\ncustom_note: keep this\r\n';
+
+test('profile selection persists the requested target without CLI or hardware and preserves YAML defaults', async t => {
+    const f = profileHost(t);
+    const yamlPath = path.join(f.sketch, 'sketch.yaml');
+    fs.writeFileSync(yamlPath, sourceProfiles);
+    f.cli.arduinoCLIPath = '';
+    const result = await f.selectProfile();
+    assert.equal(result.status, 'success', JSON.stringify(result.error));
+    assert.equal(result.profileName, 'debug');
+    assert.equal(result.previousProfile, 'uno');
+    assert.equal(result.changed, true);
+    assert.equal(result.fqbn, 'arduino:avr:mega');
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.configurationPath, 'utf8')), { ...JSON.parse(f.configuration), compile_profile: 'debug' });
+    assert.equal(fs.readFileSync(yamlPath, 'utf8'), sourceProfiles);
+    assert.equal(f.target().resolvedProfile, 'debug', 'Future requests without an explicit profile use the saved selection.');
+    const selectedBytes = fs.readFileSync(f.configurationPath, 'utf8');
+    const repeat = await f.selectProfile();
+    assert.equal(repeat.status, 'success');
+    assert.equal(repeat.changed, false);
+    assert.equal(repeat.previousProfile, 'debug');
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), selectedBytes);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+    assert.deepEqual(f.startedMonitorSettings, []);
+    assert.equal(f.invalidations(), 0);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('profile selection rejects missing targets, busy operations, revoked trust and cancellation', async t => {
+    const f = profileHost(t);
+    fs.writeFileSync(path.join(f.sketch, 'sketch.yaml'), sourceProfiles);
+    await assert.rejects(f.selectProfile({ profile: 'missing' }), { code: 'PROFILE_NOT_FOUND' });
+    f.cli.compileOrUploadRunning = true;
+    await assert.rejects(f.selectProfile(), { code: 'BUSY' });
+    assert.equal(f.cli.compileOrUploadRunning, true);
+    f.cli.compileOrUploadRunning = false;
+    f.workspace.isTrusted = false;
+    await assert.rejects(f.selectProfile(), { code: 'WORKSPACE_UNTRUSTED' });
+    f.workspace.isTrusted = true;
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(f.selectProfile({ profile: 'debug' }, controller.signal), { code: 'CANCELED' });
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+    assert.deepEqual(f.calls, []);
+});
+
+test('profile selection stops before saving when documents or context change', async t => {
+    for (const mode of ['dirty', 'stale', 'cancel', 'trust']) {
+        const f = profileHost(t);
+        fs.writeFileSync(path.join(f.sketch, 'sketch.yaml'), sourceProfiles);
+        const target = inspectProject({ sketchPath: f.sketch, profile: 'debug' }, f.sketch);
+        const controller = new AbortController();
+        let current = true;
+        const result = await f.cli.selectBuildProfileForAssistant(target, { profile: 'debug' }, controller.signal, () => {
+            assert.equal(f.cli.compileOrUploadRunning, true);
+            if (mode === 'dirty') { f.workspace.textDocuments.push({ isDirty: true, uri: { scheme: 'file', fsPath: f.configurationPath } }); }
+            if (mode === 'stale') { current = false; }
+            if (mode === 'cancel') { controller.abort(); }
+            if (mode === 'trust') { f.workspace.isTrusted = false; }
+        }, () => { if (!current) { throw new AiBridgeError('STALE_INPUT', 'Context changed.'); } });
+        assert.equal(result.status, mode === 'cancel' ? 'canceled' : 'failed', mode);
+        assert.equal(result.changed, false);
+        assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+        assert.equal(f.cli.compileOrUploadRunning, false);
+        assert.deepEqual(f.calls, []);
+    }
+});
+
+test('manual package operations also block persistent profile selection', async t => {
+    const f = profileHost(t);
+    fs.writeFileSync(path.join(f.sketch, 'sketch.yaml'), sourceProfiles);
+    let release!: () => void;
+    const finished = new Promise<void>(resolve => { release = resolve; });
+    f.onProcess(async () => { await finished; return libraryProcessResult(null, { output: 'installed' }); });
+    const manual = f.cli.runArduinoCommand(() => ['lib', 'install', 'Other@1.0.0'], 'Install failed', { caching: 1, ttl: 0 });
+    await assert.rejects(f.selectProfile(), { code: 'BUSY' });
+    release();
+    await manual;
+    assert.equal((await f.selectProfile()).status, 'success');
+    assert.equal(f.calls.length, 1, 'Selection must not invoke Arduino CLI.');
+});
 
 test('profile creation compiles fixed JSON export arguments and preserves Home state while invalidating upload readiness', async t => {
     const f = profileHost(t);

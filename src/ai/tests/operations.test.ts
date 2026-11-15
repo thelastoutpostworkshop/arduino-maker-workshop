@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, SerialMonitorResult, UploadRequest, UploadResult, ProfileMutationResult } from '../contracts';
+import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, SerialMonitorResult, UploadRequest, UploadResult, ProfileMutationResult, ProfileSelectionResult } from '../contracts';
 import { AiOperationDependencies, createAiOperationHandler } from '../operations';
 import { collectSensitiveValues, redactForAssistant, redactText } from '../redaction';
 import type { BacktraceDecodeResult } from '../backtrace';
@@ -39,6 +39,7 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         stopMonitor: async () => { throw new Error('Unexpected monitor stop.'); },
         createProfile: async () => { throw new Error('Unexpected profile creation.'); },
         duplicateProfile: async () => { throw new Error('Unexpected profile duplication.'); },
+        selectProfile: async () => { throw new Error('Unexpected profile selection.'); },
         upload: async () => { throw new Error('Unexpected firmware upload.'); },
         discover: async () => ({ boards: [], password: 'hidden' }),
         query: async () => ({ installed_libraries: [] }),
@@ -56,6 +57,95 @@ function profileResult(action: 'create' | 'duplicate', name = 'release'): Profil
         fqbn: 'arduino:avr:uno', dependencies: { platforms: [{ id: 'arduino:avr', version: '1.8.6' }], libraries: [], issues: [] },
         compiled: action === 'create', durationMs: 10, notes: ['value private password'] };
 }
+
+function selectionResult(): ProfileSelectionResult {
+    return { schemaVersion: 1, action: 'select', status: 'success', profileName: 'release', previousProfile: 'debug',
+        profilePath: '/sketch/sketch.yaml', configurationPath: '/sketch/.vscode/arduino.json', fqbn: 'arduino:avr:uno',
+        changed: true, durationMs: 1, notes: ['value private password'] };
+}
+
+test('profile selection routes the exact requested profile without CLI and preserves its committed result', async () => {
+    let revision = 0, selections = 0;
+    const inspected: (string | undefined)[] = [];
+    const controller = new AbortController();
+    const f = fixture({ isReady: () => false, revision: () => revision,
+        cliInfo: () => { throw new Error('Selection must not consult the CLI.'); },
+        selectProfile: async (target, request, _signal, progress, guard) => {
+            selections++;
+            assert.equal(target.resolvedProfile, 'release');
+            assert.deepEqual(request, { profile: 'release' });
+            guard();
+            progress({ message: 'Selecting the profile...' });
+            revision++;
+            f.target.fingerprint = 'selected';
+            controller.abort();
+            return selectionResult();
+        } });
+    f.target.selectedProfile = 'debug';
+    f.dependencies.inspect = input => { inspected.push(input.profile); return { ...f.target, resolvedProfile: input.profile }; };
+    const result = await f.handler('select_build_profile', { sketchPath: '/sketch', profile: 'release' }, controller.signal, () => {}) as ProfileSelectionResult;
+    assert.equal(result.status, 'success');
+    assert.equal(result.changed, true);
+    assert.equal(result.previousProfile, 'debug');
+    assert.equal(selections, 1);
+    assert.ok(inspected.every(profile => profile === 'release'));
+    assert.doesNotMatch(JSON.stringify(result), /private password/);
+    assert.equal(f.compiles(), 0);
+    assert.equal(f.invalidated(), 0);
+});
+
+test('profile selection rejects missing or unusable profiles and unsaved documents before dispatch', async () => {
+    const input = { sketchPath: '/sketch', profile: 'release' };
+    const missing = fixture();
+    await assert.rejects(missing.handler('select_build_profile', input, new AbortController().signal, () => {}), code('PROFILE_NOT_FOUND'));
+    const invalid = fixture(); invalid.target.resolvedProfile = 'release'; invalid.target.canCompile = false;
+    await assert.rejects(invalid.handler('select_build_profile', input, new AbortController().signal, () => {}), code('INVALID_TARGET'));
+    const dirty = fixture({ hasUnsavedSketchDocuments: () => true }); dirty.target.resolvedProfile = 'release';
+    await assert.rejects(dirty.handler('select_build_profile', input, new AbortController().signal, () => {}), code('UNSAVED_DOCUMENTS'));
+});
+
+test('profile selection guards context before commit and releases its shared lock after rejection', async () => {
+    for (const change of ['trust', 'sketch', 'dirty', 'revision', 'fingerprint', 'cancel']) {
+        let trusted = true, active = '/sketch', dirty = false, revision = 0;
+        const controller = new AbortController();
+        const f = fixture({ isTrusted: () => trusted, activeSketchPath: () => active, hasUnsavedSketchDocuments: () => dirty,
+            revision: () => revision, selectProfile: async (_target, _request, _signal, _progress, guard) => {
+                if (change === 'trust') { trusted = false; }
+                if (change === 'sketch') { active = '/other'; }
+                if (change === 'dirty') { dirty = true; }
+                if (change === 'revision') { revision++; }
+                if (change === 'fingerprint') { f.target.fingerprint = 'changed'; }
+                if (change === 'cancel') { controller.abort(); }
+                guard();
+                throw new Error('Changed context must not commit.');
+            } });
+        f.target.resolvedProfile = 'release';
+        f.dependencies.inspect = () => ({ ...f.target });
+        await assert.rejects(f.handler('select_build_profile', { sketchPath: '/sketch', profile: 'release' }, controller.signal, () => {}),
+            code(change === 'trust' ? 'WORKSPACE_UNTRUSTED' : change === 'dirty' ? 'UNSAVED_DOCUMENTS' : change === 'cancel' ? 'CANCELED' : 'STALE_INPUT'));
+        trusted = true; active = '/sketch'; dirty = false;
+        await call(f, 'list_ports');
+    }
+});
+
+test('profile selection excludes competing operations until its commit completes', async () => {
+    let finish!: () => void;
+    const f = fixture({ selectProfile: async (_target, _request, _signal, _progress, guard) => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        guard();
+        return selectionResult();
+    } });
+    f.target.resolvedProfile = 'release';
+    const input = { sketchPath: '/sketch', profile: 'release' };
+    const pending = f.handler('select_build_profile', input, new AbortController().signal, () => {});
+    await assert.rejects(call(f), code('BUSY'));
+    await assert.rejects(call(f, 'list_ports'), code('BUSY'));
+    await assert.rejects(f.handler('select_build_profile', input, new AbortController().signal, () => {}), code('BUSY'));
+    await assert.rejects(f.handler('duplicate_build_profile', { sketchPath: '/sketch', name: 'copy', sourceProfile: 'release' }, new AbortController().signal, () => {}), code('BUSY'));
+    finish();
+    assert.equal((await pending as ProfileSelectionResult).status, 'success');
+    await call(f, 'list_ports');
+});
 
 test('profile creation routes the explicit source and preserves a committed result after its own YAML change', async () => {
     let revision = 0, creates = 0;
@@ -155,6 +245,8 @@ test('profile creation holds the shared operation guard and preserves failed com
     await assert.rejects(call(f), code('BUSY'));
     await assert.rejects(call(f, 'list_ports'), code('BUSY'));
     await assert.rejects(f.handler('duplicate_build_profile', { sketchPath: '/sketch', name: 'copy', sourceProfile: 'source' },
+        new AbortController().signal, () => {}), code('BUSY'));
+    await assert.rejects(f.handler('select_build_profile', { sketchPath: '/sketch', profile: 'source' },
         new AbortController().signal, () => {}), code('BUSY'));
     finish();
     const result = await pending as ProfileMutationResult;

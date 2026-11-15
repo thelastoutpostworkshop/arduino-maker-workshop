@@ -2,7 +2,8 @@
 
 Connect Codex, Claude Code, or Copilot to inspect your Arduino projects, discover
 boards, libraries, and examples, check dependencies, install indexed libraries,
-create build profiles from successful compilations or duplicate existing profiles,
+create build profiles from successful compilations, duplicate existing profiles,
+select the active build profile in Arduino Home,
 compile sketches, upload firmware over a local serial connection, capture serial
 output, open the live Serial Monitor in VS Code, restart supported ESP32 boards
 to inspect startup, and decode ESP32 crash logs.
@@ -104,6 +105,7 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `install_library` | Installs an exact indexed library version and its dependencies in the shared user libraries. Checks any selected profile's declaration first and reports the outcome. |
 | `create_build_profile` | Compiles the current board configuration or an optional existing profile, then saves a new named profile in `sketch.yaml` with the board options and exact dependency versions reported by that compilation. Reports the saved path and dependencies. |
 | `duplicate_build_profile` | Copies an explicitly named existing profile to a new name in `sketch.yaml`, including its declared settings, without compiling. Reports the saved path and declared dependencies. |
+| `select_build_profile` | Makes an existing named profile active for the sketch and refreshes Arduino Home and the status bar. Reports the previous and new selections, or that the requested profile was already active. Leaves the YAML default and profile contents unchanged. |
 | `list_examples` | Lists names and paths of board and installed-library examples, optionally filtered by library name. It does not open, copy, or run them. |
 | `compile_sketch` | Compiles the requested sketch and profile with live output in VS Code, returning errors and warnings with source locations, flash/RAM usage, libraries and board platforms used with their versions and paths, the Arduino CLI version, and build artifact paths when available. You can also request a clean build. |
 | `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. Distinguishes CLI upload completion from any subsequent build-verification failure. It does not compile or change selections. |
@@ -171,6 +173,28 @@ limited to 256 KiB, and creation stops if its compiler JSON output exceeds 8 MiB
 The result explains a failure without overwriting the destination or retrying.
 After saving a profile, ask the assistant to compile it before uploading firmware;
 profile creation does not produce an upload-ready AI build record.
+
+### Select the active build profile
+
+`select_build_profile` saves an existing profile's exact name as the active
+selection in `.vscode/arduino.json`. Arduino Home and the status bar show that
+selection, and later requests without an explicit profile use it. Selecting the
+already active name reports that no change was needed.
+
+Save the sketch and configuration first and wait for other Arduino operations to
+finish. Profiles must be active in `sketch.yaml`; if they are disabled, enable them
+in Home first. Choose an existing named profile from the project context.
+`default_profile` is a reserved selector and is not accepted by this tool.
+Unknown profiles, invalid configuration, unsaved edits, and concurrent changes
+are rejected.
+
+The selection tool updates saved local configuration without compiling, uploading,
+resetting the board, or changing Serial Monitor state. It preserves profile contents
+and the `default_profile` declared in `sketch.yaml`.
+An optional profile argument on compilation or inspection applies only to that
+request; it does not change the active selection. Creating or duplicating a profile
+also leaves the selection unchanged. Ask to make the new profile active as a
+separate step, or include both actions in one prompt.
 
 ### Firmware upload
 

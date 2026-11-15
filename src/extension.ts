@@ -9,7 +9,7 @@ import { CliOutputView } from "./cliOutputView";
 import { registerAiConnection } from './ai/connection';
 import { createAiOperationHandler } from './ai/operations';
 import { AI_INPUT_GLOB, inspectProject, isAiSourceFile } from './ai/projectInspection';
-import { ProjectInspection } from './ai/contracts';
+import { ProjectInspection, type ProfileSelectionResult } from './ai/contracts';
 
 const os = require('os');
 const path = require('path');
@@ -155,6 +155,11 @@ export async function activate(context: ExtensionContext) {
 			if (result.status === 'success') {
 				try { sendBuildProfiles(); } catch { result.notes.push('The profile was saved; reopen Arduino Home to refresh the profile list.'); }
 			}
+			return result;
+		},
+		selectProfile: async (target, request, signal, progress, assertCurrent) => {
+			const result = await arduinoCLI.selectBuildProfileForAssistant(target, request, signal, progress, assertCurrent);
+			refreshSelectedBuildProfile(result);
 			return result;
 		},
 		discover: (kind, signal) => arduinoCLI.discoverForAssistant(kind, signal),
@@ -703,6 +708,21 @@ function vsCommandUpload(): Disposable {
 				break;
 		}
 	});
+}
+
+function refreshSelectedBuildProfile(result: ProfileSelectionResult): void {
+	if (result.status !== 'success') { return; }
+	try {
+		if (!arduinoProject.readConfiguration()
+			|| path.relative(arduinoProject.getarduinoConfigurationPath(), result.configurationPath) !== ''
+			|| arduinoProject.getCompileProfile() !== result.profileName) {
+			throw new Error('The saved profile selection could not be refreshed.');
+		}
+		VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.ARDUINO_PROJECT_INFO, errorMessage: '', payload: arduinoProject.getArduinoConfiguration() });
+		sendBuildProfiles();
+	} catch {
+		result.notes.push('The profile selection was saved; reopen Arduino Home to refresh its displayed selection.');
+	}
 }
 
 function updateProfileStatusBarText() {

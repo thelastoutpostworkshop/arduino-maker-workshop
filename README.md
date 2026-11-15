@@ -62,7 +62,8 @@ revoke access across windows in the same profile; saved client entries stay inta
 
 Ask your assistant to inspect projects and board options, find libraries and examples,
 check dependencies, save compiled dependency versions as a new build profile or
-duplicate an existing profile, compile sketches, upload a matching build to a local serial
+duplicate an existing profile, choose the active profile in Arduino Home, compile
+sketches, upload a matching build to a local serial
 port, capture serial output, open or stop VS Code's live Serial Monitor, or restart
 a supported ESP32 and analyze its startup messages. See the
 [AI assistant guide](AI_ASSISTANTS.md) for setup and limitations, and
