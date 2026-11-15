@@ -6,6 +6,9 @@ compile sketches, capture serial output, and decode ESP32 crash logs.
 Compile progress appears in VS Code's Arduino CLI Output panel and status bar,
 with the usual cancel control.
 
+For copyable prompts organized around project goals, see
+[AI prompts for your Arduino projects](AI_PROMPTS.md).
+
 This preview is disabled by default. Select **AI integration** (the robot icon)
 in the extension's navigation bar and turn on **Enable AI integration**.
 Home shows a short status summary and a link to the AI integration page. The choice
@@ -48,9 +51,8 @@ workspaces, and clients running on another computer are not supported by this pr
 3. On the **AI integration** navigation page, enable the integration and use the setup
    button for your client. Restart the client's MCP server or open a new client
    session as directed. Copilot may ask you to enable the registered server's tools.
-4. Once the status shows **Available to assistants**, ask your client to list connected
-   sketches, choose the intended sketch, then inspect it. For example: "List my
-   connected Arduino sketches, then show the board and profiles for the one I choose."
+4. Once the status shows **Available to assistants**, use the
+   [prompt guide](AI_PROMPTS.md) to choose a connected sketch and inspect its setup.
 5. Turn off **Enable AI integration** to revoke access and prevent automatic
    reconnection in all windows sharing this VS Code profile. Closing one sketch
    window ends only that window's session. Reopening a trusted sketch restores its
@@ -77,10 +79,12 @@ request it again; interrupted operations are never retried automatically.
 AI compilation follows the **Verbose Compile** setting
 (`arduinoMakerWorkshop.verboseCompile`) and can be canceled in VS Code.
 
-## What you can ask your assistant to do
+## Available tools
 
 Describe the action and name the sketch you want to use. Your assistant selects
 the appropriate tool; you do not need to enter tool arguments yourself.
+The [prompt guide](AI_PROMPTS.md) shows how to use these capabilities to understand
+a project, investigate build problems, find libraries, and inspect runtime output.
 
 | Tool | Behavior |
 | --- | --- |
@@ -102,47 +106,7 @@ bootloader flashing, continuous serial monitoring, sending serial commands,
 board-platform installation, or library
 installation from Git repositories, ZIP files, URLs, or local paths.
 
-### Prompt examples
-
-Start by listing connected sketches. If more than one is listed, tell the assistant
-which one to use as "my current sketch." Replace `[profile name]` with one of that
-sketch's profile names, `[search term]` with a library name or search keywords,
-and `[library name]` with an exact library name. For installation, first search
-the index and use a returned name and available version for `[library name]`
-and `[version]`; for library examples, use an installed library's name. For crash decoding,
-replace `[paste crash log here]` with the actual log text, including its backtrace
-or exception program-counter lines. For serial capture, first list connected ports
-and replace `[port]` with the exact serial address, such as `COM5`, `/dev/ttyUSB0`,
-or `/dev/cu.usbmodem1101`. Replace `115200` with your running firmware's baud rate.
-The board must already have firmware that prints serial text lines; upload it
-normally before trying capture.
-
-Compare the response with the expected result; for compilation, also check the
-Arduino CLI Output panel in VS Code.
-
-| Task | Prompt | Expected result |
-| --- | --- | --- |
-| Find sketches | List my connected sketches. | Names and paths match the sketches available in your running VS Code windows. |
-| Inspect a project | Inspect my current sketch, list its profiles, and check the dependencies for its selected profile. | Shows the board, profiles, and declared requirements compared with installed versions, without changing the selected profile. |
-| Find boards and ports | Show available boards and connected ports for my current sketch. | Lists boards and detected ports without changing your selections or opening a serial monitor. |
-| Inspect board options | Show the valid board options, defaults, and current values for my current sketch. | Shows metadata for the selected board or profile, without changing its settings. Requires a valid target and an installed board platform. |
-| Inspect a profile's board | Show the board options and current values for my current sketch using the [profile name] profile. | Uses that profile for this request; the profile selected in Home stays unchanged. |
-| Search libraries | Search for libraries matching [search term] for my current sketch and show their available versions. | Shows matching library names, latest versions, and available versions from the Arduino index; installs nothing. |
-| Install a library | Install [library name] version [version] for my current sketch. | Installs that exact indexed version and its dependencies in shared user libraries, or reports that it is already installed. May replace a different installed version. If a profile is selected, the library must be declared there and match any pinned version. |
-| Repeat an installation | Install [library name] version [version] for my current sketch again. | After the first installation succeeds, reports the existing matching version without reinstalling it. |
-| Install for a profile | Install [library name] version [version] for my current sketch using the [profile name] profile. | Checks that profile's declaration before installing in shared user libraries. Does not change the selected profile, edit sketch.yaml, or install into the profile's separate cache. |
-| Check a profile version conflict | Try installing [library name] version [version] for my current sketch using the [profile name] profile. Do not change its declaration. | Choose an available version that differs from the profile's pinned version. Reports the conflict and installs nothing. |
-| Find examples | List board and installed-library examples for my current sketch. | Shows example names, paths, and their library or platform. Requires a valid selected board or profile; opens and runs nothing. |
-| Filter library examples | List installed-library examples from [library name] for my current sketch. | Shows examples for that exact installed library, or an empty list if none are available. Does not require a selected board. |
-| Compile | Compile my current sketch with its current board or profile and show flash/RAM usage, generated file paths, and the Arduino CLI version. | Reports the outcome, available memory usage, files produced on success, and the known CLI version, consistent with Arduino CLI Output and the extension's CLI setup. |
-| Inspect build dependencies | Compile my current sketch and list the libraries and board platforms actually used, including their versions and installation paths. | Enable **Verbose Compile** first for dependency details from successful builds. Shows dependencies reported by this compilation, including profile-specific installations when reported. Compare with Arduino CLI Output; missing details are unavailable. Paths identify which library copy was selected. |
-| Inspect build errors | Compile my current sketch and show any errors or warnings with their file and line numbers. | Reports recognized errors, warnings, and notes with source locations when available. Try this on a sketch with a known build error or warning; failed builds do not return artifact paths. |
-| Compile a profile | Compile my current sketch using the [profile name] profile. | Uses that profile only for this request and reports the outcome; the profile selected in Home stays unchanged. |
-| Clean compilation | Perform a clean compilation of my current sketch with its current board or profile and show the generated file paths. | Runs a clean build with the current target, reports the outcome in Arduino CLI Output, and lists available artifact paths on success. |
-| Decode an ESP32 crash | Decode this ESP32 crash log for my current sketch and show the functions, source files, and line numbers: [paste crash log here] | Requires the unchanged successful AI build that matches the firmware producing this crash. Shows resolved frames and identifies unresolved addresses. Compiles nothing and opens no serial port. |
-| Decode a profile's crash | Decode this ESP32 crash log for my current sketch using the [profile name] profile: [paste crash log here] | Uses that profile's matching build only; the profile selected in Home stays unchanged. Missing or stale builds are reported instead of using another profile's ELF. |
-| Capture serial output | For my current sketch, capture serial output from [port] at 115200 baud for 10 seconds, with an 8192-byte output limit. Show the captured text and explain why capture stopped. | Returns output, elapsed time, and whether the duration or output limit ended capture. Uses the explicit port; it does not change the port selected in Home or verify which firmware is running. An existing Serial Monitor on that port is stopped and left stopped. |
-| Check the capture limit | For my current sketch, capture serial output from [port] at 115200 baud for 30 seconds, with a 1024-byte output limit. | With firmware that prints enough lines, stops early at the output limit and reports shortened output. With less output, stops at the duration limit. |
+### Compile results
 
 Compile results retain logs and report when details are unavailable or shortened.
 Memory summaries recognize standard English and French Arduino CLI output;
@@ -241,8 +205,7 @@ other library operation to finish before installing.
 
 ### Profiles and dependencies
 
-Ask the assistant: "Show my current sketch's profiles and check its selected
-profile's dependencies." This does not change the profile selected in Home.
+Profile inspection does not change the profile selected in Home.
 
 The assistant can show default and selected profiles, required core and library
 versions, and whether matching versions are installed. Without a selected profile,
@@ -302,8 +265,8 @@ with the same name if present. If the file is empty, paste the full JSON block:
 ```
 
 Save the file, then use **MCP: List Servers** to start or restart Arduino Maker
-Workshop. Ask the assistant to call `list_connected_sketches` first, then inspect
-the sketch you choose. See [official VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration).
+Workshop. Follow the [prompt guide](AI_PROMPTS.md) to select and inspect a connected
+sketch. See [official VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration).
 
 ### Codex desktop, IDE, and CLI
 
@@ -328,9 +291,9 @@ env = { ELECTRON_RUN_AS_NODE = "1" }
 tool_timeout_sec = 900
 ```
 
-Save the file, then restart the MCP server or your Codex client. Ask it to call
-`list_connected_sketches` first, then inspect the sketch you choose. Verify the
-path and board or profile before requesting a compile.
+Save the file, then restart the MCP server or your Codex client. Follow the
+[prompt guide](AI_PROMPTS.md) to select a connected sketch and verify its path
+and board or profile before requesting a compile.
 
 `tool_timeout_sec = 900` is a client setting, not a command argument. It allows
 up to 15 minutes for a tool request, including compilation. Codex's own tool permissions
@@ -363,9 +326,8 @@ First enable AI integration in VS Code and open **Manual setup instructions**. T
    does not provide an environment field, use the complete generated TOML block
    in `config.toml` instead.
 5. Save the configuration, then restart the MCP server or your Codex client.
-6. Ask: "List my connected sketches, then inspect the sketch I choose."
-   Select the intended path and verify its board or profile before
-   requesting a compile.
+6. Follow the [prompt guide](AI_PROMPTS.md) to select the intended sketch and
+   verify its path and board or profile before requesting a compile.
 
 For compilation, also set `tool_timeout_sec = 900` in this server's `config.toml`
 table and restart it. Do not enter that setting as a fourth argument.
@@ -397,9 +359,9 @@ block. This is Claude Code's configuration, not Claude Desktop's settings file:
 }
 ```
 
-Save the file and restart Claude Code. Use `/mcp` to check the server, then ask it
-to call `list_connected_sketches` and inspect the sketch you choose. Claude Code
-also supports the alternative `claude mcp add-json --scope user` command; it takes
+Save the file and restart Claude Code. Use `/mcp` to check the server, then follow
+the [prompt guide](AI_PROMPTS.md) to select and inspect a connected sketch.
+Claude Code also supports the alternative `claude mcp add-json --scope user` command; it takes
 one server's JSON object without the `mcpServers` wrapper and requires shell
 quoting. See [official Claude Code user configuration](https://code.claude.com/docs/en/mcp#user-scope)
 and [JSON configuration](https://code.claude.com/docs/en/mcp#add-mcp-servers-from-json-configuration).

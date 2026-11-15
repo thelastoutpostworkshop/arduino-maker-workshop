@@ -1,0 +1,180 @@
+# Practical AI prompts for your Arduino projects
+
+Start with the first prompt to choose your current sketch, then copy the prompt
+for the goal you want to achieve. Replace text in square brackets with your own
+values. You can describe your goal in your own words; you do not need to know tool names.
+
+First complete the [AI assistant setup](AI_ASSISTANTS.md#enable-use-and-disable).
+Keep your sketch open in a trusted local VS Code window with AI integration enabled.
+These examples use capabilities available in the current preview. The bridge does
+not edit source files, upload firmware, or send commands to your board.
+
+## Get oriented in a project
+
+> Help me get my project ready to compile. Show my connected Arduino sketches;
+> if there is more than one, ask which one I want to work on. Explain that sketch's
+> board, available build profiles, and any configuration or dependency issues I
+> should address before compiling.
+
+**What you get:** The available sketch names and paths, followed by a summary of
+the chosen project's configuration and its declared dependencies compared with
+installed versions. If several sketches are listed, reply with the intended path;
+that is "my current sketch" in the remaining prompts.
+
+Profile builds can obtain dependencies in separate storage. A package missing from
+the normal installation does not by itself mean a profile cannot compile.
+
+## Check my board settings and connection
+
+Replace `[board model]` with the model printed on your board or its product name.
+Board-option details require a selected board or profile and an installed board
+platform; install missing platforms through Board Manager first.
+
+> My current sketch is for [board model]. Show the available boards and connected
+> ports, then inspect my sketch's selected board options and their valid values.
+> Help me identify settings or port choices I need to confirm before using it.
+
+**What you get:** Available board entries, detected ports, and the selected board's
+current options and defaults. The assistant can highlight a configuration mismatch
+or ambiguity; it does not change your selections or prove which physical board is
+attached. Use the exact detected port address for serial capture below.
+
+## Find a library for a feature I want to add
+
+Replace `[search terms]` with a sensor model, library name, or feature keywords.
+
+> I want to add support for [search terms] to my current sketch. Search the Arduino
+> library index and compare the relevant matches using their descriptions and
+> available versions. Show the exact names so I can choose one to install.
+
+**What you get:** A shortlist from the library index and available versions.
+Searching installs nothing and may need network access. A matching description is
+a starting point; it does not establish that the library works with your hardware.
+
+## Install the library version my project needs
+
+Use an exact `[library name]` and `[version]` returned by the search above. Save your
+sketch and wait for other Arduino operations to finish. If a profile is selected,
+the library must already be declared there and match any pinned version.
+
+> Install [library name] version [version] for my current sketch. Check its selected
+> profile's requirements first, and tell me whether that version is now installed
+> or what prevented the installation.
+
+**What you get:** Installation of that indexed version and its required dependencies,
+or a report that it is already installed or conflicts with the profile. Installation
+uses shared user libraries and can replace a version used by other sketches. It does
+not edit profile declarations or populate a profile's separate dependency cache.
+
+To target another existing profile, add "using the [profile name] profile" and
+replace `[profile name]` with a name from your project's profile list.
+
+## Find an example to start from
+
+Board examples require a selected board or profile and its normally installed
+platform. Library examples come from normally installed libraries.
+
+> Find the examples available for my current sketch's board and installed libraries.
+> Group them by library or platform and show their paths so I can choose one to open.
+
+**What you get:** Example names, their source library or platform, and local paths.
+The bridge lists examples; it does not read their code, copy them into your project,
+or run them. Large lists may be shortened.
+
+If you already know the library, replace `[library name]` with its installed name:
+
+> Find the installed examples from [library name] for my current sketch and show
+> where I can open them.
+
+## Check my changes before trying them on the board
+
+Save your sketch and select a valid board or profile in Arduino Home first.
+
+> Compile my current sketch. If it fails, explain the most useful error to address
+> first, with its file and line number when available. If it succeeds, show the
+> reported flash and RAM usage, generated firmware paths, and Arduino CLI version.
+
+**What you get:** A build result, recognized errors and warnings, and available
+memory and artifact information. The output also appears in Arduino CLI Output in
+VS Code. Missing details are identified as unavailable; a successful build does not
+test the firmware's behavior on the board.
+
+If you need to rule out old build output, use this follow-up:
+
+> Rebuild my current sketch from scratch and tell me whether the same problem
+> remains. Show the new build result and any generated firmware paths.
+
+This requests a clean compilation. Artifact paths cover newly produced or changed
+files from a successful current build; unchanged cached files can be omitted.
+
+## Find out which dependency versions my build actually uses
+
+Enable **Verbose Compile** in VS Code settings and save the sketch first. This is
+useful when an installed version differs from the one you expected the build to use.
+
+> Compile my current sketch and show which libraries and board platforms were
+> actually used, including their versions and installation paths. Compare them
+> with my selected profile's requirements and point out any reported differences.
+
+**What you get:** Dependencies reported by this compilation, including profile
+installations when reported. Paths help identify which installed copy was selected.
+Incomplete output is reported as partial or unavailable; an installed-package list
+alone cannot establish what a build used.
+
+## Check another build profile without changing my usual setup
+
+Replace `[profile name]` with an existing profile name from your project. Save the
+sketch; profile compilation may download its declared dependencies.
+
+> Inspect the board options and dependencies for my current sketch using the
+> [profile name] profile, then compile it. Explain any configuration or build errors
+> and leave the profile selected in Arduino Home unchanged.
+
+**What you get:** That profile's board settings, declared requirements and installed
+versions, followed by its build result. Board-option inspection needs the platform
+installed normally, even when compilation can use a profile's separate installation.
+
+## Understand what my running board is reporting
+
+Upload firmware normally before trying this prompt; it must print serial text
+lines. Replace `[port]` with a detected serial address, such as `COM5`, `/dev/ttyUSB0`,
+or `/dev/cu.usbmodem1101`. Replace `115200` with your firmware's baud rate and wait
+for other Arduino operations to finish.
+
+> For my current sketch, capture serial output from [port] at 115200 baud for
+> 10 seconds, with an 8192-byte output limit. Summarize the readings and error
+> messages, show the relevant text, and explain why capture stopped.
+
+**What you get:** Captured text, elapsed time, the stop reason, and any truncation.
+An empty capture is inconclusive. The assistant cannot verify which firmware is
+running or infer a physical measurement that the firmware did not report.
+
+Capture stops an existing VS Code Serial Monitor on that port and leaves it stopped.
+Opening the port can reset some boards. The capture duration includes startup;
+early boot messages may be missed. See [serial capture limits](AI_ASSISTANTS.md#serial-capture)
+if you need a different duration or output size.
+
+## Locate an ESP32 crash in my code
+
+Keep the unchanged successful AI compilation that matches the firmware producing
+the crash, including its ELF file and source. Do not rebuild before decoding an
+earlier crash. The ESP32 decoding toolchain must already be installed.
+
+Replace `[paste crash log here]` with the actual crash section, up to 8 KiB of text,
+including its backtrace or exception program-counter lines.
+
+> My ESP32 crashed while running the firmware built from my current sketch. Decode
+> this log against its matching build, show the functions and source locations
+> involved, and explain what the resolved frames suggest I should investigate:
+> [paste crash log here]
+
+**What you get:** Decoded functions, files, and line numbers where available, with
+unresolved addresses identified. Missing or stale builds are reported. The decoded
+frames provide evidence for investigation, not a guarantee of the underlying cause.
+
+If the firmware used a named profile, add "using the [profile name] profile" and
+replace it with that exact existing name. You can also capture the crash using the
+serial prompt above, then ask for decoding before making changes or rebuilding.
+
+For setup, supported tools, and detailed limitations, see the
+[AI assistant guide](AI_ASSISTANTS.md).

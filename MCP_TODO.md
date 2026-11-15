@@ -34,9 +34,15 @@ it can run before the later additions and does not require serial command suppor
 - Keep tool inputs validated and results structured, bounded, and redacted.
 - Keep existing MCP tools and manual extension workflows working.
 - Leave the AI client's own tool approval preferences unchanged.
-- Update the tool list, limitations, and [prompt examples](AI_ASSISTANTS.md#prompt-examples) whenever an MCP tool is added, changed, or removed.
-- Keep a copyable prompt and an expected user-visible result for every available tool. State any example values to replace and prerequisites; keep future tools out of the user guide until implemented.
-- Use these prompts for manual checks in an AI client. Track those checks separately from automated tests and leave them pending until actually performed.
+- Update the tool list and limitations in [AI_ASSISTANTS.md](AI_ASSISTANTS.md) and the relevant [user prompts](AI_PROMPTS.md) whenever an MCP tool is added, changed, or removed.
+- Organize `AI_PROMPTS.md` around meaningful user goals, covering every available tool through natural workflows with copyable prompts and expected results. State any values to replace and prerequisites; keep future tools out of the user guides until implemented.
+- Use these prompts for manual checks in an AI client and keep regression-only variants in this roadmap. Track manual checks separately from automated tests and leave them pending until actually performed.
+
+## Prompt guide reorganization
+
+- [x] Move prompt examples from `AI_ASSISTANTS.md` into `AI_PROMPTS.md`, rewritten around user goals with prerequisites and expected outcomes.
+- [x] Link the new guide from `AI_ASSISTANTS.md` and `README.md`, and update contributor instructions and roadmap references.
+- [ ] Verify the rewritten goal-based prompts in an AI client, including serial capture on physical hardware. Earlier completed manual checks below refer to the prompts used at that time; they do not validate the rewritten guide.
 
 ## 1. Project context and dependencies
 
@@ -45,7 +51,7 @@ it can run before the later additions and does not require serial command suppor
 - [x] Distinguish declared requirements, installed packages, and dependencies resolved by a build.
 - [x] Test missing dependencies, version differences, and projects with and without profiles.
 - [x] Update `AI_ASSISTANTS.md`.
-- [x] Provide prompt examples with expected results for project context and dependency inspection.
+- [x] Provide prompt examples with expected results for project context and dependency inspection (now in `AI_PROMPTS.md`).
 - [x] Verify the project context and dependency prompts in an AI client (confirmed by the user).
 - [x] Commit this step (`e016af2`).
 
@@ -57,7 +63,7 @@ Suggested commit: `Expose MCP profiles and dependencies`
 - [x] Add `search_libraries` with bounded search results and available versions.
 - [x] Add `list_examples` for the selected board and installed libraries.
 - [x] Test profile-specific boards, empty results, invalid inputs, and result limits.
-- [x] Add prompt examples with expected results and update `AI_ASSISTANTS.md`.
+- [x] Add prompt examples with expected results (now in `AI_PROMPTS.md`) and update `AI_ASSISTANTS.md`.
 - [x] Verify the board details, library search, and example prompts in an AI client (confirmed by the user).
 - [x] Commit this step (`01ff544`).
 
@@ -71,7 +77,7 @@ Suggested commit: `Add MCP board and library discovery`
 - [x] Include the known Arduino CLI version with each compile result.
 - [x] Preserve existing logs and report when structured details are unavailable.
 - [x] Test successful and failed builds, different output formats, truncation, and stale artifacts (256 AI bridge tests passing).
-- [x] Update the compilation prompts and expected results in `AI_ASSISTANTS.md`, including unavailable details and artifact freshness limits.
+- [x] Update the compilation prompts and expected results (now in `AI_PROMPTS.md`), including unavailable details and artifact freshness limits in `AI_ASSISTANTS.md`.
 - [x] Test used dependencies across output formats, missing versions, profile installation paths, failed builds, and truncation; update the dependency prompt and limitations.
 - [x] Verify the compilation prompts in an AI client, including memory usage, source locations on a failed build, and clean-build artifact paths (confirmed by the user).
 - [x] Verify the used-dependencies prompt in an AI client against Arduino CLI Output, including a verbose profile build, unavailable details without verbose output, and the CLI version (confirmed by the user).
@@ -85,7 +91,7 @@ Suggested commit: `Return richer MCP compile results`
 - [x] Add `decode_esp32_backtrace` using the specified sketch/profile and matching ELF build.
 - [x] Return decoded functions, files, and line numbers.
 - [x] Test missing or mismatched builds, unsupported targets, invalid logs, cancellation, standard/profile toolchains, and the shared webview service (303 AI bridge tests passing).
-- [x] Add crash decoding prompts with prerequisites and expected results, and update `AI_ASSISTANTS.md`.
+- [x] Add crash decoding prompts with prerequisites and expected results (now in `AI_PROMPTS.md`), and update `AI_ASSISTANTS.md`.
 - [x] Verify crash decoding prompts in an AI client against a matching ESP32 firmware build, including profile selection and unavailable or stale builds (confirmed by the user).
 - [x] Verify the existing webview decoder still works in VS Code (confirmed by the user).
 - [x] Commit this step (`47ade45`).
@@ -98,7 +104,7 @@ Suggested commit: `Expose ESP32 backtrace decoding through MCP`
 - [x] Respect profile dependency declarations and clearly report the shared user-library scope; leave profile declarations and isolated caches unchanged.
 - [x] Return installation progress and a structured result, including observed partial changes; refresh library caches and Library Manager inventory.
 - [x] Test already-installed versions, version replacement, profile behavior, download failures, cancellation, concurrency, and bounded results (341 AI bridge tests passing).
-- [x] Update `AI_ASSISTANTS.md` with installation prompts, prerequisites, and expected results.
+- [x] Document installation prompts, prerequisites, and expected results (user prompts now in `AI_PROMPTS.md`, reference details in `AI_ASSISTANTS.md`).
 - [x] Verify installation, repeat installation, explicit-profile, and profile-conflict prompts in an AI client; check progress, Library Manager refresh, and cancellation (confirmed by the user).
 - [x] Commit this step (`ed8de18`, with manager regression fix `ce36685`).
 
@@ -111,7 +117,7 @@ Suggested commit: `Add MCP library installation`
 - [ ] Return the uploaded build/artifact identity and explicit target in the structured result so subsequent runtime checks can correlate firmware telemetry; distinguish a successful upload record from proof of the firmware currently running.
 - [ ] Coordinate with compilation and serial operations; return progress and structured results.
 - [ ] Test stale builds, target mismatches, unavailable ports, upload failures, and cancellation.
-- [ ] Add an upload prompt with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
+- [ ] Add an upload prompt in `AI_PROMPTS.md` with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
 - [ ] Validate a hardware upload, update documentation, and commit.
 
 Suggested commit: `Add MCP firmware upload`
@@ -122,9 +128,9 @@ Suggested commit: `Add MCP firmware upload`
 - [x] Coordinate port ownership with uploads and the existing Serial Monitor.
 - [x] Return captured output with timing and truncation information.
 - [x] Release resources on completion, cancellation, client disconnect, and device removal.
-- [x] Add serial capture prompts with explicit port/baud/duration/output limits, prerequisites, and expected results.
+- [x] Add serial capture prompts with explicit port/baud/duration/output limits, prerequisites, and expected results (user workflow now in `AI_PROMPTS.md`).
 - [x] Run automated capture limit, input validation, port coordination, and lifecycle tests (386 AI tests, typecheck, lint, and extension build pass).
-- [ ] Verify the capture and output-limit prompts with a physical board in an AI client; check cancellation, client disconnect, device removal, and Serial Monitor reuse after capture.
+- [ ] Verify the runtime-output prompt in `AI_PROMPTS.md` with a physical board in an AI client; repeat with a 30-second duration and 1024-byte output limit to check truncation. Check cancellation, client disconnect, device removal, and Serial Monitor reuse after capture.
 - [x] Update `AI_ASSISTANTS.md` with capture behavior and limitations.
 - [x] Commit this step (`4987e72`).
 
@@ -141,7 +147,7 @@ versions as a named profile that can be shared and rebuilt.
 - [ ] Preserve unrelated YAML, existing profiles, default profile, and the selection in Home. Reject existing destination names and unsaved or concurrently changed configuration; do not implicitly copy UI port or programmer settings.
 - [ ] Return the created profile, configuration path, and dependency summary; refresh the profiles UI.
 - [ ] Run automated tests for standard and profile builds, exact dependency versions, incomplete metadata, failed or canceled builds, duplicate names, and configuration changes during creation.
-- [ ] Update `AI_ASSISTANTS.md` with a profile creation prompt, the destination name to replace, prerequisites, expected results, and limitations.
+- [ ] Add a profile creation prompt to `AI_PROMPTS.md` with the destination name to replace, prerequisites, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
 - [ ] Verify the creation prompt in an AI client, inspect the generated YAML and unchanged selections, and successfully compile the new profile.
 - [ ] Commit this step.
 
@@ -157,7 +163,7 @@ library installation and enabling board details and examples.
 - [ ] Respect selected profile declarations and pinned versions; distinguish shared platform installations from isolated profile caches and leave profile declarations and board selections unchanged.
 - [ ] Reuse core discovery/installation services with assistant validation, progress, cancellation, and operation coordination. Report already-installed versions, failures, and observed partial changes; refresh board/core caches and manager inventory.
 - [ ] Run automated tests for bounded search, unavailable versions, missing indexes, repeat installation, profile conflicts, download failures, cancellation, concurrency, and cache refresh.
-- [ ] Update `AI_ASSISTANTS.md` with separate search and installation prompts, exact identifier/version substitutions, prerequisites, shared installation scope, and expected results.
+- [ ] Add platform search and installation prompts to `AI_PROMPTS.md` with exact identifier/version substitutions, prerequisites, shared installation scope, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
 - [ ] Verify both tools in an AI client, including repeat installation and a profile conflict; check Board Manager refresh and board details/examples after installation.
 - [ ] Commit this step.
 
@@ -174,7 +180,7 @@ bounded response, enabling active diagnosis and later hardware self-tests.
 - [ ] Send the requested command once; never replay it automatically after failure, cancellation, or reconnection. Coordinate port ownership with uploads and Serial Monitor and release resources on every exit path.
 - [ ] Return the response, timing, stop reason, truncation, and write outcome, distinguishing bytes handed to the transport from firmware acknowledgement. Report possible partial writes without claiming the command was processed.
 - [ ] Run automated tests for readiness failure, framing, partial writes, silent firmware, timeouts, output limits, cancellation, disconnect, device removal, concurrency, and no replay.
-- [ ] Update `AI_ASSISTANTS.md` with a command-and-response prompt, explicit port/baud/command substitutions, firmware prerequisites, expected results, and port-opening/reset limitations.
+- [ ] Add a command-and-response prompt to `AI_PROMPTS.md` with explicit port/baud/command substitutions, firmware prerequisites, and expected results; update the tool reference and port-opening/reset limitations in `AI_ASSISTANTS.md`.
 - [ ] Verify the prompt on physical hardware with a known command protocol in an AI client; check timeout, cancellation, device removal, and port reuse without duplicated commands.
 - [ ] Extend the development-loop scenario from step 13 with a command-triggered self-test; verify response correlation and that an interrupted command is not automatically replayed.
 - [ ] Commit this step.
@@ -191,7 +197,7 @@ with an installed library or board platform, beyond the paths from `list_example
 - [ ] Return text with relative filenames, line numbers, library/platform provenance, and explicit truncation or continuation information. Bound file counts and bytes and report unsupported or binary files.
 - [ ] Keep reads free of project changes, copying, compilation, installation, and hardware access; apply the bridge's existing redaction rules.
 - [ ] Run automated tests for multi-file examples, duplicate names, removed or changed installations, traversal, escaping symlinks, binary/oversized files, range limits, and redaction.
-- [ ] Update `AI_ASSISTANTS.md` with a discover-then-read prompt, installed-example prerequisites, and expected source/provenance results.
+- [ ] Add a discover-then-read prompt to `AI_PROMPTS.md` with installed-example prerequisites and expected source/provenance results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
 - [ ] Verify the prompt in an AI client for board and library examples; compare returned source with installed files and exercise bounded reads.
 - [ ] Commit this step.
 
@@ -205,7 +211,7 @@ the user to change the VS Code Verbose Compile setting first.
 - [ ] Add an optional boolean `verbose` input to `compile_sketch`; when omitted, retain the current VS Code setting, and when supplied, apply it only to that request.
 - [ ] Preserve output limits, redaction, progress, cancellation, and build identity semantics; expose the effective verbosity and continue reporting missing or partial dependency details honestly.
 - [ ] Run automated tests for omitted/true/false values, invalid inputs, unchanged user settings, dependency reporting, and bounded verbose output.
-- [ ] Update `AI_ASSISTANTS.md` compilation prompts and prerequisites so assistants can request used-dependency details without a manual setting change.
+- [ ] Update compilation prompts and prerequisites in `AI_PROMPTS.md` so assistants can request used-dependency details without a manual setting change; update the compile behavior and limitations in `AI_ASSISTANTS.md`.
 - [ ] Verify verbose and non-verbose requests in an AI client with the saved setting in the opposite state; compare dependency results with Arduino CLI Output and confirm the setting stays unchanged.
 - [ ] Commit this step.
 
@@ -227,7 +233,7 @@ bridge tools. This milestone does not require a new all-in-one MCP tool.
 - [ ] Decode ESP32 crashes with the matching ELF before editing or recompiling replaces it; retain the decoded evidence for the next revision.
 - [ ] Report each attempt's source changes, build/upload outcome, firmware identity, observed test results, and final stop reason. Distinguish firmware-reported behavior from physical effects requiring sensors or human observation.
 - [ ] Run automated integration tests with controlled build/upload/serial fixtures for success, compile failure, stale artifacts, delayed readiness, mismatched or incomplete telemetry, timeouts, cancellation, and port release. Keep these tests separate from AI-client and hardware validation.
-- [ ] Update `AI_ASSISTANTS.md` once the prerequisites are implemented with a copyable development-loop prompt, target substitutions, required source-edit access, firmware telemetry prerequisites, retry limits, and expected iteration report.
+- [ ] Once the prerequisites are implemented, add a copyable development-loop prompt to `AI_PROMPTS.md` with target substitutions, required source-edit access, firmware telemetry prerequisites, retry limits, and expected iteration report; update supported behavior and limitations in `AI_ASSISTANTS.md`.
 - [ ] Verify the prompt in an AI client on physical hardware: start with a known fixable software fault, observe a revision and successful matching-build self-test, and check the attempt-limit and disconnect stop cases. Record the board, profile, port/baud, observed evidence, and stop reasons.
 - [ ] Verify an ESP32 crash iteration in an AI client with matching firmware and ELF, confirming decoding happens before a rebuild.
 - [ ] Commit this step.
