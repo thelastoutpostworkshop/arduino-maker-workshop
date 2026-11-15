@@ -11,14 +11,14 @@ import { createUploadBuildRecord, requireMatchingUploadBuild, snapshotUploadSour
 const requestSignal = () => new AbortController().signal;
 const compiledAt = '2026-11-15T12:30:00.000Z';
 
-function fixture(t: TestContext, profiles = false) {
+function fixture(t: TestContext, profiles = false, fqbn = 'arduino:avr:uno', sketchName = 'MySketch') {
     const parent = fs.realpathSync.native(os.tmpdir());
     const temporary = fs.realpathSync.native(fs.mkdtempSync(path.join(parent, 'amw-upload-artifacts-')));
-    const sketch = path.join(temporary, 'MySketch');
+    const sketch = path.join(temporary, sketchName);
     const configuration = path.join(sketch, '.vscode', 'arduino.json');
     fs.mkdirSync(path.dirname(configuration), { recursive: true });
-    fs.writeFileSync(path.join(sketch, 'MySketch.ino'), 'void setup() {}\nvoid loop() {}\n');
-    fs.writeFileSync(configuration, JSON.stringify({ board: 'arduino:avr:uno' }));
+    fs.writeFileSync(path.join(sketch, `${sketchName}.ino`), 'void setup() {}\nvoid loop() {}\n');
+    fs.writeFileSync(configuration, JSON.stringify({ board: fqbn }));
     if (profiles) {
         fs.writeFileSync(path.join(sketch, 'sketch.yaml'), 'default_profile: release\nprofiles:\n  release:\n    fqbn: arduino:avr:uno\n  debug:\n    fqbn: arduino:avr:nano\n');
     }
@@ -34,7 +34,7 @@ function fixture(t: TestContext, profiles = false) {
         fs.writeFileSync(filePath, data);
         return filePath;
     }
-    const image = write('MySketch.ino.hex');
+    const image = write(`${sketchName}.ino.hex`);
     async function save(selected: ProjectInspection = target) {
         const upload = await createUploadBuildRecord(selected, toolchain, requestSignal());
         assert.ok(upload, 'A supported ordinary fixture build should produce upload provenance.');
@@ -83,6 +83,94 @@ test('keeps unchanged cached firmware eligible after a successful current compil
     assert.equal(before.mtimeNs, after.mtimeNs);
     const result = await f.verify();
     assert.equal(result.record.artifacts[0].name, 'MySketch.ino.hex');
+});
+
+test('ESP32 fast-reflash reference creation and rewrites preserve the verified build', async (t) => {
+    const f = fixture(t, false, 'esp32:esp32:esp32s3');
+    fs.unlinkSync(f.image);
+    const binaries = ['MySketch.ino.bin', 'MySketch.ino.bootloader.bin', 'MySketch.ino.partitions.bin', 'boot_app0.bin'];
+    for (const name of binaries) { f.write(name, `firmware: ${name}`); }
+    const original = await f.save();
+    const before = await f.verify();
+    for (const name of binaries) {
+        f.write(`${name.slice(0, -4)}_flashed.bin`, `previous upload: ${name}`);
+    }
+    const first = await f.verify();
+    assert.equal(first.buildId, before.buildId);
+    assert.equal(first.markerHash, before.markerHash);
+    for (const name of binaries) {
+        f.write(`${name.slice(0, -4)}_flashed.bin`, fs.readFileSync(path.join(f.target.buildPath, name)));
+    }
+    assert.equal((await f.verify()).buildId, before.buildId);
+    // The next compilation also excludes references left by earlier uploads.
+    const rebuilt = await f.save();
+    assert.deepEqual(rebuilt.artifacts, original.artifacts);
+    assert.deepEqual(rebuilt.artifacts.map(file => file.name), [...binaries].sort());
+    assert.equal((await f.verify()).buildId, before.buildId);
+});
+
+test('ESP32 references do not hide changed firmware or additional unrelated binaries', async (t) => {
+    for (const mutation of ['changed', 'additional', 'orphan', 'reference-of-reference']) {
+        const f = fixture(t, false, 'esp32:esp32:esp32s3');
+        f.write('MySketch.ino.bin');
+        await f.save();
+        f.write('MySketch.ino_flashed.bin');
+        if (mutation === 'changed') { f.write('MySketch.ino.bin', 'different firmware'); }
+        if (mutation === 'additional') { f.write('unexpected.bin'); }
+        if (mutation === 'orphan') { f.write('unexpected_flashed.bin'); }
+        if (mutation === 'reference-of-reference') { f.write('MySketch.ino_flashed_flashed.bin'); }
+        await assert.rejects(f.verify(), code('STALE_BUILD'), mutation);
+    }
+});
+
+test('fast-reflash reference exclusions apply only to the ESP32 platform', async (t) => {
+    const f = fixture(t);
+    f.write('MySketch.ino.bin');
+    await f.save();
+    f.write('MySketch.ino_flashed.bin');
+    await assert.rejects(f.verify(), code('STALE_BUILD'));
+    const record = await f.save();
+    assert.ok(record.artifacts.some(file => file.name === 'MySketch.ino_flashed.bin'));
+});
+
+test('ESP32 reference files alone cannot qualify as firmware', async (t) => {
+    const f = fixture(t, false, 'esp32:esp32:esp32s3');
+    fs.unlinkSync(f.image);
+    f.write('MySketch.ino_flashed.bin');
+    f.write('MySketch.ino.bootloader_flashed.bin');
+    f.write('MySketch.ino.partitions_flashed.bin');
+    f.write('boot_app0_flashed.bin');
+    assert.equal(await createUploadBuildRecord(f.target, f.toolchain), undefined);
+});
+
+test('a sketch name ending in _flashed retains its actual primary firmware', async (t) => {
+    const f = fixture(t, false, 'esp32:esp32:esp32s3', 'sensor_flashed');
+    fs.unlinkSync(f.image);
+    f.write('sensor.bin');
+    f.write('sensor_flashed.bin');
+    f.write('sensor_flashed_flashed.bin');
+    const record = await f.save();
+    assert.deepEqual(record.artifacts.map(file => file.name), ['sensor.bin', 'sensor_flashed.bin']);
+    await f.verify();
+});
+
+test('ESP32 reference files must remain ordinary bounded files', async (t) => {
+    for (const mutation of ['linked', 'oversized']) {
+        const f = fixture(t, false, 'esp32:esp32:esp32s3');
+        f.write('MySketch.ino.bin');
+        await f.save();
+        const reference = path.join(f.target.buildPath, 'MySketch.ino_flashed.bin');
+        if (mutation === 'linked') {
+            const outside = path.join(f.temporary, 'outside');
+            fs.mkdirSync(outside);
+            fs.symlinkSync(outside, reference, 'junction');
+        } else {
+            f.write(path.basename(reference));
+            fs.truncateSync(reference, 128 * 1024 * 1024 + 1);
+        }
+        await assert.rejects(f.verify(), code('STALE_BUILD'), mutation);
+        assert.equal(await createUploadBuildRecord(f.target, f.toolchain), undefined, mutation);
+    }
 });
 
 test('uses only the requested profile and permits equivalent clean or implicit profile requests', async (t) => {

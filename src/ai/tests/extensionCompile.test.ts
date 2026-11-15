@@ -478,6 +478,7 @@ test('assistant upload reports uploader failure and partial-write uncertainty wi
     const result = await f.assistantUpload();
     assert.equal(result.status, 'failed');
     assert.equal(result.error?.code, 'CLI_FAILED');
+    assert.doesNotMatch(result.error?.message ?? '', /completed the upload successfully/);
     assert.equal(result.exitCode, 2);
     assert.ok(result.build);
     assert.match(result.stderr, /Upload failed/);
@@ -534,10 +535,48 @@ test('assistant upload rejects artifact changes during flashing and preserves th
     const result = await f.assistantUpload();
     assert.equal(result.status, 'failed');
     assert.equal(result.error?.code, 'STALE_BUILD');
+    assert.match(result.error?.message ?? '', /Arduino CLI completed the upload successfully.*could not confirm the submitted build afterward/);
+    assert.equal(f.statuses.at(-1)?.message, result.error?.message);
     assert.ok(result.build);
     assert.equal(result.exitCode, 0);
     assert.match(result.notes.join(' '), /partially or fully written.*not retried/);
     assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
+});
+
+test('ESP32 uploads succeed when the flasher creates and rewrites reference copies', async t => {
+    const names = ['Blink.ino.bin', 'Blink.ino.bootloader.bin', 'Blink.ino.partitions.bin', 'boot_app0.bin'];
+    const f = host(t, `
+        const fs = require('node:fs'), path = require('node:path');
+        const output = process.argv[process.argv.indexOf('--build-path') + 1];
+        for (const name of ${JSON.stringify(names)}) fs.writeFileSync(path.join(output, name), 'firmware for ' + name);
+    `);
+    fs.writeFileSync(f.configurationPath, JSON.stringify({ board: 'esp32:esp32:esp32s3' }));
+    const target = f.target();
+    assert.equal((await f.compile(undefined, target)).status, 'success');
+    const markerPath = path.join(target.buildPath, 'compile_result.json');
+    const originalMarker = fs.readFileSync(markerPath, 'utf8');
+    const verified = await uploadArtifacts.requireMatchingUploadBuild(target,
+        { executable: process.execPath, cliVersion: '1.5.1' }, new AbortController().signal);
+    f.onProcess(async args => {
+        if (args[0] === 'board') { return libraryProcessResult(serialDiscovery); }
+        assert.equal(args[0], 'upload');
+        for (const name of names) {
+            const companion = path.join(target.buildPath, name.replace(/\.bin$/, '_flashed.bin'));
+            fs.copyFileSync(path.join(target.buildPath, name), companion);
+        }
+        return libraryProcessResult(null, { stdout: 'Hash of data verified.\nHard resetting via RTS pin...\n' });
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+        f.calls.length = 0;
+        const result = await f.assistantUpload(undefined, undefined, target);
+        assert.equal(result.status, 'success', JSON.stringify(result.error));
+        assert.equal(result.exitCode, 0);
+        assert.equal(result.build?.id, verified.buildId);
+        assert.deepEqual(result.build?.artifacts.map(file => file.name), [...names].sort());
+        assert.equal(f.statuses.at(-1)?.state, 'success');
+        assert.equal(f.calls.filter(call => call.args[0] === 'upload').length, 1);
+        assert.equal(fs.readFileSync(markerPath, 'utf8'), originalMarker);
+    }
 });
 
 test('assistant upload returns bounded redacted logs and visible progress from the actual process runner', async t => {

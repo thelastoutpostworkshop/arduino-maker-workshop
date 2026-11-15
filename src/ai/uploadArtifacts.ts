@@ -166,9 +166,14 @@ function artifactName(name: string): boolean {
     return ARTIFACT_EXTENSIONS.has(path.extname(name).toLowerCase()) || SUPPORT_METADATA.has(name.toLowerCase());
 }
 
-async function artifactNames(buildPath: string, signal?: AbortSignal): Promise<string[]> {
+function esp32FlashReference(target: ProjectInspection, name: string): boolean {
+    return target.fqbn?.startsWith('esp32:esp32:') === true && name.endsWith('_flashed.bin')
+        && name !== `${target.sketchName}.bin`;
+}
+
+async function artifactNames(target: ProjectInspection, signal?: AbortSignal): Promise<string[]> {
     const names: string[] = [];
-    const directory = await fs.promises.opendir(buildPath);
+    const directory = await fs.promises.opendir(target.buildPath);
     try {
         let entry: fs.Dirent | null;
         let visited = 0;
@@ -176,15 +181,34 @@ async function artifactNames(buildPath: string, signal?: AbortSignal): Promise<s
             canceled(signal);
             if (++visited > MAX_BUILD_ENTRIES) { throw new Error('Build output exceeds the directory entry limit.'); }
             if (!artifactName(entry.name)) { continue; }
-            if (names.length >= MAX_ARTIFACTS) { throw new Error('Build output exceeds the artifact count limit.'); }
             names.push(entry.name);
         }
     } finally { await directory.close(); }
-    return names.sort();
+    // ESP32's flasher saves these upload-time reference copies for fast reflashing.
+    // A reference is not submitted firmware, but its corresponding real .bin must
+    // remain in the manifest. Do not ignore orphan references or arbitrary binaries.
+    const candidates = new Set(names);
+    const references = new Set<string>();
+    let referenceBytes = 0;
+    for (const name of [...names].sort((left, right) => left.length - right.length)) {
+        if (!esp32FlashReference(target, name)) { continue; }
+        const original = `${name.slice(0, -'_flashed.bin'.length)}.bin`;
+        if (!candidates.has(original) || references.has(original)) { continue; }
+        canceled(signal);
+        const metadata = await ordinaryFile(path.join(target.buildPath, name));
+        referenceBytes += Number(metadata.size);
+        if (metadata.size < 0n || metadata.size > BigInt(MAX_ARTIFACT_BYTES) || referenceBytes > MAX_TOTAL_ARTIFACT_BYTES) {
+            throw new Error('Flash reference exceeds the verification size limit.');
+        }
+        references.add(name);
+    }
+    const artifacts = names.filter(name => !references.has(name));
+    if (artifacts.length > MAX_ARTIFACTS) { throw new Error('Build output exceeds the artifact count limit.'); }
+    return artifacts.sort();
 }
 
 async function inspectArtifacts(target: ProjectInspection, signal?: AbortSignal): Promise<UploadArtifact[]> {
-    const names = await artifactNames(target.buildPath, signal);
+    const names = await artifactNames(target, signal);
     const artifacts: UploadArtifact[] = [];
     let bytes = 0;
     for (const name of names) {
@@ -193,6 +217,7 @@ async function inspectArtifacts(target: ProjectInspection, signal?: AbortSignal)
         artifacts.push(artifact);
     }
     if (!artifacts.some(file => file.name.toLowerCase().startsWith(`${target.sketchName.toLowerCase()}.`)
+        && !esp32FlashReference(target, file.name)
         && IMAGE_EXTENSIONS.has(path.extname(file.name).toLowerCase()) && file.sizeBytes > 0)) {
         throw new Error('No supported sketch firmware image is available.');
     }
@@ -201,7 +226,7 @@ async function inspectArtifacts(target: ProjectInspection, signal?: AbortSignal)
 }
 
 async function verifyArtifactStamps(target: ProjectInspection, artifacts: UploadArtifact[], signal?: AbortSignal): Promise<void> {
-    if (JSON.stringify(artifacts.map(file => file.name)) !== JSON.stringify(await artifactNames(target.buildPath, signal))) { throw new Error('Artifact set changed.'); }
+    if (JSON.stringify(artifacts.map(file => file.name)) !== JSON.stringify(await artifactNames(target, signal))) { throw new Error('Artifact set changed.'); }
     for (const artifact of artifacts) {
         canceled(signal);
         if (!sameStamp(artifact, stamp(await ordinaryFile(path.join(target.buildPath, artifact.name))))) { throw new Error('Artifact changed.'); }

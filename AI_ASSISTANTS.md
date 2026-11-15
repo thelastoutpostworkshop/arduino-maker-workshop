@@ -102,7 +102,7 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `install_library` | Installs an exact indexed library version and its dependencies in the shared user libraries. Checks any selected profile's declaration first and reports the outcome. |
 | `list_examples` | Lists names and paths of board and installed-library examples, optionally filtered by library name. It does not open, copy, or run them. |
 | `compile_sketch` | Compiles the requested sketch and profile with live output in VS Code, returning errors and warnings with source locations, flash/RAM usage, libraries and board platforms used with their versions and paths, the Arduino CLI version, and build artifact paths when available. You can also request a clean build. |
-| `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. It does not compile or change selections. |
+| `upload_sketch` | Uploads a successful current AI build to an explicit detected local serial port. Checks the sketch/profile, board configuration, Arduino CLI, and recorded build files, then returns progress, the upload outcome, logs, and build/artifact identity. Distinguishes CLI upload completion from any subsequent build-verification failure. It does not compile or change selections. |
 | `decode_esp32_backtrace` | Decodes a pasted ESP32 crash log using the matching sketch/profile build, returning functions, files, and line numbers where available. It does not compile or access your board. |
 | `capture_serial_output` | Captures serial text from an explicit port at a specified baud rate, for a limited duration and output size. Returns the text, timing, stop reason, and any truncation. |
 
@@ -144,6 +144,9 @@ The build must contain a sketch-named `.bin`, `.hex`, or `.uf2` file directly in
 its build output folder. ELF-only builds, unrecognized firmware formats, and
 nested artifact layouts are not supported by this tool. The upload identity
 describes the verified build files; it does not insert an identifier into firmware.
+ESP32 uploaders can create `*_flashed.bin` reference copies of recorded firmware.
+These recognized copies do not invalidate the build; the original firmware files
+are still verified.
 
 List connected ports and specify the exact local serial address, such as `COM5`,
 `/dev/ttyUSB0`, or `/dev/cu.usbmodem1101`. The port must be detected when the request
@@ -172,6 +175,11 @@ logs, and the verified build/artifact identity when available. A successful resu
 records what was uploaded; it does not prove which firmware is currently running
 or that the firmware behaves correctly. Use serial output or your own tests to
 check its behavior.
+
+If Arduino CLI completes the upload but the following build verification fails,
+the result distinguishes those outcomes and retains the submitted build identity.
+The board may already be programmed, but the integration cannot confirm that the
+completed upload still matches that build. It does not retry the upload.
 
 Cancel in VS Code or your AI client. A failed or canceled upload may have partially
 changed the device's firmware. Interrupted uploads are never retried automatically;

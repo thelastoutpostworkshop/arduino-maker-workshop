@@ -628,6 +628,7 @@ export class ArduinoCLI {
 		let monitorStopRequested = false;
 		let monitorStopped = false;
 		let uploadStarted = false;
+		let uploaderSucceeded = false;
 		let contextTimer: ReturnType<typeof setInterval> | undefined;
 		const stop = (error: AiBridgeError) => { stoppedError ??= error; controller.abort(); };
 		const preparationTimer = setTimeout(() => stop(new AiBridgeError('UPLOAD_PREPARATION_TIMEOUT', 'Build validation, port discovery or Serial Monitor coordination timed out.')), 30000);
@@ -719,6 +720,7 @@ export class ArduinoCLI {
 					const processResult = await runProcess(executable, args, { cwd: target.sketchPath, signal: controller.signal,
 						sensitiveValues, maxOutputBytes: 64 * 1024, onStdout: append, onStderr: append });
 					Object.assign(result, { exitCode: processResult.exitCode, stdout: processResult.stdout, stderr: processResult.stderr, truncated: processResult.truncated });
+					uploaderSucceeded = processResult.exitCode === 0 && !processResult.error && !processResult.canceled;
 					guard();
 					if (processResult.canceled) { throw new AiBridgeError('CANCELED', 'Upload was canceled.'); }
 					if (processResult.error || processResult.exitCode !== 0) {
@@ -739,6 +741,9 @@ export class ArduinoCLI {
 			const code = issue instanceof AiBridgeError ? issue.code : 'UPLOAD_FAILED';
 			result.status = code === 'CANCELED' ? 'canceled' : 'failed';
 			result.error = { code, message: redactText(issue instanceof Error ? issue.message : String(issue), sensitiveValues) };
+			if (uploaderSucceeded) {
+				result.error.message = `Arduino CLI completed the upload successfully, but the bridge could not confirm the submitted build afterward. ${result.error.message}`;
+			}
 			if (uploadStarted) { result.notes.push('Firmware may have been partially or fully written. The upload was not retried; inspect the board before requesting another upload.'); }
 			compileOutputView?.setStatus(result.status === 'canceled' ? 'canceled' : 'failure', result.error.message);
 		} finally {

@@ -126,6 +126,8 @@ with live output in VS Code through completion, even for long logs, and a result
 identifying the target, build files, and any errors. A stale or changed build is
 rejected. The upload does not change your selected port or profile, and it does not
 verify the firmware's runtime behavior.
+If build verification fails after Arduino CLI completes the upload, the result
+explains that the board may already be programmed and stops without retrying.
 
 For an existing profile, add "using the [profile name] profile for both compilation
 and upload" and replace `[profile name]` with its exact name. The port you specify

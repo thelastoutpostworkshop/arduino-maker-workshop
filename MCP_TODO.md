@@ -77,7 +77,8 @@ Suggested commit: `Add MCP board and library discovery`
 - [x] Include the known Arduino CLI version with each compile result.
 - [x] Preserve existing logs and report when structured details are unavailable.
 - [x] Keep compilation, upload, and installation output live after long logs by retaining recent entries in a bounded output view; test continued output, retained history, and view restoration separately from bounded assistant results (447 AI tests, typecheck, lint, and extension/bridge builds pass; lint retains 52 existing warnings).
-- [ ] Verify a long verbose compilation through an AI client: new output and the final result stay visible after older entries are removed; check search, auto-scroll, and closing/reopening the output view.
+- [x] Verify continued live output during long compilation and upload through an AI client (confirmed by the user).
+- [ ] Verify search, auto-scroll, and closing/reopening the output view after older entries are removed during a long verbose compilation through an AI client.
 - [x] Test successful and failed builds, different output formats, truncation, and stale artifacts (256 AI bridge tests passing).
 - [x] Update the compilation prompts and expected results (now in `AI_PROMPTS.md`), including unavailable details and artifact freshness limits in `AI_ASSISTANTS.md`.
 - [x] Test used dependencies across output formats, missing versions, profile installation paths, failed builds, and truncation; update the dependency prompt and limitations.
@@ -119,9 +120,11 @@ Suggested commit: `Add MCP library installation`
 - [x] Return the uploaded build/artifact identity and explicit target in the structured result so subsequent runtime checks can correlate firmware telemetry; distinguish a successful upload record from proof of the firmware currently running.
 - [x] Coordinate with compilation and serial operations; return progress and structured results.
 - [x] Run automated tests for stale builds, changed artifacts, target/toolchain mismatches, unavailable ports, unsupported upload modes, upload failures, cancellation, concurrency, bounded logs, and port release (441 AI tests, typecheck, lint, and extension/bridge builds pass; lint retains 52 existing warnings). Windows process-tree tests required execution outside the sandbox because sandboxed `taskkill` was denied access.
+- [x] Exclude recognized ESP32 `*_flashed.bin` reference copies from build verification without ignoring changes to original firmware; test first and repeat uploads, genuine artifact changes, and clear reporting when verification fails after Arduino CLI succeeds (454 AI tests, typecheck, lint, and extension/bridge builds pass; lint retains 52 existing warnings). A read-only check of the user's affected build now passes with the original build identity.
 - [x] Add an upload prompt in `AI_PROMPTS.md` with explicit sketch/profile/port, prerequisites, and expected results; use it for the hardware validation below.
 - [x] Update `AI_ASSISTANTS.md` and `README.md` with upload behavior and limitations, including build identity, monitor handling, and partial writes after interruption.
 - [x] Verify the basic compile-then-upload prompt with a physical board in an AI client (compile and upload succeeded, confirmed by the user).
+- [ ] Repeat the ESP32 upload in an AI client after the reference-copy fix; confirm a successful result and matching submitted build identity.
 - [ ] Verify an explicitly named profile and port differing from Home/profile defaults in an AI client; confirm progress, build identity, and unchanged selections.
 - [ ] Verify stale source/artifact and target-mismatch rejection, an unavailable port, an upload failure, and cancellation in an AI client. Check Serial Monitor reuse and that interrupted uploads are not automatically retried.
 - [x] Commit the implementation (`26ef425`).
