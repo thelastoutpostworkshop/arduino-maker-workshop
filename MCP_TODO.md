@@ -11,8 +11,8 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 4. ESP32 crash decoding (completed)
 - [x] 5. Library installation (completed)
 - [ ] 6. Firmware upload (implemented; hardware validation pending)
-- [ ] 7. Serial capture (implemented and committed; hardware validation pending)
-- [ ] 7a. Firmware restart and startup capture (startup workflow verified; hardware edge cases pending)
+- [x] 7. Serial capture (completed)
+- [x] 7a. Firmware restart and startup capture (completed)
 - [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
 - [ ] 8. Reproducible build profile creation
 - [ ] 9. Board-platform discovery and installation
@@ -141,7 +141,8 @@ Suggested commit: `Add MCP firmware upload`
 - [x] Release resources on completion, cancellation, client disconnect, and device removal.
 - [x] Add serial capture prompts with explicit port/baud/duration/output limits, prerequisites, and expected results (user workflow now in `AI_PROMPTS.md`).
 - [x] Run automated capture limit, input validation, port coordination, and lifecycle tests (386 AI tests, typecheck, lint, and extension build pass).
-- [ ] Verify the runtime-output prompt in `AI_PROMPTS.md` with a physical board in an AI client; repeat with a 30-second duration and 1024-byte output limit to check truncation. Check cancellation, client disconnect, device removal, and Serial Monitor reuse after capture.
+- [x] Verify serial capture and AI analysis while operating the board's touchscreen; the user confirmed that the capture-and-analysis workflow worked successfully.
+- [x] Verify a 30-second capture with a 1024-byte output limit to check truncation. Check cancellation, client disconnect, device removal, and Serial Monitor reuse after capture (user confirmed all checks passed).
 - [x] Update `AI_ASSISTANTS.md` with capture behavior and limitations.
 - [x] Commit this step (`4987e72`).
 
@@ -160,7 +161,7 @@ Initial support targets native ESP32 USB Serial/JTAG ports (VID 303A, PID 1001).
 - [x] Run automated protocol, readiness, reset-once, cancellation, reconnect, identity, redaction, output-limit, target, packaging, and lifecycle checks (493 AI tests passed; extension/bridge build and typechecking passed).
 - [x] Update `AI_ASSISTANTS.md`, `AI_PROMPTS.md`, and `README.md` with implemented support, prerequisites, and expected outcomes.
 - [x] Verify the restart-and-startup prompt with the physical ESP32 in an AI client; the user confirmed that firmware restart, startup capture, and analysis worked successfully.
-- [ ] Verify cancellation during reset/capture, silent firmware, output limits, disconnection and USB reconnection, unsupported adapters, and changed-device rejection in an AI client; confirm no repeated reset and that Serial Monitor can reopen.
+- [x] Verify cancellation during reset/capture, silent firmware, output limits, disconnection and USB reconnection, unsupported adapters, and changed-device rejection in an AI client; confirm no repeated reset and that Serial Monitor can reopen (user confirmed all checks passed).
 - [x] Commit the implementation (`338fa61`).
 
 Suggested commit: `Add ESP32 reset and startup capture`
