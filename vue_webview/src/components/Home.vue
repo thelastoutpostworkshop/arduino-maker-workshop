@@ -365,7 +365,7 @@ onMounted(() => {
               </div>
             </template>
           </v-alert>
-          <v-card rounded="lg" variant="tonal" class="mb-4" data-testid="ai-home-summary">
+          <v-card rounded="lg" color="ai-banner" variant="flat" class="mb-4" data-testid="ai-home-summary">
             <v-card-text class="d-flex flex-wrap align-center ga-3">
               <v-icon icon="mdi-robot-outline" aria-hidden="true" />
               <div class="flex-grow-1">

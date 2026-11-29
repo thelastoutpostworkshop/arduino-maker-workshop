@@ -21,19 +21,21 @@ export default createVuetify({
         dark: false,
         colors: {
           primary: '#F5F5F5',
+          'ai-banner': '#EEE8F8',
         }
       },
       vs_dark: {
         dark: true,
         colors: {
           primary: '#263238',
-
+          'ai-banner': '#3C315B',
         }
       },
       vs_highContrast: {
         dark: true,
         colors: {
           primary: '#FFFFFF',
+          'ai-banner': '#503694',
           secondary: '#000000',
           accent: '#FFFF00',
           error: '#FF0000',
