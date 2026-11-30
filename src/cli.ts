@@ -10,17 +10,19 @@ import { ArduinoDebugInfo, createCortexDebugConfiguration, findCortexDebugConfig
 import type { CliOutputView } from "./cliOutputView";
 import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
-import { runProcess } from './ai/processRunner';
+import { runProcess, type ProcessResult } from './ai/processRunner';
 import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from './ai/contracts';
 import { collectSensitiveValues, redactText, redactForAssistant } from './ai/redaction';
 import { CompileOutputCollector, unavailableCompileOutput } from './ai/compileOutput';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts, type CompileArtifactSnapshot } from './ai/compileArtifacts';
 import { createBacktraceBuildRecord, decodeEsp32Backtrace, type BacktraceBuildRecord, type BacktraceDecodeResult } from './ai/backtrace';
 import { installLibraryForTarget, type LibraryInstallationResult } from './ai/libraryInstallation';
+import { getIndexedPlatformSearchArguments } from './ai/platformDiscovery';
+import { installPlatformForTarget, type PlatformInstallationResult } from './ai/platformInstallation';
 import { captureSerialOutput, type SerialCaptureResult, type SerialCaptureSnapshot } from './ai/serialCapture';
 import { resetAndCaptureSerial, type ResetSerialCaptureResult } from './ai/resetSerialCapture';
 import { findResetReconnectPort, findSerialMonitorExecutable, identifyResetPort } from './ai/serialResetTarget';
-import { validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop, validateCreateBuildProfile, validateDuplicateBuildProfile, validateSelectBuildProfile } from './ai/toolInputs';
+import { validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop, validateCreateBuildProfile, validateDuplicateBuildProfile, validateSelectBuildProfile, validatePlatformInstall } from './ai/toolInputs';
 import { createUploadBuildRecord, requireMatchingUploadBuild, snapshotUploadSourceHash, type UploadBuildRecord } from './ai/uploadArtifacts';
 import { controlSerialMonitor } from './ai/serialMonitorControl';
 import { prepareProfileMutation, commitProfileMutation } from './ai/profileManagement';
@@ -36,6 +38,8 @@ const fs = require('fs');
 
 const BOARD_CACHE_TTL = 60 // 1 hour
 const LIBRARY_INDEX_TTL = 30 // 30 minutes
+const PLATFORM_SEARCH_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MANAGER_JSON_OUTPUT_BYTES = 64 * 1024 * 1024;
 const NETWORK_TIMEOUT_OVERRIDE_STATE_KEY = 'arduinoMakerWorkshop.networkConnectionTimeoutOverrideApplied';
 
 enum CacheState {
@@ -48,10 +52,16 @@ interface CacheSettings {
 	ttl: number
 }
 
+export interface AssistantPlatformInventory {
+	platforms?: unknown;
+	boards?: unknown;
+	outdated?: unknown;
+}
+
 export class ArduinoCLI {
 	public arduinoCLIPath: string = "";
 	public compileOrUploadRunning: boolean = false;
-	private assistantLibraryInstallRunning = false;
+	private assistantPackageInstallRunning = false;
 	private assistantSerialCaptureRunning = false;
 	private readonly assistantCaptureViews = new WeakMap<SerialCaptureResult, string>();
 	private assistantUploadRunning = false;
@@ -388,9 +398,7 @@ export class ArduinoCLI {
 
 	// Installs cores and corresponding tool dependencies.
 	public async runInstallCoreVersion(board_id: string): Promise<string> {
-		// Invalidate cache core & boards
-		this.cliCache.delete(this.cliCache.getCacheKeyFromArguments(this.cliArgs.getBoardsListArguments()));
-		this.cliCache.delete(this.cliCache.getCacheKeyFromArguments(this.cliArgs.getCoreSearchArguments()));
+		this.clearBoardCache();
 
 		return this.runArduinoCommand(
 			() => this.cliArgs.getInstallCoreVersionArguments(board_id),
@@ -400,14 +408,17 @@ export class ArduinoCLI {
 
 	// Uninstalls cores and corresponding tool dependencies if no longer used.
 	public async runUninstallCoreVersion(version: string): Promise<string> {
-		// Invalidate cache core & boards
-		this.cliCache.delete(this.cliCache.getCacheKeyFromArguments(this.cliArgs.getBoardsListArguments()));
-		this.cliCache.delete(this.cliCache.getCacheKeyFromArguments(this.cliArgs.getCoreSearchArguments()));
+		this.clearBoardCache();
 
 		return this.runArduinoCommand(
 			() => this.cliArgs.getUninstallCoreArguments(version),
 			"CLI: Failed to remove board", { caching: CacheState.NO, ttl: 0 }, true, true
 		);
+	}
+
+	private clearBoardCache(): void {
+		this.cliCache.delete(this.cliCache.getCacheKeyFromArguments(this.cliArgs.getBoardsListArguments()));
+		this.cliCache.delete(this.cliCache.getCacheKeyFromArguments(this.cliArgs.getCoreSearchArguments()));
 	}
 
 	// Get all the cores avalaible in the Arduino registry
@@ -482,6 +493,9 @@ export class ArduinoCLI {
 				// Keep available_versions and latest metadata. "--" makes the query data even when it begins with a dash.
 				args = ['lib', 'search', '--omit-releases-details', '--json', '--', query.query];
 				break;
+			case 'platformSearch':
+				if (this.packageOperations > 0) { throw new AiBridgeError('BUSY', 'Another Arduino package operation is running in this window.'); }
+				return this.runAssistantDiscovery(getIndexedPlatformSearchArguments(query.query), signal, query.sketchPath, PLATFORM_SEARCH_OUTPUT_BYTES);
 			case 'examples':
 				args = ['lib', 'list', '--all', ...(query.fqbn === undefined ? [] : ['--fqbn', requireFqbn(query.fqbn)]), '--json'];
 				break;
@@ -499,9 +513,10 @@ export class ArduinoCLI {
 		if (result.canceled || signal.aborted) { throw new AiBridgeError('CANCELED', 'Discovery was canceled.'); }
 		if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Trust this workspace before using Arduino CLI.'); }
 		if (result.error || result.exitCode !== 0) {
-			throw new AiBridgeError(result.error?.code ?? 'CLI_FAILED', redactText(result.error?.message ?? `Arduino discovery exited with code ${result.exitCode}: ${result.stderr}`));
+			const message = redactText(result.error?.message ?? `Arduino discovery exited with code ${result.exitCode}: ${result.stderr}`);
+			throw new AiBridgeError(result.error?.code ?? 'CLI_FAILED', message.slice(0, 2048));
 		}
-		if (result.truncated) { throw new AiBridgeError('OUTPUT_LIMIT', 'Discovery output exceeded the bounded output or line limit. Narrow a library search, or use Arduino Home to inspect this result.'); }
+		if (result.truncated) { throw new AiBridgeError('OUTPUT_LIMIT', 'Discovery output exceeded the bounded output or line limit. Narrow the search or inspect the result in Arduino Home.'); }
 		try {
 			const data: unknown = JSON.parse(result.stdout);
 			if (result.stderr.trim()) {
@@ -1163,7 +1178,7 @@ export class ArduinoCLI {
 		if (this.compileOrUploadRunning || this.packageOperations > 0) { throw new AiBridgeError('BUSY', 'Another Arduino operation is running in this window.'); }
 		assertCurrent();
 		this.compileOrUploadRunning = true;
-		this.assistantLibraryInstallRunning = true;
+		this.assistantPackageInstallRunning = true;
 		const controller = new AbortController();
 		const abort = () => controller.abort();
 		signal.addEventListener('abort', abort, { once: true });
@@ -1197,23 +1212,8 @@ export class ArduinoCLI {
 							this.clearLibraryCache();
 							onInventory(undefined);
 						},
-						run: async (args, runSignal) => {
-							await compileOutputView?.prepare(title);
-							guard();
-							compileOutputView?.setStatus('info', 'Installing shared Arduino libraries...');
-							compileOutputView?.showCommand(this.arduinoCLIPath, args);
-							let lastProgress = 0;
-							const append = (text: string) => {
-								this.arduinoCLIChannel.append(text);
-								compileOutputView?.append(text);
-								if (Date.now() - lastProgress >= 250) {
-									lastProgress = Date.now();
-									progress({ message: text.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 240) });
-								}
-							};
-							return runProcess(this.arduinoCLIPath, args, { cwd: target.sketchPath, signal: runSignal,
-								sensitiveValues, maxOutputBytes: 64 * 1024, onStdout: append, onStderr: append });
-						},
+						run: (args, runSignal) => this.runAssistantPackageInstall(args, target, runSignal, progress, guard,
+							title, 'Installing shared Arduino libraries...'),
 					});
 					if (result.installedVersions !== null && inventory !== undefined) {
 						let outdated: unknown;
@@ -1244,10 +1244,119 @@ export class ArduinoCLI {
 			try { if (mutated) { this.clearLibraryCache(); } }
 			finally {
 				signal.removeEventListener('abort', abort);
-				this.assistantLibraryInstallRunning = false;
+				this.assistantPackageInstallRunning = false;
 				this.compileOrUploadRunning = false;
 			}
 		}
+	}
+
+	public async installPlatformForAssistant(target: ProjectInspection, platform: string, version: string, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void, onInventory: (inventory?: AssistantPlatformInventory) => void): Promise<PlatformInstallationResult> {
+		if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Trust this workspace before installing board platforms.'); }
+		if (signal.aborted) { throw new AiBridgeError('CANCELED', 'Board platform installation was canceled.'); }
+		if (!this.arduinoCLIPath) { throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready.'); }
+		if (this.compileOrUploadRunning || this.packageOperations > 0) { throw new AiBridgeError('BUSY', 'Another Arduino operation is running in this window.'); }
+		validatePlatformInstall(platform, version);
+		assertCurrent();
+		this.compileOrUploadRunning = true;
+		this.assistantPackageInstallRunning = true;
+		const controller = new AbortController();
+		const abort = () => controller.abort();
+		signal.addEventListener('abort', abort, { once: true });
+		const title = `Installing ${platform} ${version} in shared Arduino platforms - Requested by AI assistant`;
+		let mutated = false;
+		const guard = () => {
+			if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed during board platform installation.'); }
+			if (controller.signal.aborted) { throw new AiBridgeError('CANCELED', 'Board platform installation was canceled.'); }
+			assertCurrent();
+		};
+		const clearCaches = () => {
+			this.clearBoardCache();
+			// Platform packages can add or replace bundled libraries.
+			this.cliCache.delete(this.cliCache.getCacheKeyFromArguments(this.cliArgs.getLibraryInstalledArguments()));
+		};
+		try {
+			return await window.withProgress({ location: ProgressLocation.Notification, title, cancellable: true }, async (_progress, token) => {
+				const cancellation = token.onCancellationRequested(abort);
+				try {
+					if (signal.aborted || token.isCancellationRequested) { controller.abort(); }
+					const result = await installPlatformForTarget({
+						target, platform, version, signal: controller.signal, progress, assertCurrent: guard,
+						query: (args, querySignal) => this.runAssistantDiscovery(args, querySignal, target.sketchPath, PLATFORM_SEARCH_OUTPUT_BYTES),
+						onMutationStarted: () => {
+							guard();
+							if (!target.resolvedProfile && fs.existsSync(path.join(target.buildPath, COMPILE_RESULT_FILE))) {
+								this.writeAssistantBuildResult(target, false);
+							}
+							mutated = true;
+							clearCaches();
+							onInventory();
+						},
+						run: (platformId, release, runSignal) => this.runAssistantPackageInstall(
+							this.cliArgs.getInstallCoreVersionArguments(`${platformId}@${release}`), target, runSignal, progress, guard,
+							title, 'Installing the shared Arduino board platform...'),
+					});
+					if (mutated) {
+						if (result.status !== 'canceled' && !controller.signal.aborted) {
+							const inventory = await this.refreshAssistantPlatformInventory(target, controller.signal, guard);
+							if (!controller.signal.aborted && workspace.isTrusted && Object.keys(inventory).length) { onInventory(inventory); }
+							if (!inventory.platforms || !inventory.boards || !inventory.outdated) {
+								result.notes.push('Some Board Manager data could not be refreshed. Reopen Arduino Home to reload it.');
+							}
+						}
+						const message = result.status === 'success' ? 'Shared Arduino board platform installation completed.'
+							: 'Board platform installation did not complete. Inspect installed platforms before retrying.';
+						compileOutputView?.setStatus(result.status === 'success' ? 'success' : result.status === 'canceled' ? 'canceled' : 'failure', message);
+						compileOutputView?.appendInfo(`${message}\n`);
+					}
+					return result;
+				} finally { cancellation.dispose(); }
+			});
+		} finally {
+			try { if (mutated) { clearCaches(); } }
+			finally {
+				signal.removeEventListener('abort', abort);
+				this.assistantPackageInstallRunning = false;
+				this.compileOrUploadRunning = false;
+			}
+		}
+	}
+
+	private async refreshAssistantPlatformInventory(target: ProjectInspection, signal: AbortSignal, guard: () => void): Promise<AssistantPlatformInventory> {
+		const inventory: AssistantPlatformInventory = {};
+		const queries: [keyof AssistantPlatformInventory, string[]][] = [
+			['platforms', this.cliArgs.getCoreSearchArguments()],
+			['boards', this.cliArgs.getBoardsListArguments()],
+			['outdated', this.cliArgs.getOutdatedArguments()],
+		];
+		for (const [kind, args] of queries) {
+			try {
+				guard();
+				const value = await this.runAssistantDiscovery(args, signal, target.sketchPath, MANAGER_JSON_OUTPUT_BYTES);
+				guard();
+				inventory[kind] = value;
+			} catch { /* Keep successful refreshes when a separate inventory query fails. */ }
+		}
+		return inventory;
+	}
+
+	private async runAssistantPackageInstall(args: string[], target: ProjectInspection, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, guard: () => void, title: string, status: string): Promise<ProcessResult> {
+		await compileOutputView?.prepare(title);
+		guard();
+		compileOutputView?.setStatus('info', status);
+		compileOutputView?.showCommand(this.arduinoCLIPath, args);
+		let lastProgress = 0;
+		const append = (text: string) => {
+			this.arduinoCLIChannel.append(text);
+			compileOutputView?.append(text);
+			if (Date.now() - lastProgress >= 250) {
+				lastProgress = Date.now();
+				progress({ message: text.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 240) });
+			}
+		};
+		return runProcess(this.arduinoCLIPath, args, { cwd: target.sketchPath, signal,
+			sensitiveValues: collectSensitiveValues(target.compileArgs), maxOutputBytes: 64 * 1024, onStdout: append, onStderr: append });
 	}
 
 	public async decodeBacktraceForAssistant(target: ProjectInspection, log: string, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<BacktraceDecodeResult> {
@@ -2067,7 +2176,7 @@ export class ArduinoCLI {
 			}
 			packageOperation = ['lib', 'core'].includes(args[0]) && ['install', 'uninstall', 'upgrade', 'update-index'].includes(args[1])
 				|| args[0] === 'config' && ['set', 'add', 'delete', 'remove', 'init'].includes(args[1]);
-			if (packageOperation && (this.assistantLibraryInstallRunning || this.assistantSerialCaptureRunning || this.assistantUploadRunning || this.assistantProfileMutationRunning)) {
+			if (packageOperation && (this.assistantPackageInstallRunning || this.assistantSerialCaptureRunning || this.assistantUploadRunning || this.assistantProfileMutationRunning)) {
 				packageOperation = false;
 				throw new AiBridgeError('BUSY', 'Another assistant Arduino operation is running in this window.');
 			}
@@ -2291,7 +2400,7 @@ export class ArduinoCLI {
 		// Keep diagnostic stderr out of JSON consumed by the webview and its caches.
 		const jsonOutput = returnOutput && args.includes('--json');
 		const result = await runProcess(command, args, {
-			signal, sensitiveValues, maxOutputBytes: (jsonOutput ? 64 : 8) * 1024 * 1024,
+			signal, sensitiveValues, maxOutputBytes: jsonOutput ? MANAGER_JSON_OUTPUT_BYTES : 8 * 1024 * 1024,
 			onStdout: append, onStderr: append
 		});
 		this.arduinoCLIChannel.appendLine('');

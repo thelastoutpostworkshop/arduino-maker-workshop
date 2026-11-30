@@ -13,6 +13,7 @@ import { collectSensitiveValues } from '../redaction';
 import { AiBridgeError, type AiDiscoveryQuery, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type ProfileMutationResult, type ProfileSelectionResult } from '../contracts';
 import type { BacktraceDecodeResult } from '../backtrace';
 import type { LibraryInstallationResult } from '../libraryInstallation';
+import { installPlatformForTarget } from '../platformInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
 import type { ResetSerialCaptureResult } from '../resetSerialCapture';
 import { CompileOutputCollector } from '../compileOutput';
@@ -32,6 +33,10 @@ async function fixture() {
     const queries: AiDiscoveryQuery[] = [];
     const decodes: { target: ProjectInspection; log: string }[] = [];
     const installations: { target: ProjectInspection; library: string; version: string }[] = [];
+    let platformVersion: string | undefined;
+    let platformInstalls = 0;
+    const platformIndex = () => ({ platforms: [{ id: 'arduino:avr', indexed: true, installed_version: platformVersion,
+        latest_version: '1.8.6', releases: { '1.8.6': { version: '1.8.6', name: 'Arduino AVR Boards', compatible: true } } }] });
     const captures: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
     const resets: { target: ProjectInspection; request: SerialCaptureRequest }[] = [];
     const monitors: { action: 'start' | 'stop'; request: { port: string; baudRate?: number } }[] = [];
@@ -120,6 +125,7 @@ async function fixture() {
                 return { status: 'success', libraries: [{ name: 'Sensor Library', available_versions: ['2.0.0', '1.0.0'],
                     latest: { version: '2.0.0', sentence: 'Read a sensor.', architectures: ['*'] } }] };
             }
+            if (query.kind === 'platformSearch') { return platformIndex(); }
             return { installed_libraries: [
                 { library: { name: 'Board Library', location: 'platform', container_platform: 'arduino:avr@1.8.6',
                     examples: [path.join(directory, 'board-package', 'examples', 'BoardExample')] } },
@@ -156,6 +162,19 @@ async function fixture() {
                 notes: ['Profile declarations and isolated profile dependencies are unchanged.'],
             };
         },
+        installPlatform: (target, platform, version, signal, progress, assertCurrent) => installPlatformForTarget({
+            target, platform, version, signal, progress, assertCurrent,
+            query: async args => args[1] === 'search' ? platformIndex() : {
+                platforms: platformVersion ? [{ id: 'arduino:avr', indexed: true, installed_version: platformVersion }] : [],
+            },
+            run: async (id, requestedVersion) => {
+                assert.equal(id, 'arduino:avr');
+                platformVersion = requestedVersion;
+                platformInstalls++;
+                return { exitCode: 0, signal: null, stdout: 'Platform installed.', stderr: '', output: 'Platform installed.',
+                    truncated: false, canceled: false, durationMs: 1 };
+            },
+        }),
         capture: async (target, request, signal, progress, assertCurrent): Promise<SerialCaptureResult> => {
             assertCurrent();
             captures.push({ target, request });
@@ -284,6 +303,7 @@ async function fixture() {
         mode: (value: typeof mode) => { mode = value; },
         partialDecode: (value: boolean) => { partialDecode = value; },
         compiles: () => compiles,
+        platformInstalls: () => platformInstalls,
         compileResult: () => activeCompile,
         waitForExit: async () => {
             let timeout: NodeJS.Timeout | undefined;
@@ -394,7 +414,7 @@ test('standalone packaged bridge reaches extension operations and reports compil
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 19);
+        assert.equal(tools.result.tools.length, 21);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });
@@ -559,6 +579,46 @@ test('standalone packaged bridge routes exact library installation, profile and 
         assert.equal(f.installations.length, 1, 'Unsupported source options never reach the installer.');
         assert.equal(f.compiles(), 0);
         assert.equal(f.decodes.length, 0);
+    } finally { await f.close(); }
+});
+
+test('standalone packaged bridge searches for and installs a configured platform through the operation handler', async () => {
+    const f = await fixture();
+    try {
+        const configurationPath = path.join(f.sketchPath, '.vscode', 'arduino.json');
+        await fs.writeFile(configurationPath, '{}');
+        const search = await f.request(2, 'tools/call', { name: 'search_platforms', arguments: {
+            sketchPath: f.sketchPath, query: '  arduino:avr  ', limit: 1,
+        } });
+        assert.equal(search.result.isError, false);
+        assert.equal(search.result.structuredContent.fqbn, undefined);
+        assert.equal(search.result.structuredContent.platforms[0].id, 'arduino:avr');
+        assert.deepEqual(search.result.structuredContent.platforms[0].versions, ['1.8.6']);
+        assert.deepEqual(f.queries, [{ kind: 'platformSearch', sketchPath: f.sketchPath, query: 'arduino:avr' }]);
+
+        await f.addProfile();
+        const profilePath = path.join(f.sketchPath, 'sketch.yaml');
+        const profileContents = await fs.readFile(profilePath, 'utf8');
+        const args = { sketchPath: f.sketchPath, profile: 'release', platform: 'arduino:avr', version: '1.8.6' };
+        const installed = await f.request(3, 'tools/call', { name: 'install_platform', arguments: args,
+            _meta: { progressToken: 'platform-install' } });
+        assert.equal(installed.result.isError, false, JSON.stringify(installed));
+        const result = installed.result.structuredContent;
+        assert.equal(result.outcome, 'installed');
+        assert.equal(result.scope, 'shared_platforms');
+        assert.equal(result.installedVersion, '1.8.6');
+        assert.deepEqual(result.target, { sketchPath: f.sketchPath, profile: 'release' });
+        assert.deepEqual(JSON.parse(installed.result.content[0].text), result);
+        assert.ok(f.notifications.some(frame => frame.method === 'notifications/progress' && frame.params.progressToken === 'platform-install'));
+        const repeated = await f.request(4, 'tools/call', { name: 'install_platform', arguments: args });
+        assert.equal(repeated.result.structuredContent.outcome, 'already_installed');
+        const conflict = await f.request(5, 'tools/call', { name: 'install_platform', arguments: { ...args, version: '1.8.7' } });
+        assert.equal(conflict.result.isError, true);
+        assert.equal(conflict.result.structuredContent.error.code, 'PROFILE_VERSION_CONFLICT');
+        assert.equal(f.platformInstalls(), 1);
+        assert.equal(f.compiles(), 0);
+        assert.equal(await fs.readFile(profilePath, 'utf8'), profileContents);
+        assert.equal(await fs.readFile(configurationPath, 'utf8'), '{}');
     } finally { await f.close(); }
 });
 

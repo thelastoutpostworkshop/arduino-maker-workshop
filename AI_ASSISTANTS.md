@@ -1,12 +1,12 @@
 # Use AI assistants with Arduino Maker Workshop (preview)
 
 Connect Codex, Claude Code, or Copilot to inspect your Arduino projects, discover
-boards, libraries, and examples, check dependencies, install indexed libraries,
-create build profiles from successful compilations, duplicate existing profiles,
-select the active build profile in Arduino Home,
-compile sketches, upload firmware over a local serial connection, capture serial
-output, open the live Serial Monitor in VS Code, restart supported ESP32 boards
-to inspect startup, and decode ESP32 crash logs.
+boards, libraries, and examples, check dependencies, and install indexed board
+platforms and libraries. You can create build profiles from successful compilations,
+duplicate existing profiles, and select the active build profile in Arduino Home.
+An assistant can also compile sketches, upload firmware over a local serial
+connection, capture serial output, open the live Serial Monitor in VS Code,
+restart supported ESP32 boards to inspect startup, and decode ESP32 crash logs.
 Compile and upload progress appears in VS Code's Arduino CLI Output panel and status bar,
 with the usual cancel control.
 
@@ -83,8 +83,9 @@ request it again; interrupted operations are never retried automatically.
 AI compilation follows the **Verbose Compile** setting
 (`arduinoMakerWorkshop.verboseCompile`) and can be canceled in VS Code.
 Arduino CLI Output keeps showing new output throughout compilation, upload, and
-library installation. For long logs, it removes older entries and keeps the most
-recent output visible, with a note when earlier entries have been removed.
+board-platform and library installation. For long logs, it removes older entries
+and keeps the most recent output visible, with a note when earlier entries have
+been removed.
 
 ## Available tools
 
@@ -101,6 +102,8 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 | `list_boards` | Lists available Arduino boards without changing your board selection. |
 | `list_ports` | Lists connected ports without opening a serial monitor or changing your port selection. |
 | `get_board_details` | Shows the selected board or requested profile's board options, defaults, and current values. |
+| `search_platforms` | Searches configured Arduino board-package indexes by name or platform ID. Reports available versions and the shared installed version when known. |
+| `install_platform` | Installs an exact indexed platform version in the shared Arduino CLI package location after checking any selected profile's requirements. Reports the installation outcome. |
 | `search_libraries` | Searches the Arduino library index and shows available versions without installing libraries. |
 | `install_library` | Installs an exact indexed library version and its dependencies in the shared user libraries. Checks any selected profile's declaration first and reports the outcome. |
 | `create_build_profile` | Compiles the current board configuration or an optional existing profile, then saves a new named profile in `sketch.yaml` with the board options and exact dependency versions reported by that compilation. Reports the saved path and dependencies. |
@@ -118,8 +121,7 @@ a project, investigate build problems, find libraries, and inspect runtime outpu
 This integration does not currently provide OTA/network uploads, uploads through
 a programmer or requiring authentication fields, general-purpose board reset or erase,
 bootloader flashing, continuous serial streaming to the assistant, sending serial commands,
-board-platform installation, or library
-installation from Git repositories, ZIP files, URLs, or local paths.
+or installation from Git repositories, ZIP files, direct URLs, or local paths.
 
 ### Compile results
 
@@ -229,7 +231,7 @@ The installed board platform's upload process may reset the board as part of
 flashing. A detected port does not prove the connected hardware matches the
 sketch's board configuration.
 
-Wait for other compilation, upload, library installation, or serial capture
+Wait for other compilation, upload, package installation, or serial capture
 operations to finish. If VS Code's Serial Monitor is using the requested port,
 upload stops it and leaves it stopped. Ask your assistant to start Serial Monitor
 afterward if needed; another application can still keep the port busy.
@@ -407,12 +409,11 @@ opening the port.
 
 ### Boards, libraries, and examples
 
-Board details and examples use normal Arduino CLI installations, not separate
-profile dependency caches. Install the board platform normally before requesting
-its options or examples. You can ask for board examples, installed-library
-examples, or both; both are returned by default. Library-only examples and library
-search do not require a selected board. These requests do not change selections
-in Home.
+Board details and examples use normal Arduino CLI installations. Install the
+platform in the shared Arduino CLI package location before requesting its options
+or examples. You can ask for board examples, installed-library examples, or both;
+both are returned by default. Library-only examples and library search do not
+require a selected board. These requests do not change selections in Home.
 
 Library search may refresh the Arduino library index and need network access.
 Discovery may also download indexes and built-in tools while Arduino CLI starts;
@@ -424,6 +425,39 @@ up to 50 examples by default. You can request up to 100 of either. The assistant
 reports incomplete or shortened results, including omitted versions or board
 options. Refine a library search or ask for examples from one exact library to
 narrow a large result.
+
+### Board-platform search and installation
+
+Search the configured Arduino package indexes by name or platform ID, even
+before choosing a board. Add any required third-party package index in
+**Boards Manager** under **Additional Boards URLs** before searching. The search
+returns up to 20 platforms by default. Ask for up to 100 or refine a broad query.
+The assistant reports when results are incomplete. If Arduino CLI reports index
+problems that block installation, resolve them in Boards Manager and search again.
+
+Choose an exact platform ID such as `arduino:avr` and an available version.
+Installation may need network access to download the platform and required
+tools. It uses the package location shared by Arduino sketches using
+the same Arduino CLI configuration. Installing a different version can replace
+the shared version used by other sketches.
+
+For the profile checks, installation uses the named profile in your request,
+the active profile in Arduino Home, or the default in `sketch.yaml`, in that
+order. If a profile applies, it must declare the platform and the requested
+version must match any pin. The operation preserves profile declarations and
+board selections. The shared installation makes the platform available for
+board details and examples. Compilation can obtain the profile's declared
+dependencies in its separate cache. After changing a shared platform, recompile
+sketches that use it before uploading again.
+
+Save your sketch and wait for other Arduino operations to finish before
+installing. Follow progress in Arduino CLI Output and use the VS Code progress
+notification to cancel. Boards Manager refreshes after an installation attempt
+when Arduino CLI can read the updated inventory. The result
+reports whether the requested version was installed, was already present, or
+could not be installed or verified. A failure or cancellation may leave package
+changes, which the assistant reports when it can observe them. Interrupted
+installations are never retried automatically.
 
 ### Library installation
 

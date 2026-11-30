@@ -12,6 +12,8 @@ import * as compileOutput from '../compileOutput';
 import * as compileArtifacts from '../compileArtifacts';
 import * as backtrace from '../backtrace';
 import * as libraryInstallation from '../libraryInstallation';
+import * as platformDiscovery from '../platformDiscovery';
+import * as platformInstallation from '../platformInstallation';
 import * as serialCapture from '../serialCapture';
 import * as resetSerialCapture from '../resetSerialCapture';
 import * as serialResetTarget from '../serialResetTarget';
@@ -35,6 +37,8 @@ interface TestedCli {
     invalidateAssistantBuild(target: ProjectInspection): void;
     installLibraryForAssistant(target: ProjectInspection, library: string, version: string, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void, onInventory: (value: unknown, outdated?: unknown) => void): Promise<libraryInstallation.LibraryInstallationResult>;
+    installPlatformForAssistant(target: ProjectInspection, platform: string, version: string, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void, onInventory: (inventory?: unknown) => void): Promise<platformInstallation.PlatformInstallationResult>;
     runArduinoCommand(args: () => string[], prefix: string, cache: { caching: number; ttl: number }): Promise<string>;
     searchLibrary(): Promise<string>;
     searchCore(): Promise<string>;
@@ -94,6 +98,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     const cache = new Map<string, string>();
     const inventories: unknown[] = [];
     const outdatedInventories: unknown[] = [];
+    const platformInventories: unknown[] = [];
     const captureView = {
         sessions: [] as { id: string; sketchName: string; request: SerialCaptureRequest; reset: boolean; onStop: () => void }[],
         updates: [] as { id: string; snapshot: serialCapture.SerialCaptureSnapshot }[],
@@ -173,7 +178,10 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         getVerboseOption() { return verboseCompile ?? true; }
         getLibraryInstalledArguments() { return ['lib', 'list', '--json']; }
         getLibrarySearchArguments() { return ['lib', 'search', '--omit-releases-details', '--json']; }
+        getBoardsListArguments() { return ['board', 'search', '--json']; }
         getCoreSearchArguments() { return ['core', 'search', '-a', '--json']; }
+        getOutdatedArguments() { return ['outdated', '--json']; }
+        getInstallCoreVersionArguments(platformRelease: string) { return ['core', 'install', '--run-post-install', '--run-pre-uninstall', '--', platformRelease]; }
     }
     const dependencies: Record<string, unknown> = {
         vscode: {
@@ -208,6 +216,8 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/compileOutput': compileOutput, './ai/compileArtifacts': compileArtifacts,
         './ai/backtrace': { ...backtrace, decodeEsp32Backtrace: (options: Parameters<typeof backtrace.decodeEsp32Backtrace>[0]) => onDecode(options) },
         './ai/libraryInstallation': libraryInstallation,
+        './ai/platformDiscovery': platformDiscovery,
+        './ai/platformInstallation': platformInstallation,
         './ai/uploadArtifacts': { ...uploadArtifacts, snapshotUploadSourceHash: (...args: Parameters<typeof uploadArtifacts.snapshotUploadSourceHash>) => onSourceHash(...args) },
         './ai/serialMonitorControl': serialMonitorControl,
         './ai/profileManagement': profileManagement,
@@ -246,10 +256,12 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     const target = () => inspectProject({ sketchPath: sketch }, sketch);
     const compile = (signal = new AbortController().signal, selected = target()) => cli.compileForAssistant(selected, signal, (value) => progress.push(value));
     return {
-        cli, sketch, configurationPath, configuration, workspace, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories,
+        cli, sketch, configurationPath, configuration, workspace, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories, platformInventories,
         compileStatusBarItem, target, compile, captureView,
         install: (library = 'ArduinoJson', version = '7.3.0', signal = new AbortController().signal, guard = () => {}) =>
             cli.installLibraryForAssistant(target(), library, version, signal, value => progress.push(value), guard, (value, outdated) => { inventories.push(value); outdatedInventories.push(outdated); }),
+        installPlatform: (platform = 'arduino:avr', version = '1.8.6', signal = new AbortController().signal, guard = () => {}) =>
+            cli.installPlatformForAssistant(target(), platform, version, signal, value => progress.push(value), guard, inventory => platformInventories.push(inventory)),
         marker: (selected = target()) => JSON.parse(fs.readFileSync(path.join(selected.buildPath, 'compile_result.json'), 'utf8')) as { result: boolean; fingerprint: string },
         invalidations: () => invalidations, saves: () => saves,
         onViewText: (callback: (text: string) => void) => { onViewText = callback; },
@@ -296,6 +308,7 @@ const libraryProcessResult = (value: unknown, overrides: Partial<ProcessResult> 
     truncated: false, canceled: false, durationMs: 1, ...overrides,
 });
 const indexedLibrary = { status: 'success', libraries: [{ name: 'ArduinoJson', available_versions: ['7.3.0'], latest: { version: '7.3.0' } }] };
+const avrPlatform = { id: 'arduino:avr', indexed: true, latest_version: '1.8.6', releases: { '1.8.6': { name: 'Arduino AVR Boards', version: '1.8.6', compatible: true } } };
 
 const serialRequest: SerialCaptureRequest = { port: 'COM7', baudRate: 115200, durationMs: 1000, maxOutputBytes: 4096 };
 function serialResult(status: serialCapture.SerialCaptureResult['status'] = 'success'): serialCapture.SerialCaptureResult {
@@ -1788,6 +1801,82 @@ test('manual JSON queries reject truncated responses instead of caching partial 
     assert.equal(f.calls.length, 2);
 });
 
+test('assistant platform installation checks the index, refreshes managers and invalidates the ordinary build', async t => {
+    const f = host(t);
+    assert.equal((await f.compile()).status, 'success');
+    f.calls.length = 0;
+    let installed = false;
+    const coreSearch = { platforms: [{ ...avrPlatform, installed_version: '1.8.6' }] };
+    const boardSearch = { platforms: [{ id: 'arduino:avr', boards: [{ fqbn: 'arduino:avr:uno' }] }] };
+    const outdated = { platforms: [], libraries: [] };
+    f.onProcess(async (args, options) => {
+        if (args[0] === 'outdated') { return libraryProcessResult(outdated); }
+        if (args[0] === 'board') { return libraryProcessResult(boardSearch); }
+        if (args[1] === 'list') { return libraryProcessResult({ platforms: installed ? coreSearch.platforms : [] }); }
+        if (args[1] === 'search') {
+            return libraryProcessResult(args.includes('--') ? { platforms: [avrPlatform] } : coreSearch);
+        }
+        assert.deepEqual(args, ['core', 'install', '--run-post-install', '--run-pre-uninstall', '--', 'arduino:avr@1.8.6']);
+        assert.equal(options.cwd, f.sketch);
+        assert.equal(options.maxOutputBytes, 64 * 1024);
+        assert.equal(f.marker().result, false);
+        assert.deepEqual(f.platformInventories, [undefined]);
+        installed = true;
+        options.onStdout?.('Downloading Arduino AVR Boards\n');
+        return libraryProcessResult(null, { stdout: 'Platform installed\n' });
+    });
+    const result = await f.installPlatform();
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.equal(result.installedVersion, '1.8.6');
+    assert.deepEqual(f.calls.map(call => call.args.slice(0, 2)), [
+        ['core', 'search'], ['core', 'list'], ['core', 'install'], ['core', 'list'], ['core', 'search'], ['board', 'search'], ['outdated', '--json']
+    ]);
+    assert.deepEqual(f.cacheDeletes, ['boardsearch', 'coresearch', 'liblist', 'boardsearch', 'coresearch', 'liblist']);
+    assert.deepEqual(f.platformInventories, [undefined, { platforms: coreSearch, boards: boardSearch, outdated }]);
+    assert.match(f.displayed.join(''), /Downloading Arduino AVR Boards/);
+    assert.ok(f.progress.some(value => value.message.includes('Downloading Arduino AVR Boards')));
+    assert.equal(f.cli.compileOrUploadRunning, false);
+    assert.equal(f.saves(), 0);
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+
+    const marker = fs.readFileSync(path.join(f.target().buildPath, 'compile_result.json'), 'utf8');
+    f.calls.length = 0;
+    f.cacheDeletes.length = 0;
+    f.platformInventories.length = 0;
+    assert.equal((await f.installPlatform()).outcome, 'already_installed');
+    assert.ok(f.calls.every(call => call.args[1] !== 'install'));
+    assert.deepEqual(f.cacheDeletes, []);
+    assert.deepEqual(f.platformInventories, []);
+    assert.equal(fs.readFileSync(path.join(f.target().buildPath, 'compile_result.json'), 'utf8'), marker);
+});
+
+test('platform installation blocks package mutations through cancellation and leaves inventories invalidated', async t => {
+    const f = host(t);
+    let started!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    f.onProcess(async (args, options) => {
+        if (args[1] === 'search') { return libraryProcessResult({ platforms: [avrPlatform] }); }
+        if (args[1] === 'list') { return libraryProcessResult({ platforms: [] }); }
+        assert.equal(args[1], 'install');
+        started();
+        await new Promise<void>(resolve => options.signal!.addEventListener('abort', () => resolve(), { once: true }));
+        return libraryProcessResult(null, { exitCode: null, stdout: '', canceled: true });
+    });
+    const installing = f.installPlatform();
+    await entered;
+    assert.equal((await f.compile()).status, 'busy');
+    await assert.rejects(f.install(), { code: 'BUSY' });
+    await assert.rejects(f.cli.runArduinoCommand(() => ['core', 'uninstall', 'arduino:avr'], 'Remove failed', { caching: 1, ttl: 0 }), { code: 'BUSY' });
+    f.cancelUi();
+    const result = await installing;
+    assert.equal(result.status, 'canceled');
+    assert.equal(result.changesMayHaveOccurred, true);
+    assert.deepEqual(f.calls.map(call => call.args[1]), ['search', 'list', 'install']);
+    assert.deepEqual(f.platformInventories, [undefined]);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+    assert.equal(fs.existsSync(f.target().buildPath), false);
+});
+
 test('assistant library installation uses fixed argv, refreshes inventory and invalidates the ordinary build', async t => {
     const f = host(t);
     await f.compile();
@@ -2411,12 +2500,15 @@ test('assistant discovery queries use inspected targets and fixed JSON commands 
     assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
 });
 
-test('assistant library search treats option-like text and shell metacharacters as one query argument', async (t) => {
+test('assistant library and platform searches treat option-like text and shell metacharacters as one query argument', async (t) => {
     const f = host(t);
     f.setDiscovery({ stdout: '{"libraries":[]}' });
     for (const query of ['--config-file=other.yaml', 'name:"LED Strip"; & echo value', 'a$(echo value)`echo value`']) {
         await f.cli.queryForAssistant({ kind: 'librarySearch', sketchPath: f.sketch, query }, new AbortController().signal);
         assert.deepEqual(f.calls.at(-1)?.args, ['lib', 'search', '--omit-releases-details', '--json', '--', query]);
+        await f.cli.queryForAssistant({ kind: 'platformSearch', sketchPath: f.sketch, query }, new AbortController().signal);
+        assert.deepEqual(f.calls.at(-1)?.args, ['core', 'search', '--all', '--json', '--', query]);
+        assert.equal(f.calls.at(-1)?.options.maxOutputBytes, 16 * 1024 * 1024);
     }
 });
 

@@ -60,12 +60,12 @@ Home shows a short status summary and a link to the AI integration page. Turn
 **Enable AI integration** off on that page to
 revoke access across windows in the same profile; saved client entries stay intact.
 
-Ask your assistant to inspect projects and board options, find libraries and examples,
-check dependencies, save compiled dependency versions as a new build profile or
-duplicate an existing profile, choose the active profile in Arduino Home, compile
-sketches, upload a matching build to a local serial
-port, capture serial output, open or stop VS Code's live Serial Monitor, or restart
-a supported ESP32 and analyze its startup messages. See the
+Ask your assistant to inspect projects and board options, find examples, discover
+and install indexed board platforms and libraries, check dependencies, save compiled
+dependency versions as a new build profile or duplicate an existing profile,
+choose the active profile in Arduino Home, compile sketches, upload a matching
+build to a local serial port, capture serial output, open or stop VS Code's live
+Serial Monitor, or restart a supported ESP32 and analyze its startup messages. See the
 [AI assistant guide](AI_ASSISTANTS.md) for setup and limitations, and
 [AI prompts for your Arduino projects](AI_PROMPTS.md) for practical goals and copyable prompts.
 

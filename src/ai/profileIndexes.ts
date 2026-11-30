@@ -1,14 +1,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { AiBridgeError } from './contracts';
-import { LIBRARY_INSTALL_VERSION_PATTERN } from './toolInputs';
+import { INDEXED_VERSION_PATTERN } from './toolInputs';
 import { MAX_PROFILE_COMPILE_OUTPUT_BYTES, type VerifiedProfilePlatformIndex } from './profileCompilation';
 
 const MAX_INDEX_BYTES = 16 * 1024 * 1024;
 const MAX_URLS = 32;
 const MAX_ENTRIES = 50000;
 const ID = /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$/;
-const VERSION = new RegExp(LIBRARY_INSTALL_VERSION_PATTERN);
+const VERSION = new RegExp(INDEXED_VERSION_PATTERN);
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function incomplete(message: string): never { throw new AiBridgeError('INCOMPLETE_PROFILE', message); }

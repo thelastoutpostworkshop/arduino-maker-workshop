@@ -16,14 +16,14 @@ Complete each step with tests, user documentation, and a separate commit.
 - [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
 - [ ] 7c. Live AI Serial Capture panel (implemented; AI-client and hardware validation pending)
 - [ ] 8. Build profile creation, duplication, and selection (implemented; AI-client validation pending)
-- [ ] 9. Board-platform discovery and installation
+- [ ] 9. Board-platform discovery and installation (implemented; AI-client validation pending)
 - [ ] 10. Serial command and response
 - [ ] 11. Read installed examples
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
-Finish the remaining firmware upload, monitor, capture panel, and profile AI-client checks, then
-prioritize board-platform setup. Per-request compile verbosity is a smaller
+Finish the remaining firmware upload, monitor, capture panel, profile, and
+board-platform AI-client checks. Per-request compile verbosity is a smaller
 improvement that can be implemented earlier. Serial command and response builds on
 validated upload and capture workflows. New tool names below are proposed until implemented.
 Validate the baseline development loop (step 13) once upload and capture are ready;
@@ -236,14 +236,14 @@ Suggested commit: `Add MCP active profile selection`
 Let an assistant find and install missing board packages, complementing indexed
 library installation and enabling board details and examples.
 
-- [ ] Add `search_platforms` with bounded results containing exact platform identifiers and available versions from configured package indexes.
-- [ ] Add `install_platform` with explicit sketch, profile where applicable, indexed platform identifier, and exact version. Initially use configured indexes only; do not accept arbitrary URLs, paths, or CLI options.
-- [ ] Respect selected profile declarations and pinned versions; distinguish shared platform installations from isolated profile caches and leave profile declarations and board selections unchanged.
-- [ ] Reuse core discovery/installation services with assistant validation, progress, cancellation, and operation coordination. Report already-installed versions, failures, and observed partial changes; refresh board/core caches and manager inventory.
-- [ ] Run automated tests for bounded search, unavailable versions, missing indexes, repeat installation, profile conflicts, download failures, cancellation, concurrency, and cache refresh.
-- [ ] Add platform search and installation prompts to `AI_PROMPTS.md` with exact identifier/version substitutions, prerequisites, shared installation scope, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
-- [ ] Verify both tools in an AI client, including repeat installation and a profile conflict; check Board Manager refresh and board details/examples after installation.
-- [ ] Commit this step.
+- [x] Add `search_platforms` with bounded results containing exact platform identifiers and available versions from configured package indexes.
+- [x] Add `install_platform` with explicit sketch, profile where applicable, indexed platform identifier, and exact version. Initially use configured indexes only; do not accept arbitrary URLs, paths, or CLI options.
+- [x] Respect selected profile declarations and pinned versions; distinguish shared platform installations from isolated profile caches and leave profile declarations and board selections unchanged.
+- [x] Reuse core discovery/installation services with assistant validation, progress, cancellation, and operation coordination. Report already-installed versions, failures, and observed partial changes; refresh board/core caches and manager inventory.
+- [x] Run automated tests for bounded search, unavailable versions, missing indexes, repeat installation, profile conflicts, download failures, cancellation, concurrency, and cache refresh (648 AI tests passed, including 97 CLI integration tests).
+- [x] Add platform search and installation prompts to `AI_PROMPTS.md` with exact identifier/version substitutions, prerequisites, shared installation scope, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
+- [ ] Verify both tools in an AI client with the prompts in `AI_PROMPTS.md`, including search before choosing a board, installation, repeat installation, and a profile conflict. Check Boards Manager refresh and request board details and examples after selecting a board from the installed platform.
+- [x] Commit the implementation.
 
 Suggested commit: `Add MCP board-platform discovery and installation`
 

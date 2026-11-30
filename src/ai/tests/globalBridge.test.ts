@@ -149,7 +149,7 @@ test('global packaged bridge lists and routes changing connected sketches withou
     const f = await fixture(t);
     const tools = await f.request('tools/list');
     assert.deepEqual(tools.result.tools.map((tool: any) => tool.name).sort(),
-        ['capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_project_context', 'install_library', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch']);
+        ['capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_project_context', 'install_library', 'install_platform', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch']);
     assertSketches(await f.list(), []);
     assertSketches(await f.request('tools/call', { name: 'list_connected_sketches' }), []);
 
@@ -170,6 +170,13 @@ test('global packaged bridge lists and routes changing connected sketches withou
     const installed = (await f.call(f.beta, 'install_library', installInput)).result.structuredContent;
     assert.equal(installed.session, 'beta-window');
     assert.deepEqual(installed.input, { sketchPath: f.beta, ...installInput });
+    const platformSearch = (await f.call(f.beta, 'search_platforms', { query: '  esp32  ', limit: 5 })).result.structuredContent;
+    assert.equal(platformSearch.session, 'beta-window');
+    assert.deepEqual(platformSearch.input, { sketchPath: f.beta, query: 'esp32', limit: 5 });
+    const platformInput = { platform: 'esp32:esp32', version: '3.3.12', profile: 'release' };
+    const platform = (await f.call(f.beta, 'install_platform', platformInput)).result.structuredContent;
+    assert.equal(platform.session, 'beta-window');
+    assert.deepEqual(platform.input, { sketchPath: f.beta, ...platformInput });
     const captureInput = { port: 'COM5', baudRate: 115200, durationMs: 10000, maxOutputBytes: 8192 };
     const captured = (await f.call(f.beta, 'capture_serial_output', captureInput)).result.structuredContent;
     assert.equal(captured.session, 'beta-window');
@@ -196,7 +203,7 @@ test('global packaged bridge lists and routes changing connected sketches withou
     assert.equal(selectedProfile.session, 'beta-window');
     assert.deepEqual(selectedProfile.input, { sketchPath: f.beta, profile: 'copy' });
     assert.deepEqual(alpha.calls, ['get_project_context', 'get_board_details']);
-    assert.deepEqual(beta.calls, ['list_ports', 'list_dependencies', 'search_libraries', 'list_examples', 'decode_esp32_backtrace', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile']);
+    assert.deepEqual(beta.calls, ['list_ports', 'list_dependencies', 'search_libraries', 'list_examples', 'decode_esp32_backtrace', 'install_library', 'search_platforms', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile']);
 
     // Simulate one window switching folders while a second window stays connected.
     await alpha.server.dispose();

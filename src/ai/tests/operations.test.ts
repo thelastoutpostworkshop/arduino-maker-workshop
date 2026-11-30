@@ -33,6 +33,7 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         compile: async () => { compiles++; return result(); },
         decode: async () => { throw new Error('Unexpected decoder invocation.'); },
         install: async () => { throw new Error('Unexpected library installation.'); },
+        installPlatform: async () => { throw new Error('Unexpected platform installation.'); },
         capture: async () => { throw new Error('Unexpected serial capture.'); },
         resetCapture: async () => { throw new Error('Unexpected reset and capture.'); },
         startMonitor: async () => { throw new Error('Unexpected monitor start.'); },

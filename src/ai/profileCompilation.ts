@@ -1,6 +1,6 @@
 import { isAlias, parseDocument, visit } from 'yaml';
 import { AiBridgeError, type ProjectInspection } from './contracts';
-import { LIBRARY_INSTALL_VERSION_PATTERN } from './toolInputs';
+import { INDEXED_VERSION_PATTERN } from './toolInputs';
 
 export const MAX_PROFILE_COMPILE_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const MAX_PROFILE_DUMP_BYTES = 256 * 1024;
@@ -21,7 +21,7 @@ export interface VerifiedProfilePlatformIndex {
 }
 
 type RecordValue = Record<string, unknown>;
-const VERSION = new RegExp(LIBRARY_INSTALL_VERSION_PATTERN);
+const VERSION = new RegExp(INDEXED_VERSION_PATTERN);
 const PLATFORM_ID = /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$/;
 const LIBRARY_NAME = /^[A-Za-z0-9][A-Za-z0-9 _.-]*$/;
 const MAX_DEPENDENCIES = 256;

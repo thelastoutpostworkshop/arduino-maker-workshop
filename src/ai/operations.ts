@@ -9,6 +9,8 @@ import { unavailableCompileOutput } from './compileOutput';
 import { unavailableCompileDependencies } from './compileDependencies';
 import type { BacktraceDecodeResult } from './backtrace';
 import type { LibraryInstallationResult } from './libraryInstallation';
+import { buildPlatformSearch } from './platformDiscovery';
+import type { PlatformInstallationResult } from './platformInstallation';
 import type { SerialCaptureResult } from './serialCapture';
 import type { ResetSerialCaptureResult } from './resetSerialCapture';
 
@@ -24,6 +26,8 @@ export interface AiOperationDependencies {
     decode(target: ProjectInspection, log: string, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<BacktraceDecodeResult>;
     install(target: ProjectInspection, library: string, version: string, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<LibraryInstallationResult>;
+    installPlatform(target: ProjectInspection, platform: string, version: string, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<PlatformInstallationResult>;
     capture(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult>;
     resetCapture(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
@@ -311,33 +315,36 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                 return redacted;
             } finally { discoveryPending = false; }
         }
-        if (name === 'install_library') {
+        if (name === 'install_library' || name === 'install_platform') {
             if (compilePending || discoveryPending) {
                 throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
             }
             discoveryPending = true;
             try {
+                const packageType = name === 'install_library' ? 'library' : 'board platform';
                 const revision = dependencies.revision();
                 const toolchain = JSON.stringify(dependencies.cliInfo());
                 const assertCurrent = () => {
                     assertAvailable();
                     if (!dependencies.isReady()) {
-                        throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is no longer ready. Resolve its setup before installing a library.');
+                        throw new AiBridgeError('CLI_NOT_READY', `Arduino CLI is no longer ready. Resolve its setup before installing a ${packageType}.`);
                     }
                     if (dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
-                        throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch documents before installing a library.');
+                        throw new AiBridgeError('UNSAVED_DOCUMENTS', `Save the sketch documents before installing a ${packageType}.`);
                     }
                     const currentPath = dependencies.activeSketchPath();
                     let current: ProjectInspection | undefined;
                     try { current = currentPath ? dependencies.inspect(inspectionInput, currentPath) : undefined; } catch { /* Changed or removed inputs are stale. */ }
                     if (currentPath !== activePath || !current || current.fingerprint !== target.fingerprint ||
                         dependencies.revision() !== revision || JSON.stringify(dependencies.cliInfo()) !== toolchain) {
-                        throw new AiBridgeError('STALE_INPUT', 'The sketch, profile or toolchain changed during library installation. Request fresh context before another operation.');
+                        throw new AiBridgeError('STALE_INPUT', `The sketch, profile or toolchain changed during ${packageType} installation. Request fresh context before another operation.`);
                     }
                 };
-                progress({ message: 'Checking the requested library and installation scope...' });
+                progress({ message: `Checking the requested ${packageType} and installation scope...` });
                 assertCurrent();
-                const result = await dependencies.install(target, input.library!, input.version!, signal, progress, assertCurrent);
+                const result = name === 'install_library'
+                    ? await dependencies.install(target, input.library!, input.version!, signal, progress, assertCurrent)
+                    : await dependencies.installPlatform(target, input.platform!, input.version!, signal, progress, assertCurrent);
                 // Installation is not transactional. Preserve any observed changes even
                 // if context changes immediately after the service returns its result.
                 if (result.status === 'success') {
@@ -411,7 +418,9 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                         ? { kind: 'boardDetails', sketchPath: target.sketchPath, fqbn: target.fqbn!.split(':').slice(0, 3).join(':') }
                         : name === 'search_libraries'
                             ? { kind: 'librarySearch', sketchPath: target.sketchPath, query: input.query! }
-                            : { kind: 'examples', sketchPath: target.sketchPath, ...(needsBoard ? { fqbn: target.fqbn } : {}) };
+                            : name === 'search_platforms'
+                                ? { kind: 'platformSearch', sketchPath: target.sketchPath, query: input.query! }
+                                : { kind: 'examples', sketchPath: target.sketchPath, ...(needsBoard ? { fqbn: target.fqbn } : {}) };
                     const raw = await dependencies.query(query, signal);
                     assertAvailable();
                     const currentPath = dependencies.activeSketchPath();
@@ -424,7 +433,8 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                     }
                     discovered = name === 'get_board_details' ? buildBoardDetails(target, raw)
                         : name === 'search_libraries' ? buildLibrarySearch(target, input.query!, input.limit ?? 20, raw)
-                            : buildExamples(target, { source, library: input.library, limit: input.limit ?? 50 }, raw);
+                            : name === 'search_platforms' ? buildPlatformSearch(target, input.query!, input.limit ?? 20, raw)
+                                : buildExamples(target, { source, library: input.library, limit: input.limit ?? 50 }, raw);
                 }
                 assertAvailable();
                 return redactForAssistant(discovered, sensitiveValues);

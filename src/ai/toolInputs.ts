@@ -6,6 +6,8 @@ export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'get_board_details', 'search_libraries', 'list_examples', 'compile_sketch',
     'decode_esp32_backtrace',
     'install_library',
+    'search_platforms',
+    'install_platform',
     'capture_serial_output',
     'reset_and_capture_serial',
     'start_serial_monitor',
@@ -91,17 +93,29 @@ export function validateSerialCapture(port: unknown, baudRate: unknown, duration
 
 export const MAX_BACKTRACE_LOG_BYTES = 8192;
 export const LIBRARY_INSTALL_NAME_PATTERN = '^ *[A-Za-z0-9][A-Za-z0-9 _.-]*$(?![\\s\\S])';
-export const LIBRARY_INSTALL_VERSION_PATTERN = '^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$(?![\\s\\S])';
+export const INDEXED_VERSION_PATTERN = '^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$(?![\\s\\S])';
+export const PLATFORM_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9_.-]*:[A-Za-z0-9][A-Za-z0-9_.-]*$(?![\\s\\S])';
+
+function isExactIndexedVersion(value: unknown): value is string {
+    return typeof value === 'string' && value.length <= 64 && new RegExp(INDEXED_VERSION_PATTERN).test(value);
+}
 
 /** Validate one exact index dependency before either transport or CLI execution. */
 export function validateLibraryInstall(library: unknown, version: unknown): { library: string; version: string } {
     if (typeof library !== 'string' || library.length > 256 ||
         !new RegExp(LIBRARY_INSTALL_NAME_PATTERN).test(library) ||
-        typeof version !== 'string' || version.length > 64 || version !== version.trim() ||
-        !new RegExp(LIBRARY_INSTALL_VERSION_PATTERN).test(version)) {
+        !isExactIndexedVersion(version)) {
         throw new AiBridgeError('INVALID_ARGUMENTS', 'An exact indexed library name and version are required.');
     }
     return { library: library.trim(), version };
+}
+
+export function validatePlatformInstall(platform: unknown, version: unknown): { platform: string; version: string } {
+    if (typeof platform !== 'string' || platform.length > 256 || !new RegExp(PLATFORM_ID_PATTERN).test(platform) ||
+        !isExactIndexedVersion(version)) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'An exact indexed platform identifier and version are required.');
+    }
+    return { platform, version };
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -131,24 +145,27 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     const allowed = serialCapture ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
         name === 'create_build_profile' ? ['sketchPath', 'name', 'profile'] :
         name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile'] :
+        name === 'search_platforms' ? ['sketchPath', 'query', 'limit'] :
         name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate'] :
         name === 'stop_serial_monitor' ? ['sketchPath', 'port'] :
         ['sketchPath', 'profile', ...(name === 'compile_sketch' ? ['clean'] :
         name === 'upload_sketch' ? ['port'] :
         name === 'install_library' ? ['library', 'version'] :
+        name === 'install_platform' ? ['platform', 'version'] :
         name === 'decode_esp32_backtrace' ? ['log'] :
         name === 'search_libraries' ? ['query', 'limit'] : name === 'list_examples' ? ['source', 'library', 'limit'] : [])];
     if (Object.keys(input).some(key => !allowed.includes(key)) ||
         (input.profile !== undefined && (typeof input.profile !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(input.profile))) ||
         (input.clean !== undefined && typeof input.clean !== 'boolean') ||
-        (name === 'search_libraries' && !validText(input.query)) ||
+        ((name === 'search_libraries' || name === 'search_platforms') && !validText(input.query)) ||
         (name === 'decode_esp32_backtrace' && !validBacktraceLog(input.log)) ||
         (input.library !== undefined && !validText(input.library)) ||
         (input.limit !== undefined && (typeof input.limit !== 'number' || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100)) ||
         (input.source !== undefined && !['board', 'libraries', 'all'].includes(input.source as string))) {
         throw new AiBridgeError('INVALID_ARGUMENTS', 'The operation arguments are invalid.');
     }
-    const installation = name === 'install_library' ? validateLibraryInstall(input.library, input.version) : {};
+    const installation = name === 'install_library' ? validateLibraryInstall(input.library, input.version) :
+        name === 'install_platform' ? validatePlatformInstall(input.platform, input.version) : {};
     const capture = serialCapture ? validateSerialCapture(input.port, input.baudRate, input.durationMs, input.maxOutputBytes) : {};
     const upload = name === 'upload_sketch' ? validateUploadRequest(input.port) : {};
     const monitor = name === 'start_serial_monitor' ? validateSerialMonitorStart(input.port, input.baudRate) :

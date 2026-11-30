@@ -2,7 +2,7 @@ import { Readable, Writable } from 'node:stream';
 import { AiBridgeError, AiToolName } from './contracts';
 import { receiveLines, validateToolCall } from './ipcServer';
 import { AiSessionResolver } from './sessionDiscovery';
-import { BUILD_PROFILE_NAME_PATTERN, LIBRARY_INSTALL_NAME_PATTERN, LIBRARY_INSTALL_VERSION_PATTERN, MAX_BACKTRACE_LOG_BYTES,
+import { BUILD_PROFILE_NAME_PATTERN, INDEXED_VERSION_PATTERN, LIBRARY_INSTALL_NAME_PATTERN, MAX_BACKTRACE_LOG_BYTES, PLATFORM_ID_PATTERN,
     SERIAL_CAPTURE_PORT_PATTERN, SERIAL_CAPTURE_MIN_BAUD_RATE, SERIAL_CAPTURE_MAX_BAUD_RATE,
     SERIAL_CAPTURE_MIN_DURATION_MS, SERIAL_CAPTURE_MAX_DURATION_MS,
     SERIAL_CAPTURE_MIN_OUTPUT_BYTES, SERIAL_CAPTURE_MAX_OUTPUT_BYTES } from './toolInputs';
@@ -32,6 +32,8 @@ const descriptions: Record<AiToolName, string> = {
     list_ports: 'Discover connected Arduino ports without opening a serial monitor, uploading, resetting or changing the selected port.',
     get_board_details: 'Show the requested sketch/profile board, valid option values, defaults and current choices from its standard installed platform. Does not change board settings or install platforms. CLI initialization may download indexes and built-in tools.',
     search_libraries: 'Search the Arduino library index and return bounded results with available versions. May refresh the library index; does not install libraries or change profile declarations.',
+    search_platforms: 'Find board packages by name or platform identifier in the Arduino CLI configured package indexes. Returns exact identifiers, available versions and reported installed versions in a bounded result. Use the identifier and version from this result with install_platform. Does not require a selected board or install a platform.',
+    install_platform: 'Install one exact board platform version found by search_platforms into the Arduino CLI shared platform installation for the connected sketch. May install required tools or replace a version used by other sketches. If a profile is selected or requested, it must declare this platform and any version pin must match. Reports the installation outcome and observed changes, including after interruption when verifiable. Does not accept index URLs, paths, version ranges, or arbitrary CLI options. Does not change sketch.yaml, isolated profile caches, or Arduino Home selections.',
     list_examples: 'List example locations from the selected board platform and/or standard installed libraries. Supports an exact library-name filter. Does not read, open, copy or run examples, install dependencies, or inspect isolated profile caches. CLI initialization may download indexes and built-in tools.',
     compile_sketch: 'Compile the connected Arduino sketch automatically while AI integration is enabled in its trusted VS Code window. Returns bounded logs, errors/warnings/notes with source locations when recognized, flash/RAM usage, the known Arduino CLI version, and used libraries and board platforms with versions and installation paths when reported by this compilation. Successful builds generally require the user to enable Verbose Compile to report used dependencies. Returns new or changed artifact paths only for a successful current build. Reports unavailable or partial details. Runs board-package build tools and may download profile dependencies. Does not upload firmware or open a serial monitor.',
     upload_sketch: 'Upload the connected Arduino sketch to an explicit local serial port returned by list_ports, using the specified or selected profile. Requires a successful current AI compilation matching this sketch, target and toolchain, with unchanged verified build artifacts. Replaces firmware on the selected board and may reset it. Stops the VS Code Serial Monitor on that port and leaves it stopped. Returns progress, bounded logs, the upload outcome and build/artifact identity; success does not prove which firmware is currently running. Does not compile, change Home selections, use network/OTA ports or programmers, erase separately, burn bootloaders, accept arbitrary binaries/CLI arguments, or retry interrupted uploads automatically.',
@@ -51,6 +53,8 @@ const titles: Record<AiToolName, string> = {
     get_board_details: 'Inspect Arduino Board Options', search_libraries: 'Search Arduino Libraries', list_examples: 'List Arduino Examples',
     decode_esp32_backtrace: 'Decode ESP32 Crash Backtrace',
     install_library: 'Install Arduino Library',
+    search_platforms: 'Search Arduino Board Platforms',
+    install_platform: 'Install Arduino Board Platform',
     capture_serial_output: 'Capture Arduino Serial Output',
     reset_and_capture_serial: 'Restart ESP32 and Capture Startup Output',
     start_serial_monitor: 'Start VS Code Serial Monitor',
@@ -61,7 +65,7 @@ const titles: Record<AiToolName, string> = {
     select_build_profile: 'Select Arduino Build Profile',
 };
 
-const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'];
+const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'];
 
 /** The complete intentionally small MCP surface. No generic command execution is exposed. */
 export function getMcpTools(): unknown[] {
@@ -72,7 +76,7 @@ export function getMcpTools(): unknown[] {
             type: 'object',
             properties: {
                 sketchPath: { type: 'string', description: 'Absolute path of the sketch connected by the user in VS Code.', minLength: 1, maxLength: 32768 },
-                ...(!['capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'duplicate_build_profile'].includes(name) ? { profile: { type: 'string', description: 'Optional existing sketch.yaml profile name.', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' } } : {}),
+                ...(!['capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'duplicate_build_profile', 'search_platforms'].includes(name) ? { profile: { type: 'string', description: 'Optional existing sketch.yaml profile name.', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' } } : {}),
                 ...(name === 'select_build_profile' ? { profile: { type: 'string', description: 'Exact existing named profile to make active in Arduino Home. The default_profile selector and reserved object names are not accepted.', minLength: 1, maxLength: 64, pattern: BUILD_PROFILE_NAME_PATTERN } } : {}),
                 ...(['create_build_profile', 'duplicate_build_profile'].includes(name) ? {
                     name: { type: 'string', description: 'New destination profile name. Must not already exist or use default_profile or a reserved object name.', minLength: 1, maxLength: 64, pattern: BUILD_PROFILE_NAME_PATTERN },
@@ -99,16 +103,18 @@ export function getMcpTools(): unknown[] {
                     maxOutputBytes: { type: 'integer', description: 'Maximum captured UTF-8 output bytes. Reaching this limit stops capture.', minimum: SERIAL_CAPTURE_MIN_OUTPUT_BYTES, maximum: SERIAL_CAPTURE_MAX_OUTPUT_BYTES },
                 } : {}),
                 ...(name === 'compile_sketch' ? { clean: { type: 'boolean', description: 'Clean this sketch/profile build output before compiling.', default: false } } : {}),
-                ...(name === 'install_library' ? {
-                    library: { type: 'string', description: 'Exact Arduino library index name returned by search_libraries.', minLength: 1, maxLength: 256, pattern: LIBRARY_INSTALL_NAME_PATTERN },
-                    version: { type: 'string', description: 'Exact available indexed version, such as 1.2.3. Ranges and latest are not accepted.', minLength: 1, maxLength: 64, pattern: LIBRARY_INSTALL_VERSION_PATTERN },
+                ...(name === 'install_library' || name === 'install_platform' ? {
+                    ...(name === 'install_library'
+                        ? { library: { type: 'string', description: 'Exact Arduino library index name returned by search_libraries.', minLength: 1, maxLength: 256, pattern: LIBRARY_INSTALL_NAME_PATTERN } }
+                        : { platform: { type: 'string', description: 'Exact platform identifier returned by search_platforms, such as arduino:avr.', minLength: 1, maxLength: 256, pattern: PLATFORM_ID_PATTERN } }),
+                    version: { type: 'string', description: 'Exact available indexed version, such as 1.2.3. Ranges and latest are not accepted.', minLength: 1, maxLength: 64, pattern: INDEXED_VERSION_PATTERN },
                 } : {}),
                 ...(name === 'decode_esp32_backtrace' ? {
                     log: { type: 'string', description: 'Pasted ESP32 crash log from firmware matching the selected build. Maximum 8192 UTF-8 bytes. Include the backtrace or exception program-counter lines.', minLength: 1, maxLength: MAX_BACKTRACE_LOG_BYTES },
                 } : {}),
-                ...(name === 'search_libraries' ? {
-                    query: { type: 'string', description: 'Library name or search terms for the Arduino index.', minLength: 1, maxLength: 256 },
-                    limit: { type: 'integer', description: 'Maximum libraries to return.', minimum: 1, maximum: 100, default: 20 },
+                ...(name === 'search_libraries' || name === 'search_platforms' ? {
+                    query: { type: 'string', description: name === 'search_libraries' ? 'Library name or search terms for the Arduino index.' : 'Platform identifier or name to find in the configured Arduino package indexes.', minLength: 1, maxLength: 256 },
+                    limit: { type: 'integer', description: 'Maximum search results to return.', minimum: 1, maximum: 100, default: 20 },
                 } : {}),
                 ...(name === 'list_examples' ? {
                     source: { type: 'string', description: 'Board platform examples, installed library examples, or both. Board/all require a selected board or valid profile.', enum: ['board', 'libraries', 'all'], default: 'all' },
@@ -116,7 +122,7 @@ export function getMcpTools(): unknown[] {
                     limit: { type: 'integer', description: 'Maximum examples to return.', minimum: 1, maximum: 100, default: 50 },
                 } : {})
             },
-            required: name === 'search_libraries' ? ['sketchPath', 'query']
+            required: name === 'search_libraries' || name === 'search_platforms' ? ['sketchPath', 'query']
                 : name === 'create_build_profile' ? ['sketchPath', 'name']
                 : name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile']
                 : name === 'select_build_profile' ? ['sketchPath', 'profile']
@@ -125,6 +131,7 @@ export function getMcpTools(): unknown[] {
                 : name === 'stop_serial_monitor' ? ['sketchPath', 'port']
                 : ['capture_serial_output', 'reset_and_capture_serial'].includes(name) ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']
                 : name === 'install_library' ? ['sketchPath', 'library', 'version']
+                : name === 'install_platform' ? ['sketchPath', 'platform', 'version']
                 : name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath'],
             additionalProperties: false
         },
@@ -132,7 +139,7 @@ export function getMcpTools(): unknown[] {
             title: titles[name],
             // Inventory queries may initialize CLI indexes and built-in tools.
             readOnlyHint: !initializingTools.includes(name) && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(name),
-            destructiveHint: ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(name),
+            destructiveHint: ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(name),
             idempotentHint: !initializingTools.includes(name) && name !== 'duplicate_build_profile',
             openWorldHint: initializingTools.includes(name)
         }

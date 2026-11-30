@@ -183,6 +183,22 @@ export async function activate(context: ExtensionContext) {
 					VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_BOARD_EXAMPLES, errorMessage: '', payload: 'null' });
 				}
 			}),
+		installPlatform: (target, platform, version, signal, progress, assertCurrent) => arduinoCLI.installPlatformForAssistant(
+			target, platform, version, signal, progress, assertCurrent, (inventory) => {
+				if (!inventory) {
+					VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_BOARD_EXAMPLES, errorMessage: '', payload: 'null' });
+				}
+				const updates = [
+					[ARDUINO_MESSAGES.CLI_CORE_SEARCH, inventory?.platforms],
+					[ARDUINO_MESSAGES.CLI_BOARD_SEARCH, inventory?.boards],
+					[ARDUINO_MESSAGES.CLI_UPDATE_INDEX, inventory?.outdated],
+				] as const;
+				for (const [command, payload] of updates) {
+					if (!inventory || payload !== undefined) {
+						VueWebviewPanel.sendMessage({ command, errorMessage: '', payload: JSON.stringify(payload ?? null) });
+					}
+				}
+			}),
 		invalidateBuild: invalidateAssistantBuild,
 	});
 	const aiConnection = registerAiConnection(context, {

@@ -192,6 +192,7 @@ export interface AiToolInput extends InspectionInput {
     limit?: number;
     source?: ExampleSource;
     library?: string;
+    platform?: string;
     version?: string;
     log?: string;
     port?: string;
@@ -204,6 +205,7 @@ export interface AiToolInput extends InspectionInput {
 export type AiDiscoveryQuery =
     | { kind: 'boardDetails'; sketchPath: string; fqbn: string }
     | { kind: 'librarySearch'; sketchPath: string; query: string }
+    | { kind: 'platformSearch'; sketchPath: string; query: string }
     | { kind: 'examples'; sketchPath: string; fqbn?: string };
 
 export type OperationStatus = 'success' | 'failed' | 'canceled' | 'busy' | 'invalid';
@@ -233,6 +235,7 @@ export interface OperationProgress {
 
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'decode_esp32_backtrace' | 'install_library' |
+    'search_platforms' | 'install_platform' |
     'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch' |
     'create_build_profile' | 'duplicate_build_profile' | 'select_build_profile';
 

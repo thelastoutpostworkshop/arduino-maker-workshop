@@ -148,13 +148,14 @@ export class CLIArguments {
         ];
         return updateCoreCommand;
     }
-    public getInstallCoreVersionArguments(version: string): string[] {
+    public getInstallCoreVersionArguments(platformRelease: string): string[] {
         const installCoreVersionCommand = [
             `${coreCommandArduino}`,
             `${installOption}`,
             `--run-post-install`,
             `--run-pre-uninstall`,
-            `${version}`
+            '--',
+            platformRelease
         ];
         return installCoreVersionCommand;
     }

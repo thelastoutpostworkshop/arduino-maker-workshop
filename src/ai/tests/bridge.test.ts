@@ -201,32 +201,33 @@ test('MCP negotiates supported versions and offers discovery plus eighteen expli
                 bridge.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
                 const listed = await bridge.waitFor(message => message.id === 1);
                 assert.deepEqual(listed.result.tools.map((tool: Record<string, unknown>) => tool.name).sort(), [
-                    'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_project_context', 'install_library', 'list_boards',
-                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
+                    'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_project_context', 'install_library', 'install_platform', 'list_boards',
+                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
                 ]);
                 for (const tool of listed.result.tools) {
                     assert.deepEqual(tool.inputSchema.required, tool.name === 'list_connected_sketches' ? undefined
-                        : tool.name === 'search_libraries' ? ['sketchPath', 'query']
+                        : ['search_libraries', 'search_platforms'].includes(tool.name) ? ['sketchPath', 'query']
                         : tool.name === 'create_build_profile' ? ['sketchPath', 'name']
                         : tool.name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile']
                         : tool.name === 'select_build_profile' ? ['sketchPath', 'profile']
                         : tool.name === 'install_library' ? ['sketchPath', 'library', 'version']
+                        : tool.name === 'install_platform' ? ['sketchPath', 'platform', 'version']
                         : tool.name === 'upload_sketch' ? ['sketchPath', 'port']
                         : tool.name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate']
                         : tool.name === 'stop_serial_monitor' ? ['sketchPath', 'port']
                         : ['capture_serial_output', 'reset_and_capture_serial'].includes(tool.name) ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']
                         : tool.name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath']);
                     assert.equal(tool.inputSchema.additionalProperties, false);
-                    const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'list_examples', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'].includes(tool.name);
+                    const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'].includes(tool.name);
                     assert.equal(tool.annotations.readOnlyHint, !initializesCli && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal(tool.annotations.idempotentHint, !initializesCli && tool.name !== 'duplicate_build_profile');
                     assert.equal(tool.annotations.openWorldHint, initializesCli);
-                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
+                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal('clean' in tool.inputSchema.properties, tool.name === 'compile_sketch');
                 }
             } finally { await bridge.dispose(); }
         }
-        assert.equal(getMcpTools().length, 19);
+        assert.equal(getMcpTools().length, 21);
     } finally { await context.dispose(); }
 });
 
@@ -598,6 +599,44 @@ test('MCP exposes only an exact indexed library and version for shared-library i
     assert.match(tool.description, /shared user libraries/);
     assert.match(tool.description, /version must match any pin/);
     assert.match(tool.description, /Does not edit sketch.yaml or populate isolated profile caches/);
+});
+
+test('MCP bounds platform searches and requires an exact indexed platform version for installation', async () => {
+    const tools = getMcpTools() as Record<string, any>[];
+    const search = tools.find(tool => tool.name === 'search_platforms')!;
+    const install = tools.find(tool => tool.name === 'install_platform')!;
+    assert.deepEqual(Object.keys(search.inputSchema.properties).sort(), ['limit', 'query', 'sketchPath']);
+    assert.equal(search.inputSchema.properties.limit.maximum, 100);
+    assert.deepEqual(Object.keys(install.inputSchema.properties).sort(), ['platform', 'profile', 'sketchPath', 'version']);
+    assert.equal(install.annotations.destructiveHint, true);
+
+    let calls = 0;
+    const context = await fixture(async () => { calls++; return {}; });
+    const bridge = await harness(context.sessionDirectory);
+    const client = await AiIpcClient.connect(context.server.sessionFile);
+    try {
+        await bridge.initialize();
+        const searchInput = { sketchPath: context.sketchPath, query: 'esp32' };
+        const installInput = { sketchPath: context.sketchPath, platform: 'esp32:esp32', version: '3.3.12' };
+        const cases: { name: AiToolName; args: Record<string, unknown> }[] = [
+            ...[{ query: undefined }, { query: ' ' }, { query: 'x'.repeat(257) }, { query: 'esp32\n' }, { limit: 101 }, { profile: 'release' }]
+                .map(input => ({ name: 'search_platforms' as const, args: { ...searchInput, ...input } })),
+            ...['esp32', 'esp32:esp32:esp32s3', 'esp32:esp32@3.3.12', '../esp32:esp32', 'https://example.com/platform', '--config-file', 'esp32:esp32\n']
+                .map(platform => ({ name: 'install_platform' as const, args: { ...installInput, platform } })),
+            ...[undefined, 'latest', '^3.3.12', '3.3', '3.3.12\n', '3.3.12@other']
+                .map(version => ({ name: 'install_platform' as const, args: { ...installInput, version } })),
+            ...[{ url: 'https://example.com/index.json' }, { args: ['--additional-urls'] }, { profile: '../profile' }]
+                .map(input => ({ name: 'install_platform' as const, args: { ...installInput, ...input } })),
+        ];
+        for (const [index, { name, args }] of cases.entries()) {
+            const id = index + 1;
+            bridge.send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+            assert.equal((await bridge.waitFor(message => message.id === id)).error?.code, -32602, JSON.stringify(args));
+            await assert.rejects(client.call(name, args as unknown as Parameters<AiIpcClient['call']>[1],
+                new AbortController().signal, () => {}), { code: 'INVALID_ARGUMENTS' });
+        }
+        assert.equal(calls, 0);
+    } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
 });
 
 test('MCP and authenticated IPC reject malformed or injectable library installation inputs', async () => {

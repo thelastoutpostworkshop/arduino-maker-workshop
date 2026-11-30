@@ -28,7 +28,8 @@ the normal installation does not by itself mean a profile cannot compile.
 
 Replace `[board model]` with the model printed on your board or its product name.
 Board-option details require a selected board or profile and an installed board
-platform; install missing platforms through Board Manager first.
+platform. Use the platform installation prompt below or install it through
+Boards Manager.
 
 > My current sketch is for [board model]. Show the available boards and connected
 > ports, then inspect my sketch's selected board options and their valid values.
@@ -38,6 +39,39 @@ platform; install missing platforms through Board Manager first.
 current options and defaults. The assistant can highlight a configuration mismatch
 or ambiguity; it does not change your selections or prove which physical board is
 attached. Use the exact detected port address for upload or serial capture below.
+
+## Set up the board platform my project needs
+
+Replace `[platform name or ID]` with the vendor's platform name or the exact ID
+shown in your project's dependencies. If the vendor uses its own package index,
+add it in **Boards Manager** under **Additional Boards URLs** first.
+
+> For my current sketch, find the Arduino board platform matching [platform name
+> or ID]. Show the exact platform IDs and available versions, and tell me which
+> version my selected build profile requires if it pins one. Let me choose the
+> platform and version before installing anything.
+
+The assistant lists matching platforms from the configured package indexes, with
+IDs in `package:architecture` form, available versions, and the installed version
+when known. It can compare those versions with your profile's declared requirements.
+
+Save your sketch and wait for other Arduino operations to finish. Replace
+`[platform ID]` and `[version]` with a matching ID and exact version from the
+search. If a profile is selected, use a platform it declares and match any pin.
+To check a different existing profile, add "using the [profile name] profile"
+and replace `[profile name]` with its exact name.
+
+> Install [platform ID] version [version] for my current sketch. Check the
+> profile's requirements first. Tell me whether the requested version is now
+> installed, whether it was already present, or what prevented installation.
+> Keep my current board and profile selections.
+
+Follow live progress in Arduino CLI Output. The installed platform is shared
+with other sketches using the same Arduino CLI configuration. Check **Boards
+Manager** for the installed version, then use the board settings or examples
+prompts with the relevant board or profile selected. If installation fails or
+you cancel it, the assistant reports any package changes it can verify. See
+[board-platform search and installation](AI_ASSISTANTS.md#board-platform-search-and-installation).
 
 ## Find a library for a feature I want to add
 
