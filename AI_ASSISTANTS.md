@@ -328,8 +328,8 @@ your selected port or profile. Interrupted capture is never restarted automatica
 ### Watch live output in VS Code
 
 `start_serial_monitor` opens and focuses Microsoft's Serial Monitor extension in
-VS Code, then starts monitoring. Install and enable that extension first; the
-tool does not install it.
+VS Code, then starts monitoring. VS Code installs Serial Monitor alongside
+Arduino Maker Workshop. Keep the extension enabled to use the tool.
 Specify a detected local serial port and the firmware's baud rate, from 300 to
 2,000,000. The monitor uses 8-N-1 and no line ending for manual input. These tools
 send no serial data. No board selection, build, or profile is required, and your

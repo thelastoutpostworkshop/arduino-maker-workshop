@@ -7,6 +7,9 @@ The ultimate tool for makers to bring Arduino projects to life in Visual Studio 
 
 ## Supported platforms
 
+VS Code installs Microsoft's Serial Monitor alongside Arduino Maker Workshop.
+Keep it enabled to use the visible Serial Monitor.
+
 The following platforms are fully supported:
 
 * Windows x64,

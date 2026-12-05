@@ -267,6 +267,9 @@
   "extensionDependencies": [
     "ms-vscode.cpptools"
   ],
+  "extensionPack": [
+    "ms-vscode.vscode-serial-monitor"
+  ],
   "scripts": {
     "vscode:prepublish": "npm run compile && npm run build:vue",
     "compile": "vite build && npm run build:ai",

@@ -321,8 +321,9 @@ receiving the collected text. See [serial capture limits](AI_ASSISTANTS.md#seria
 
 ## Watch my board's live output in VS Code
 
-Install and enable Microsoft's Serial Monitor extension in VS Code. Replace
-`[port]` with the exact detected local serial port and `115200` with your
+Keep Microsoft's Serial Monitor extension enabled. VS Code installs it alongside
+Arduino Maker Workshop. Replace `[port]` with the exact detected local serial port
+and `115200` with your
 firmware's baud rate. Wait for other Arduino operations to finish. This works
 with supported local serial ports and does not require an ESP32 or selected profile.
 
