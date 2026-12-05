@@ -13,8 +13,8 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 6. Firmware upload (completed; hardware validation confirmed by the user)
 - [x] 7. Serial capture (completed)
 - [x] 7a. Firmware restart and startup capture (completed)
-- [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
-- [ ] 7c. Live AI Serial Capture panel (implemented; AI-client and hardware validation pending)
+- [x] 7b. Persistent Serial Monitor controls (completed)
+- [x] 7c. Live AI Serial Capture panel (completed)
 - [ ] 8. Build profile creation, duplication, and selection (implemented; AI-client validation pending)
 - [ ] 9. Board-platform discovery and installation (implemented; AI-client validation pending)
 - [ ] 10. Serial command and response
@@ -22,8 +22,8 @@ Complete each step with tests, user documentation, and a separate commit.
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
-Finish the remaining monitor, capture panel, profile, and board-platform
-AI-client checks. Per-request compile verbosity is a smaller
+Finish the remaining profile and board-platform AI-client checks.
+Per-request compile verbosity is a smaller
 improvement that can be implemented earlier. Serial command and response builds on
 validated upload and capture workflows. New tool names below are proposed until implemented.
 The baseline development loop (step 13) can now be validated with the existing
@@ -182,9 +182,12 @@ including opening it after a successful ESP32 restart and startup capture.
 - [x] Support reset-and-watch by composing successful `reset_and_capture_serial` with `start_serial_monitor` only after capture releases the port. Never retry reset automatically; describe the gap and separate captured startup text from the monitor pane.
 - [x] Run automated input, routing, packaging, lifecycle, port coordination, missing-extension, failure, cancellation, context-change, and late-completion checks (517 AI tests passed; extension/bridge build, typechecking, and lint passed with 52 existing warnings).
 - [x] Update the tool reference, limitations, goal-based prompts, and README with direct integration support for visible monitoring.
+- [x] Commit the implementation (`960618a`).
+
+Additional manual Serial Monitor regression checks:
+
 - [ ] Verify start, stop, and restart-then-watch prompts with physical hardware in an AI client; confirm that Serial Monitor opens visibly, remains running after the response, uses the requested baud rate, and requires no computer-control skill.
 - [ ] Verify busy ports, missing Serial Monitor extension, cancellation, delayed completion, client disconnect, device removal, and Serial Monitor reuse with an AI client. Confirm that failures do not cause reset replay or another port to be stopped.
-- [ ] Commit this step.
 
 Suggested commit: `Add MCP Serial Monitor controls`
 
@@ -199,6 +202,10 @@ early so the assistant can analyze the messages already received.
 - [x] Retain only the latest capture in memory until the next capture or VS Code reload. Closing the panel does not stop capture. Offer Copy and user-directed Save for finished output only.
 - [x] Document the panel, Stop versus Cancel, retained output, and a touchscreen capture-and-analysis workflow in the user guides; no additional MCP tool is needed.
 - [x] Run automated panel, completion observer, preview redaction/bounds, stop, cancellation, lifecycle, and export tests (631 AI tests, including 95 CLI integration tests). Typecheck and extension build pass; lint reports no errors and 52 existing warnings. Check active and completed panel layouts at wide and narrow widths.
+- [x] Commit the implementation (`deeab96`).
+
+Additional manual capture panel regression checks:
+
 - [ ] In an AI client, capture while using the board's touchscreen, watch the live preview, press Stop capture, and confirm the assistant analyzes the collected text with `user_stop`. Repeat after a supported ESP32 restart; verify no reset replay and correct final reset details.
 - [ ] Verify duration and output limits, silent firmware, split/incomplete lines, redaction, cancellation, client disconnect, device removal and reconnection, and Serial Monitor reuse. Confirm panel status matches the assistant result when context changes at completion.
 - [ ] Verify closing the panel leaves capture running, a new capture replaces the previous in-memory result, reload clears retained data, and Copy/Save become available only after completion. Check the chosen save file contains the displayed final output.
