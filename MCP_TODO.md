@@ -5,14 +5,13 @@ Complete each step with tests, user documentation, and a separate commit.
 
 ## Progress
 
-- [ ] 9. Board-platform discovery and installation (implemented; AI-client validation pending)
 - [ ] 10. Serial command and response
 - [ ] 11. Read installed examples
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
-Board-platform AI-client validation is pending. Per-request compile verbosity can
-be implemented independently. New tool names below are proposed until implemented.
+Per-request compile verbosity can be implemented independently. New tool names
+below are proposed until implemented.
 The baseline development loop (step 13) can now be validated with the existing
 upload and capture tools.
 
@@ -27,22 +26,6 @@ upload and capture tools.
 - Update the tool list and limitations in [AI_ASSISTANTS.md](AI_ASSISTANTS.md) and the relevant [user prompts](AI_PROMPTS.md) whenever an MCP tool is added, changed, or removed.
 - Organize `AI_PROMPTS.md` around meaningful user goals, covering every available tool through natural workflows with copyable prompts and expected results. State any values to replace and prerequisites; keep future tools out of the user guides until implemented.
 - Use these prompts for manual checks in an AI client and keep regression-only variants in this roadmap. Track manual checks separately from automated tests and leave them pending until actually performed.
-
-## 9. Board-platform discovery and installation
-
-Let an assistant find and install missing board packages, complementing indexed
-library installation and enabling board details and examples.
-
-- [x] Add `search_platforms` with bounded results containing exact platform identifiers and available versions from configured package indexes.
-- [x] Add `install_platform` with explicit sketch, profile where applicable, indexed platform identifier, and exact version. Initially use configured indexes only; do not accept arbitrary URLs, paths, or CLI options.
-- [x] Respect selected profile declarations and pinned versions; distinguish shared platform installations from isolated profile caches and leave profile declarations and board selections unchanged.
-- [x] Reuse core discovery/installation services with assistant validation, progress, cancellation, and operation coordination. Report already-installed versions, failures, and observed partial changes; refresh board/core caches and manager inventory.
-- [x] Run automated tests for bounded search, unavailable versions, missing indexes, repeat installation, profile conflicts, download failures, cancellation, concurrency, and cache refresh (648 AI tests passed, including 97 CLI integration tests).
-- [x] Add platform search and installation prompts to `AI_PROMPTS.md` with exact identifier/version substitutions, prerequisites, shared installation scope, and expected results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
-- [ ] Verify both tools in an AI client with the prompts in `AI_PROMPTS.md`, including search before choosing a board, installation, repeat installation, and a profile conflict. Check Boards Manager refresh and request board details and examples after selecting a board from the installed platform.
-- [x] Commit the implementation.
-
-Suggested commit: `Add MCP board-platform discovery and installation`
 
 ## 10. Serial command and response
 
@@ -147,3 +130,7 @@ Suggested commit: `Validate iterative microcontroller development through MCP`
 - [ ] Verify direct selection and duplicate-then-select prompts in an AI client; confirm Home/status and subsequent unqualified requests use the new active profile while YAML defaults and profile contents stay unchanged. Verify repeated selection reports no change.
 - [ ] Verify selection rejection for unknown/reserved names, disabled profiles, unsaved or concurrently changed configuration, busy operations, and cancellation in an AI client; confirm the previous selection remains intact.
 - [ ] Verify duplicate-name, dirty/concurrent configuration, incomplete/local dependency, failed/canceled compile, and output-limit rejection in an AI client; confirm no destination is saved.
+
+### Board-platform search and installation
+
+- [ ] Verify `search_platforms` and `install_platform` in an AI client with the prompts in `AI_PROMPTS.md`, including search before choosing a board, installation, repeat installation, and a profile conflict. Check Boards Manager refresh and request board details and examples after selecting a board from the installed platform.
