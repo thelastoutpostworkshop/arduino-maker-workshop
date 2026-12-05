@@ -2,6 +2,15 @@
 
 All notable changes to the Arduino Maker Workshop extension will be documented in this file.
 
+## Version 1.2.0
+
+- Added an opt-in local MCP server for Codex, Claude Code, and GitHub Copilot in VS Code. Open **AI integration** to enable it for trusted local sketches.
+- Assistants can inspect sketches and dependencies, find boards, libraries, and examples, install exact indexed board-platform and library versions, and manage build profiles.
+- Compile with live output and structured diagnostics, upload firmware over a local serial port, capture logs in the AI Serial Capture panel, and start or stop VS Code's Serial Monitor.
+- Restart supported ESP32 boards to capture startup logs and decode ESP32 crash backtraces using the matching build.
+
+See the [AI assistant setup guide](AI_ASSISTANTS.md) and [copyable prompts](AI_PROMPTS.md).
+
 ## Version 1.1.12
 
 - Fixed Library and Board Examples labels on macOS and Linux, with concise relative paths and full paths on hover ([issue #66](https://github.com/thelastoutpostworkshop/arduino-maker-workshop/issues/66))
