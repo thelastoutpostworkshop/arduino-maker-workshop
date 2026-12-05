@@ -6,6 +6,11 @@ import { ARDUINO_ERRORS, ARDUINO_MESSAGES, ArduinoExtensionChannelName, PROFILES
 import { ArduinoCLI } from "./cli";
 import { SketchProfileManager } from "./sketchProfileManager";
 import { CliOutputView } from "./cliOutputView";
+import { AiSerialCaptureView } from './aiSerialCaptureView';
+import { registerAiConnection } from './ai/connection';
+import { createAiOperationHandler } from './ai/operations';
+import { AI_INPUT_GLOB, inspectProject, isAiSourceFile } from './ai/projectInspection';
+import { ProjectInspection, type ProfileSelectionResult } from './ai/contracts';
 
 const os = require('os');
 const path = require('path');
@@ -37,6 +42,7 @@ export const arduinoProject: ArduinoProject = new ArduinoProject();
 export const arduinoYaml: SketchProfileManager = new SketchProfileManager();
 export let arduinoCLI: ArduinoCLI;
 export let compileOutputView: CliOutputView;
+export let aiSerialCaptureView: AiSerialCaptureView;
 export let compileOutputProvider: Disposable;
 
 let debounceTimeout: NodeJS.Timeout | undefined; // To debounce changes to settings
@@ -98,6 +104,116 @@ async function ensureSerialMonitorAvailable(): Promise<void> {
 }
 
 export async function activate(context: ExtensionContext) {
+	let aiReady = false;
+	let aiRevision = 0;
+	let aiCompileOutput: string | undefined;
+	const activeSketchPath = () => workspace.workspaceFolders?.[0]?.uri.scheme === 'file'
+		? workspace.workspaceFolders[0].uri.fsPath : undefined;
+	const isWithin = (root: string, candidate: string) => {
+		const relative = path.relative(root, candidate);
+		return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
+	};
+	const affectsAiInput = (filePath: string) => {
+		const root = activeSketchPath();
+		if (!root || !isWithin(root, filePath) || (aiCompileOutput && isWithin(aiCompileOutput, filePath))) {
+			return false;
+		}
+		const relative = path.relative(root, filePath);
+		if (relative.split(path.sep).some((part: string) => part === '.git' || part === 'node_modules')) {
+			return false;
+		}
+		return isAiSourceFile(filePath) ||
+			relative === 'sketch.yaml' || relative === path.join('.vscode', 'arduino.json');
+	};
+	const invalidateAssistantBuild = (target: ProjectInspection) => {
+		arduinoCLI.invalidateAssistantBuild(target);
+	};
+	const aiHandler = createAiOperationHandler({
+		isTrusted: () => workspace.isTrusted,
+		activeSketchPath,
+		isReady: () => aiReady,
+		inspect: inspectProject,
+		cliInfo: () => ({ executable: arduinoCLI?.arduinoCLIPath ?? '', version: arduinoCLI?.getCLIStatus().VersionString ?? '' }),
+		hasUnsavedSketchDocuments: (root) => workspace.textDocuments.some((document) =>
+			document.isDirty && document.uri.scheme === 'file' && isWithin(root, document.uri.fsPath)),
+		revision: () => aiRevision,
+		compile: async (target, signal, progress) => {
+			aiCompileOutput = target.buildPath;
+			try { return await arduinoCLI.compileForAssistant(target, signal, progress); }
+			finally { aiCompileOutput = undefined; }
+		},
+		createProfile: async (target, request, signal, progress, assertCurrent) => {
+			aiCompileOutput = target.buildPath;
+			try {
+				const result = await arduinoCLI.createBuildProfileForAssistant(target, request, signal, progress, assertCurrent);
+				if (result.status === 'success') {
+					try { sendBuildProfiles(); } catch { result.notes.push('The profile was saved; reopen Arduino Home to refresh the profile list.'); }
+				}
+				return result;
+			} finally { aiCompileOutput = undefined; }
+		},
+		duplicateProfile: async (target, request, signal, progress, assertCurrent) => {
+			const result = await arduinoCLI.duplicateBuildProfileForAssistant(target, request, signal, progress, assertCurrent);
+			if (result.status === 'success') {
+				try { sendBuildProfiles(); } catch { result.notes.push('The profile was saved; reopen Arduino Home to refresh the profile list.'); }
+			}
+			return result;
+		},
+		selectProfile: async (target, request, signal, progress, assertCurrent) => {
+			const result = await arduinoCLI.selectBuildProfileForAssistant(target, request, signal, progress, assertCurrent);
+			refreshSelectedBuildProfile(result);
+			return result;
+		},
+		discover: (kind, signal) => arduinoCLI.discoverForAssistant(kind, signal),
+		query: (query, signal) => arduinoCLI.queryForAssistant(query, signal),
+		decode: (target, log, signal, progress) => arduinoCLI.decodeBacktraceForAssistant(target, log, signal, progress),
+		capture: (target, request, signal, progress, assertCurrent) => arduinoCLI.captureSerialForAssistant(target, request, signal, progress, assertCurrent),
+		resetCapture: (target, request, signal, progress, assertCurrent) => arduinoCLI.resetAndCaptureSerialForAssistant(target, request, signal, progress, assertCurrent),
+		captureCompleted: (original, result) => arduinoCLI.publishCaptureResultForAssistant(original, result),
+		startMonitor: (target, request, signal, progress, assertCurrent) => arduinoCLI.startSerialMonitorForAssistant(target, request, signal, progress, assertCurrent),
+		stopMonitor: (target, request, signal, progress, assertCurrent) => arduinoCLI.stopSerialMonitorForAssistant(target, request, signal, progress, assertCurrent),
+		upload: (target, request, signal, progress, assertCurrent) => arduinoCLI.uploadForAssistant(target, request, signal, progress, assertCurrent),
+		install: (target, library, version, signal, progress, assertCurrent) => arduinoCLI.installLibraryForAssistant(
+			target, library, version, signal, progress, assertCurrent, (inventory, outdated) => {
+				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_LIBRARY_INSTALLED, errorMessage: '', payload: JSON.stringify(inventory ?? null) });
+				if (outdated !== undefined) {
+					VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_UPDATE_INDEX, errorMessage: '', payload: JSON.stringify(outdated) });
+				}
+				if (inventory === undefined) {
+					VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_BOARD_EXAMPLES, errorMessage: '', payload: 'null' });
+				}
+			}),
+		installPlatform: (target, platform, version, signal, progress, assertCurrent) => arduinoCLI.installPlatformForAssistant(
+			target, platform, version, signal, progress, assertCurrent, (inventory) => {
+				if (!inventory) {
+					VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_BOARD_EXAMPLES, errorMessage: '', payload: 'null' });
+				}
+				const updates = [
+					[ARDUINO_MESSAGES.CLI_CORE_SEARCH, inventory?.platforms],
+					[ARDUINO_MESSAGES.CLI_BOARD_SEARCH, inventory?.boards],
+					[ARDUINO_MESSAGES.CLI_UPDATE_INDEX, inventory?.outdated],
+				] as const;
+				for (const [command, payload] of updates) {
+					if (!inventory || payload !== undefined) {
+						VueWebviewPanel.sendMessage({ command, errorMessage: '', payload: JSON.stringify(payload ?? null) });
+					}
+				}
+			}),
+		invalidateBuild: invalidateAssistantBuild,
+	});
+	const aiConnection = registerAiConnection(context, {
+		handler: aiHandler,
+		ready: () => aiReady,
+		activeSketchPath,
+		onStateChanged: (state) => VueWebviewPanel.sendMessage({
+			command: ARDUINO_MESSAGES.AI_GET_STATE, payload: state, errorMessage: '',
+		}),
+	});
+	context.subscriptions.push(aiConnection);
+	const aiInputWatcher = workspace.createFileSystemWatcher(AI_INPUT_GLOB);
+	const onAiInputChanged = (uri: Uri) => { if (affectsAiInput(uri.fsPath)) { aiRevision++; } };
+	context.subscriptions.push(aiInputWatcher, aiInputWatcher.onDidChange(onAiInputChanged), aiInputWatcher.onDidCreate(onAiInputChanged), aiInputWatcher.onDidDelete(onAiInputChanged));
+	context.subscriptions.push(workspace.onDidChangeTextDocument((event) => onAiInputChanged(event.document.uri)));
 	let resolveExtensionReady!: (ready: boolean) => void;
 	const extensionReady = new Promise<boolean>((resolve) => {
 		resolveExtensionReady = resolve;
@@ -122,6 +238,10 @@ export async function activate(context: ExtensionContext) {
 	compileOutputView = new CliOutputView(context);
 	compileOutputProvider = window.registerWebviewViewProvider(CliOutputView.viewType, compileOutputView);
 	context.subscriptions.push(compileOutputView, compileOutputProvider);
+	aiSerialCaptureView = new AiSerialCaptureView(context);
+	context.subscriptions.push(aiSerialCaptureView,
+		window.registerWebviewViewProvider(AiSerialCaptureView.viewType, aiSerialCaptureView),
+		commands.registerCommand('arduinoMakerWorkshop.showAiSerialCapture', () => aiSerialCaptureView.show()));
 
 	arduinoCLI = new ArduinoCLI(context);
 	if (await arduinoCLI.isCLIReady()) {
@@ -286,6 +406,8 @@ export async function activate(context: ExtensionContext) {
 			sourceWatcher.onDidDelete((uri) => invalidateBuild(uri.fsPath));
 			context.subscriptions.push(sourceWatcher);
 
+			aiReady = true;
+			await aiConnection.refresh();
 			resolveExtensionReady(true);
 		} else {
 			arduinoProject.setStatus(ARDUINO_ERRORS.CONFIG_FILE_PROBLEM);
@@ -553,6 +675,10 @@ export function compile(
 	clean: boolean = false,
 	createBuildProfile = false
 ): Promise<string> {
+	if (!arduinoProject.readConfiguration()) {
+		window.showErrorMessage('Arduino configuration is invalid. Repair .vscode/arduino.json before compiling.');
+		return Promise.resolve('');
+	}
 	if (!arduinoProject.isCompileReady()) {
 		window.showErrorMessage('Select a board first before compiling');
 		return Promise.resolve("");
@@ -586,7 +712,7 @@ function vsCommandUpload(): Disposable {
 	return commands.registerCommand('quickAccessView.upload', async () => {
 		switch (arduinoProject.isUploadReady()) {
 			case UPLOAD_READY_STATUS.READY:
-				arduinoCLI.upload();
+				await arduinoCLI.upload();
 				break;
 			case UPLOAD_READY_STATUS.NO_PORT:
 				window.showErrorMessage("No port is selected for upload");
@@ -594,7 +720,7 @@ function vsCommandUpload(): Disposable {
 			case UPLOAD_READY_STATUS.LAST_COMPILE_FAILED:
 				await compile();
 				if (arduinoProject.isUploadReady() == UPLOAD_READY_STATUS.READY) {
-					arduinoCLI.upload();
+					await arduinoCLI.upload();
 				}
 				break;
 			default:
@@ -604,27 +730,27 @@ function vsCommandUpload(): Disposable {
 	});
 }
 
+function refreshSelectedBuildProfile(result: ProfileSelectionResult): void {
+	if (result.status !== 'success') { return; }
+	try {
+		if (!arduinoProject.readConfiguration()
+			|| path.relative(arduinoProject.getarduinoConfigurationPath(), result.configurationPath) !== ''
+			|| arduinoProject.getCompileProfile() !== result.profileName) {
+			throw new Error('The saved profile selection could not be refreshed.');
+		}
+		VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.ARDUINO_PROJECT_INFO, errorMessage: '', payload: arduinoProject.getArduinoConfiguration() });
+		sendBuildProfiles();
+	} catch {
+		result.notes.push('The profile selection was saved; reopen Arduino Home to refresh its displayed selection.');
+	}
+}
+
 function updateProfileStatusBarText() {
 	const profiles = arduinoYaml.listProfiles() || [];
-	let profile = arduinoProject.getCompileProfile();
-
-	// If the current profile is missing or invalid, default to first in list
-	if (!profile || profiles.indexOf(profile) === -1) {
-		if (profiles.length > 0) {
-			profile = profiles[0];
-			arduinoProject.setCompileProfile(profile);
-
-			// Also notify the webview if needed
-			VueWebviewPanel.sendMessage({
-				command: ARDUINO_MESSAGES.SET_COMPILE_PROFILE,
-				errorMessage: '',
-				payload: profile,
-			});
-		} else {
-			profile = "<none>";
-		}
-	}
-
+	const selected = arduinoProject.getCompileProfile();
+	// A passive refresh must not persist a new selection when profiles are added,
+	// removed, or edited. Selection changes belong to the explicit Home/quick-pick actions.
+	const profile = selected && (selected === 'default_profile' || profiles.includes(selected)) ? selected : '<none>';
 	profileStatusBarItem.text = `$(symbol-array) ${profile}`;
 }
 function vsCommandProfile(): Disposable {
@@ -660,19 +786,31 @@ function vsCommandProfile(): Disposable {
 
 function vsCommandCompileClean(): Disposable {
 	return commands.registerCommand('compile.clean', async () => {
-		compile(true);
+		return compile(true);
 	});
 }
 function vsCommandCompile(clean: boolean = false): Disposable {
 	return commands.registerCommand('quickAccessView.compile', async () => {
-		compile(false);
+		return compile(false);
 	});
 }
 function vsCommandActivateBuildProfiles(): Disposable {
 	return commands.registerCommand(profileActivateCommandName, async () => {
-		arduinoYaml.setProfileStatus(PROFILES_STATUS.ACTIVE);
+		activateBuildProfiles();
 		window.showInformationMessage("Build Profiles activated");
 	});
+}
+export function activateBuildProfiles(): void {
+	arduinoYaml.setProfileStatus(PROFILES_STATUS.ACTIVE);
+	const profiles = arduinoYaml.listProfiles() || [];
+	const selected = arduinoProject.getCompileProfile();
+	// Explicit activation retains the manual workflow's initial selection. A
+	// passive file refresh or assistant profile save must never invoke this helper.
+	if (profiles.length && (!selected || (selected !== 'default_profile' && !profiles.includes(selected)))) {
+		arduinoProject.setCompileProfile(profiles[0]);
+		VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.SET_COMPILE_PROFILE, errorMessage: '', payload: profiles[0] });
+	}
+	updateStateCompileUpload();
 }
 function vsCommandDeactivateBuildProfiles(): Disposable {
 	return commands.registerCommand(profileDeactivateCommandName, async () => {

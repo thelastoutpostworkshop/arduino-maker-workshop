@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import { createRequire } from 'module';
 import * as path from 'path';
 import { Script } from 'vm';
-import type { CancellationToken, ExtensionContext } from 'vscode';
+import type { CancellationToken, ExtensionContext, WebviewView, WebviewViewResolveContext } from 'vscode';
 import { PROFILES_STATUS } from '../shared/messages';
 
 // Replace service boundaries while running the compiled production compile method.
@@ -88,11 +88,33 @@ function createFixture(options: {
         } },
     });
     const view = new CliOutputView({} as ExtensionContext);
-    Object.assign(view, { postMessage: (message: { command: string; payload?: unknown }) => messages.push(message) });
-    const viewState = view as unknown as {
-        bufferedHtml: string;
-        lastStatusPayload: { state: string; text: string } | undefined;
+    let receive = (_message: { command: string }) => {};
+    let output = '';
+    let status: { state: string; text: string } | undefined;
+    const webviewView = {
+        onDidDispose() {},
+        webview: {
+            onDidReceiveMessage(listener: typeof receive) { receive = listener; },
+            async postMessage(message: {
+                command: string;
+                payload?: { entries: { html: string }[] } | { state: string; text: string };
+            }) {
+                messages.push(message);
+                if (message.command === 'clear') {
+                    output = '';
+                    status = undefined;
+                } else if (message.command === 'append' && message.payload && 'entries' in message.payload) {
+                    output += message.payload.entries.map(entry => entry.html).join('\n');
+                } else if (message.command === 'status' && message.payload && 'state' in message.payload) {
+                    status = message.payload;
+                }
+                return true;
+            },
+        },
     };
+    view.resolveWebviewView(webviewView as unknown as WebviewView, {} as WebviewViewResolveContext, {} as CancellationToken);
+    receive({ command: 'ready' });
+    messages.length = 0;
     const extension: Record<string, unknown> = {
         compileOutputView: view,
         compileStatusBarItem: { text: 'idle' },
@@ -143,8 +165,8 @@ function createFixture(options: {
     return {
         cli, view, hookCalls, messages,
         cancelHook: () => progressTokens[0].cancel(),
-        get output() { return viewState.bufferedHtml; },
-        get status() { return viewState.lastStatusPayload; },
+        get output() { return output; },
+        get status() { return status; },
         get buildResult() { return buildResult; },
         get compilerCalls() { return compilerCalls; },
         get refreshCalls() { return refreshCalls; },

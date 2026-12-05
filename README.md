@@ -74,6 +74,37 @@ To build elsewhere, set an absolute path such as `"output": "E:/builds/MyProject
 
 ## Features
 
+### AI Assistant Bridge (Preview)
+
+Select **AI integration** (the robot icon) in the extension's navigation bar,
+enable the bridge, then choose **Set up Codex**, **Set up Claude Code**, or
+**Use with Copilot**. Codex and Claude Code
+setup saves a user configuration entry with paths generated for your computer;
+Copilot uses VS Code's automatic registration where supported. Other client
+settings are preserved. Restart the selected client if requested.
+Setup uses the runtime included with VS Code; no separate Node.js installation is needed.
+
+Enablement is off by default and remembered for this computer and VS Code profile.
+Once enabled, trusted local sketches become available automatically after reloads
+and restarts.
+Home shows a short status summary and a link to the AI integration page. Turn
+**Enable AI integration** off on that page to
+revoke access across windows in the same profile; saved client entries stay intact.
+
+Ask your assistant to inspect projects and board options, find examples, discover
+and install indexed board platforms and libraries, check dependencies, save compiled
+dependency versions as a new build profile or duplicate an existing profile,
+choose the active profile in Arduino Home, compile sketches, upload a matching
+build to a local serial port, capture serial output, open or stop VS Code's live
+Serial Monitor, or restart a supported ESP32 and analyze its startup messages. See the
+[AI assistant guide](AI_ASSISTANTS.md) for setup and limitations, and
+[AI prompts for your Arduino projects](AI_PROMPTS.md) for practical goals and copyable prompts.
+
+During ordinary or startup capture, **AI Serial Capture** shows a redacted live
+preview in VS Code. Press **Stop capture** after trying your board's controls to
+send the collected text to the assistant for analysis. Captures remain limited
+to 60 seconds and 64 KiB; finished output can be copied or saved to a file you choose.
+
 ### Profiles Manager (Reproducible build profiles)
 
 ![new sketch](.readme/profiles_manager.gif)

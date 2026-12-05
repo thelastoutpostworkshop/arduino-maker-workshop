@@ -1,10 +1,21 @@
 import { AnsiUp } from 'ansi_up';
 import * as vscode from 'vscode';
 
-interface PendingMessage {
+interface ViewMessage {
 	command: string;
 	payload?: any;
 }
+
+interface OutputEntry {
+	id: number;
+	html: string;
+	bytes: number;
+}
+
+const MAX_OUTPUT_BYTES = 256 * 1024;
+const MAX_OUTPUT_ENTRIES = 2000;
+const MAX_INPUT_BYTES = 128 * 1024;
+const OUTPUT_FLUSH_MS = 50;
 
 type StatusState = 'success' | 'failure' | 'canceled' | 'info' | '';
 
@@ -12,11 +23,16 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 	public static readonly viewType = 'arduinoMakerWorkshop.compileOutput';
 
 	private view: vscode.WebviewView | undefined;
-	private readonly ansi = new AnsiUp();
-	private pendingMessages: PendingMessage[] = [];
+	private ansi = new AnsiUp();
 	private isReady = false;
 	private currentTitle = 'Arduino CLI Output';
-	private bufferedHtml = '';
+	private outputEntries: OutputEntry[] = [];
+	private outputBytes = 0;
+	private nextEntryId = 1;
+	private lastSentEntryId = 0;
+	private historyTrimmed = false;
+	private unrenderedBytes = 0;
+	private flushTimer: ReturnType<typeof setTimeout> | undefined;
 	private lastCommandText = '';
 	private lastStatusPayload: { state: StatusState, text: string } | undefined;
 
@@ -29,8 +45,10 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 		_context: vscode.WebviewViewResolveContext,
 		_token: vscode.CancellationToken
 	): void {
+		this.cancelFlush();
 		this.view = webviewView;
 		this.isReady = false;
+		this.lastSentEntryId = 0;
 
 		webviewView.webview.options = {
 			enableScripts: true,
@@ -38,16 +56,21 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 		webviewView.webview.html = this.getHtml();
 
 		webviewView.onDidDispose(() => {
-			this.view = undefined;
-			this.isReady = false;
+			if (this.view === webviewView) {
+				this.cancelFlush();
+				this.view = undefined;
+				this.isReady = false;
+			}
 		});
 
 		webviewView.webview.onDidReceiveMessage((message) => {
+			if (this.view !== webviewView) {
+				return;
+			}
 			const command = message?.command;
 			if (command === 'ready') {
 				this.isReady = true;
-				this.flushPendingMessages();
-				this.setTitle(this.currentTitle);
+				this.restoreView();
 			} else if (command === 'requestClear') {
 				this.clear();
 			}
@@ -73,11 +96,63 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 		if (!chunk) {
 			return;
 		}
-		const normalized = chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-		const colorized = this.applyInlineHighlighting(normalized);
-		const html = this.ansi.ansi_to_html(colorized).replace(/\n/g, '<br/>');
-		this.bufferedHtml += html;
-		this.postMessage({ command: 'append', payload: html });
+		// Bound the work for a single oversized write before converting or splitting it.
+		let characterStart = Math.max(0, chunk.length - MAX_INPUT_BYTES);
+		if (characterStart > 0 && /[\uDC00-\uDFFF]/.test(chunk[characterStart])) {
+			characterStart++;
+		}
+		const input = Buffer.from(chunk.slice(characterStart), 'utf8');
+		let start = Math.max(0, input.length - MAX_INPUT_BYTES);
+		while (start < input.length && (input[start] & 0xc0) === 0x80) {
+			start++;
+		}
+		let lines = input.subarray(start).toString('utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+		if (lines.at(-1) === '') {
+			lines.pop();
+		}
+		if (characterStart > 0 || start > 0 || lines.length > MAX_OUTPUT_ENTRIES) {
+			this.outputEntries = [];
+			this.outputBytes = 0;
+			this.historyTrimmed = true;
+			this.ansi = new AnsiUp();
+			this.unrenderedBytes = 0;
+			lines = lines.slice(-MAX_OUTPUT_ENTRIES);
+		}
+		for (const line of lines) {
+			// Long lines become bounded visual rows; split text, never rendered HTML.
+			for (let offset = 0; offset < line.length || offset === 0;) {
+				let end = Math.min(line.length, offset + 1024);
+				if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) {
+					end--;
+				}
+				const text = line.slice(offset, end);
+				let html = this.ansi.ansi_to_html(this.applyInlineHighlighting(text));
+				this.unrenderedBytes = html ? 0 : this.unrenderedBytes + Buffer.byteLength(text);
+				if (this.unrenderedBytes >= MAX_INPUT_BYTES) {
+					// An unfinished escape sequence must not grow the ANSI parser forever.
+					this.ansi = new AnsiUp();
+					this.unrenderedBytes = 0;
+				}
+				let bytes = Buffer.byteLength(html);
+				if (bytes > MAX_OUTPUT_BYTES) {
+					html = text.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!));
+					bytes = Buffer.byteLength(html);
+				}
+				this.outputEntries.push({ id: this.nextEntryId++, html, bytes });
+				this.outputBytes += bytes;
+				while (this.outputBytes > MAX_OUTPUT_BYTES || this.outputEntries.length > MAX_OUTPUT_ENTRIES) {
+					this.outputBytes -= this.outputEntries.shift()!.bytes;
+					this.historyTrimmed = true;
+				}
+				if (end === line.length) {
+					break;
+				}
+				offset = end;
+			}
+		}
+		if (this.view && this.isReady && !this.flushTimer) {
+			this.flushTimer = setTimeout(() => this.flushOutput(), OUTPUT_FLUSH_MS);
+		}
 	}
 
 	public appendInfo(message: string): void {
@@ -90,6 +165,7 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 	}
 
 	public setStatus(state: StatusState, text: string = ''): void {
+		this.flushOutput();
 		this.lastStatusPayload = { state, text };
 		this.postMessage({ command: 'status', payload: { state, text } });
 	}
@@ -104,28 +180,58 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 	}
 
 	public clear(): void {
-		this.pendingMessages = this.pendingMessages.filter((msg) => !['append', 'status', 'showCommand'].includes(msg.command));
+		this.cancelFlush();
 		this.postMessage({ command: 'clear' });
-		this.bufferedHtml = '';
+		this.outputEntries = [];
+		this.outputBytes = 0;
+		this.nextEntryId = 1;
+		this.lastSentEntryId = 0;
+		this.historyTrimmed = false;
+		this.ansi = new AnsiUp();
+		this.unrenderedBytes = 0;
 		this.lastCommandText = '';
 		this.lastStatusPayload = undefined;
 	}
 
 	public dispose(): void {
+		this.cancelFlush();
 		this.view = undefined;
-		this.pendingMessages = [];
 		this.isReady = false;
+		this.outputEntries = [];
+		this.outputBytes = 0;
 	}
 
-	private postMessage(message: PendingMessage): void {
+	private postMessage(message: ViewMessage): void {
 		if (this.view && this.isReady) {
 			this.view.webview.postMessage(message);
-		} else {
-			this.pendingMessages.push(message);
 		}
 	}
 
-	private flushPendingMessages(): void {
+	private cancelFlush(): void {
+		if (this.flushTimer) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = undefined;
+		}
+	}
+
+	private flushOutput(): void {
+		this.cancelFlush();
+		if (!this.view || !this.isReady) {
+			return;
+		}
+		const entries = this.outputEntries.filter(entry => entry.id > this.lastSentEntryId);
+		if (entries.length) {
+			this.postMessage({ command: 'append', payload: {
+				entries: entries.map(({ id, html }) => ({ id, html })),
+				firstId: this.outputEntries[0].id,
+				historyTrimmed: this.historyTrimmed
+			} });
+			this.lastSentEntryId = entries[entries.length - 1].id;
+		}
+	}
+
+	private restoreView(): void {
+		this.cancelFlush();
 		if (!this.view || !this.isReady) {
 			return;
 		}
@@ -134,13 +240,11 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 		if (this.lastCommandText) {
 			this.view.webview.postMessage({ command: 'showCommand', payload: this.lastCommandText });
 		}
-		if (this.bufferedHtml) {
-			this.view.webview.postMessage({ command: 'append', payload: this.bufferedHtml });
-		}
+		this.lastSentEntryId = 0;
+		this.flushOutput();
 		if (this.lastStatusPayload) {
 			this.view.webview.postMessage({ command: 'status', payload: this.lastStatusPayload });
 		}
-		this.pendingMessages = [];
 	}
 
 	private redactSensitiveText(text: string): string {
@@ -259,8 +363,14 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 		#output-wrapper {
 			flex: 1;
 			overflow-y: auto;
+			overflow-anchor: none;
 			padding: 8px 12px;
 			background-color: var(--vscode-terminal-background, var(--vscode-panel-background));
+		}
+		#history-notice {
+			padding: 4px 12px;
+			font-size: 12px;
+			color: var(--vscode-descriptionForeground);
 		}
 		#output {
 			display: flex;
@@ -307,6 +417,7 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 		</div>
 	</div>
 	<div id="command"></div>
+	<div id="history-notice" hidden>Showing recent output. Older lines are removed as new output arrives.</div>
 	<div id="output-wrapper">
 		<div id="output"></div>
 	</div>
@@ -317,6 +428,7 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 		const statusEl = document.getElementById('status');
 		const titleEl = document.getElementById('title');
 		const commandEl = document.getElementById('command');
+		const historyNoticeEl = document.getElementById('history-notice');
 		const wrapperEl = document.getElementById('output-wrapper');
 		const filterInput = document.getElementById('filter-input');
 		const clearFilterBtn = document.getElementById('clear-filter');
@@ -354,16 +466,22 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 			lines.forEach(applyFilterToLine);
 		}
 
-		function appendChunk(html) {
-			if (!html || !outputEl) {
+		function appendChunk(payload) {
+			if (!payload || !outputEl) {
 				return;
 			}
+			const previousHeight = wrapperEl?.scrollHeight || 0;
+			const previousScrollTop = wrapperEl?.scrollTop || 0;
+			while (outputEl.firstElementChild && Number(outputEl.firstElementChild.dataset.entryId) < payload.firstId) {
+				outputEl.firstElementChild.remove();
+			}
+			const removedHeight = previousHeight - (wrapperEl?.scrollHeight || 0);
 			const fragment = document.createDocumentFragment();
-			const segments = html.split('<br/>');
-			segments.forEach((segment) => {
+			payload.entries.forEach((entry) => {
 				const lineEl = document.createElement('div');
 				lineEl.className = 'line';
-				lineEl.innerHTML = segment || '&nbsp;';
+				lineEl.dataset.entryId = String(entry.id);
+				lineEl.innerHTML = entry.html || '&nbsp;';
 				const rawText = lineEl.textContent || '';
 				lineEl.dataset.text = rawText;
 				lineEl.dataset.textLower = rawText.toLowerCase();
@@ -371,8 +489,13 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 				fragment.appendChild(lineEl);
 			});
 			outputEl.appendChild(fragment);
+			if (historyNoticeEl) {
+				historyNoticeEl.hidden = !payload.historyTrimmed;
+			}
 			if (autoScrollEnabled && wrapperEl) {
 				wrapperEl.scrollTop = wrapperEl.scrollHeight;
+			} else if (wrapperEl && removedHeight > 0) {
+				wrapperEl.scrollTop = Math.max(0, previousScrollTop - removedHeight);
 			}
 		}
 
@@ -426,6 +549,9 @@ export class CliOutputView implements vscode.WebviewViewProvider, vscode.Disposa
 					}
 					if (wrapperEl) {
 						wrapperEl.scrollTop = 0;
+					}
+					if (historyNoticeEl) {
+						historyNoticeEl.hidden = true;
 					}
 					refreshFilter();
 					break;
