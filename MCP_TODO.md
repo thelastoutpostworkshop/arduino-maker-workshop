@@ -5,7 +5,6 @@ Complete each step with tests, user documentation, and a separate commit.
 
 ## Progress
 
-- [ ] 11. Read installed examples
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
@@ -25,22 +24,6 @@ upload and capture tools.
 - Update the tool list and limitations in [AI_ASSISTANTS.md](AI_ASSISTANTS.md) and the relevant [user prompts](AI_PROMPTS.md) whenever an MCP tool is added, changed, or removed.
 - Organize `AI_PROMPTS.md` around meaningful user goals, covering every available tool through natural workflows with copyable prompts and expected results. State any values to replace and prerequisites; keep future tools out of the user guides until implemented.
 - Use these prompts for manual checks in an AI client and keep regression-only variants in this roadmap. Track manual checks separately from automated tests and leave them pending until actually performed.
-
-## 11. Read installed examples
-
-Give assistants without local filesystem access the actual example code shipped
-with an installed library or board platform, beyond the paths from `list_examples`.
-
-- [ ] Add `read_example` for examples discovered by `list_examples`, with explicit sketch, profile where applicable, example identity, and bounded file/range selection.
-- [ ] Revalidate the discovered example against current installations; constrain reads to its canonical directory and reject arbitrary paths, traversal, and symlinks escaping that directory.
-- [ ] Return text with relative filenames, line numbers, library/platform provenance, and explicit truncation or continuation information. Bound file counts and bytes and report unsupported or binary files.
-- [ ] Keep reads free of project changes, copying, compilation, installation, and hardware access; apply the bridge's existing redaction rules.
-- [ ] Run automated tests for multi-file examples, duplicate names, removed or changed installations, traversal, escaping symlinks, binary/oversized files, range limits, and redaction.
-- [ ] Add a discover-then-read prompt to `AI_PROMPTS.md` with installed-example prerequisites and expected source/provenance results; update the tool reference and limitations in `AI_ASSISTANTS.md`.
-- [ ] Verify the prompt in an AI client for board and library examples; compare returned source with installed files and exercise bounded reads.
-- [ ] Commit this step.
-
-Suggested commit: `Expose installed example source through MCP`
 
 ## 12. Per-request compile verbosity
 
