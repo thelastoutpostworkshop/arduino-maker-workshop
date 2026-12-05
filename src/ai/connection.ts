@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import type { AiIntegrationState, AiSetupClient } from '../shared/messages';
+import { AI_CONNECTION_TEST_PROMPT, type AiIntegrationState, type AiSetupClient } from '../shared/messages';
 import { setupAiClient, type AiClientLaunch } from './clientSetup';
 import { AiBridgeError, AiToolHandler } from './contracts';
 import { createAiIpcServer } from './ipcServer';
@@ -28,6 +28,8 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
     let disposed = false;
     let nativeMcpAvailable = false;
     let setupBusy = false;
+    let clientSetup: AiIntegrationState['clientSetup'];
+    let enablementRevision = 0;
     let disabledLocally = false;
     let pendingPreference: { enabled: boolean; id: number } | undefined;
     let preferenceId = 0;
@@ -43,12 +45,20 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
     });
     const changes = new vscode.EventEmitter<void>();
     const subscriptions: vscode.Disposable[] = [changes];
-    const readyMessage = 'AI integration is ready. AI operations run without extension approval prompts.';
+    const readyMessage = 'The VS Code bridge is ready for this sketch. AI operations run without extension approval prompts.';
     let state: AiIntegrationState = { enabled: false, status: 'disabled', message: 'AI integration is disabled.', nativeMcpAvailable };
-    const getState = () => ({ ...state });
-    const publish = (next: Omit<AiIntegrationState, 'nativeMcpAvailable'>) => {
+    const getState = (): AiIntegrationState => ({ ...state, ...(state.clientSetup ? { clientSetup: { ...state.clientSetup } } : {}) });
+    const publish = ({ enabled, status, message }: Pick<AiIntegrationState, 'enabled' | 'status' | 'message'>) => {
         if (disposed) { return; }
-        state = { ...next, nativeMcpAvailable, busy: setupBusy || next.status === 'connecting' };
+        if (!enabled && state.enabled) {
+            clientSetup = undefined;
+            enablementRevision++;
+        }
+        state = {
+            enabled, status, message, nativeMcpAvailable,
+            busy: setupBusy || status === 'connecting',
+            ...(enabled && status === 'ready' && clientSetup ? { clientSetup } : {}),
+        };
         options.onStateChanged?.(getState());
     };
     const configuredEnabled = () => !disabledLocally && (pendingPreference?.enabled ??
@@ -262,7 +272,9 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
             ...launch.args.flatMap((argument, index) => [`Argument ${index + 1}:`, '', '```text', argument, '```', '']),
             'Save and restart the server. Set tool_timeout_sec = 900 separately in its config.toml table as shown in the Codex section; it is not a fourth argument.',
             '', '## Check the connection',
-            '', 'Ask the assistant: "List my connected sketches, then inspect the sketch I choose and report its selected board or profile." Once that works, ask it to compile. Compilation starts without an extension approval prompt.',
+            '', 'Paste this test prompt into your AI client.',
+            '', `> ${AI_CONNECTION_TEST_PROMPT}`,
+            '', 'Once the assistant reports the connected sketch, ask it to compile. Compilation starts without an extension approval prompt.',
             '', '## Next time you open a sketch',
             '', 'Leave AI Integration enabled. A trusted local sketch window reconnects automatically after Arduino CLI is ready, including after a reload or restart. Your saved client settings remain valid; the next tool call finds the new session. An interrupted compile must be requested again.',
             '', 'Disable AI Integration on the AI Integration page to disconnect enabled windows and stop automatic reconnection for this VS Code user profile on this computer. Closing a window still destroys its temporary session and credentials. Firmware upload requires an explicit discovered local serial port and a successful current AI compilation matching the sketch/profile. It replaces firmware and may reset the board; interrupted uploads are never automatically retried. Serial capture is available with explicit port, baud rate, duration, and output limits. Reset and capture supports selected ESP32 boards on their native USB Serial/JTAG interface; it resets once after opening capture and reports possible startup gaps. Start and stop Serial Monitor tools control the visible VS Code monitor directly without computer use; persistent monitoring does not return a transcript to the assistant. After successful reset and capture, the assistant can start that monitor when requested. Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling. Creating and duplicating preserve the current Home/default selections and never overwrite another profile. When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles. Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and serial-write tools are unavailable.',
@@ -306,8 +318,21 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
     const requireReady = () => {
         const current = target();
         if (disposed || !session || !current.sketchPath || current.sketchPath !== sessionSketch) {
-            throw new AiBridgeError('BRIDGE_DISABLED', current.enabled ? current.message : 'Enable AI Integration on the AI Integration page before setting up a client.');
+            throw new AiBridgeError('BRIDGE_DISABLED', current.enabled ? current.message : 'Enable AI Integration on the AI Integration page first.');
         }
+    };
+    const setupCopilot = async (): Promise<{ message: string; manual?: boolean }> => {
+        let message = 'Automatic Copilot setup is unavailable in this VS Code version. Follow the manual Copilot instructions in the open setup guide.';
+        if (nativeMcpAvailable) {
+            try {
+                await vscode.commands.executeCommand('workbench.mcp.listServer');
+                return { message: 'Select Arduino Maker Workshop in the MCP server list, start it if needed, and enable its tools in Copilot. Paste the test prompt from AI Integration into Copilot Chat.' };
+            } catch {
+                message = 'The MCP server list could not open. Follow the manual Copilot instructions in the open setup guide.';
+            }
+        }
+        await showSetup();
+        return { message, manual: true };
     };
     const setupClient = async (requestedClient?: AiSetupClient) => {
         if (setupBusy) { return getState(); }
@@ -328,31 +353,28 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
         requireReady();
         if (setupBusy) { return getState(); }
         setupBusy = true;
-        publish({ ...state, message: 'Setting up the selected AI client...' });
+        const revision = enablementRevision;
+        publish(state);
         try {
+            let setup: NonNullable<AiIntegrationState['clientSetup']> = { client };
+            let message: string;
             if (client === 'copilot') {
-                if (nativeMcpAvailable) {
-                    try { await vscode.commands.executeCommand('workbench.mcp.listServer'); }
-                    catch { await showSetup(); }
-                    if (!disposed) {
-                        publish({ ...state, message: 'Select Arduino Maker Workshop in the MCP server list, start it if needed, and enable its tools in Copilot.' });
-                    }
-                } else {
-                    await showSetup();
-                    publish({ ...state, message: 'This VS Code version has no native MCP provider. Use the manual Copilot instructions or update VS Code.' });
-                }
+                const { message: nextSteps, ...setupDetails } = await setupCopilot();
+                setup = { client, ...setupDetails };
+                message = nextSteps;
             } else {
                 const result = await setupAiClient(client, launcherDefinition());
-                const message = `${client === 'codex' ? 'Codex' : 'Claude Code'} configuration ${result.changed ? 'updated' : 'already configured'} at ${result.configPath}. ${client === 'codex' ? 'Restart the MCP server or Codex session.' : 'Start a new Claude Code conversation.'} Ask it to list connected Arduino sketches first.`;
-                if (!disposed) {
-                    publish({ ...state, message });
-                    void vscode.window.showInformationMessage(message);
-                }
+                setup = { client, configPath: result.configPath };
+                const name = client === 'codex' ? 'Codex' : 'Claude Code';
+                const nextStep = client === 'codex' ? 'Restart the MCP server or fully quit and reopen Codex.' : 'Start a new Claude Code session.';
+                message = `${name} configuration ${result.changed ? 'saved' : 'already configured'} at ${result.configPath}. ${nextStep} Paste the test prompt from AI Integration into your client.`;
+            }
+            if (!disposed && state.enabled && revision === enablementRevision) {
+                clientSetup = setup;
+                void vscode.window.showInformationMessage(message);
             }
         } catch (error) {
-            const failure = error instanceof AiBridgeError ? error : new AiBridgeError('CLIENT_SETUP_FAILED', 'Could not configure the AI client. Use Manual setup instructions to check its configuration.');
-            publish({ ...state, message: failure.message });
-            throw failure;
+            throw error instanceof AiBridgeError ? error : new AiBridgeError('CLIENT_SETUP_FAILED', 'Could not configure the AI client. Use Manual setup instructions to check its configuration.');
         } finally {
             setupBusy = false;
             publish(state);
@@ -365,6 +387,13 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
     register('disableAiIntegration', () => setEnabled(false));
     register('setupAiClient', setupClient);
     register('showAiSetup', async () => { await showSetup(); return getState(); });
+    register('copyAiConnectionTestPrompt', async () => {
+        await refresh();
+        requireReady();
+        try { await vscode.env.clipboard.writeText(AI_CONNECTION_TEST_PROMPT); }
+        catch { throw new AiBridgeError('CLIPBOARD_WRITE_FAILED', 'Could not copy the connection test prompt. Try again.'); }
+        return getState();
+    });
     subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
         if (event.affectsConfiguration('arduinoMakerWorkshop.ai.enabled')) {
             if (!pendingPreference) { disabledLocally = false; }

@@ -5,7 +5,7 @@ import * as vm from 'node:vm';
 import { test } from 'node:test';
 import * as ts from 'typescript';
 import { parseTOML, getStaticTOMLValue } from 'toml-eslint-parser';
-import type { AiIntegrationState } from '../../shared/messages';
+import { AI_CONNECTION_TEST_PROMPT, type AiIntegrationState } from '../../shared/messages';
 import type { AiClientLaunch } from '../clientSetup';
 import { AiBridgeError } from '../contracts';
 
@@ -29,7 +29,7 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
     let ready = initial.ready ?? true;
     let validSketch = initial.validSketch ?? true;
     let sketch: string | undefined = path.resolve('test-sketch');
-    const setups: string[] = [], information: string[] = [], executed: string[] = [];
+    const setups: string[] = [], information: string[] = [], executed: string[] = [], clipboardWrites: string[] = [];
     const states: AiIntegrationState[] = [];
     const preferences: { enabled: boolean; target: number }[] = [];
     const clientCalls: { client: string; launch: AiClientLaunch }[] = [];
@@ -40,6 +40,7 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
     let setupClient = async (_client: string, _launch: AiClientLaunch) => ({ configPath: '/private/client-config', changed: true });
     let execute = async (_command: string) => {};
     let notify = async (_message: string) => {};
+    let writeClipboard = async (_text: string) => {};
     let picker = async () => ({ client: 'codex' });
     let observe = (_state: AiIntegrationState) => {};
     let folderChange = () => {};
@@ -52,7 +53,10 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
     class Emitter { event = () => new Disposable(); fire() {} dispose() {} }
     const vscode = {
         Disposable, EventEmitter: Emitter, ConfigurationTarget: { Global: 1 },
-        env: { remoteName: initial.remote },
+        env: {
+            remoteName: initial.remote,
+            clipboard: { writeText: async (text: string) => { clipboardWrites.push(text); await writeClipboard(text); } },
+        },
         commands: {
             registerCommand: (name: string, handler: (...args: unknown[]) => unknown) => { commands.set(name, handler); return new Disposable(); },
             executeCommand: async (name: string) => { executed.push(name); return execute(name); },
@@ -95,6 +99,7 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
     const module = { exports: {} as { registerAiConnection: (...args: unknown[]) => Disposable & { refresh(): Promise<void>; getState(): AiIntegrationState } } };
     const customRequire = (name: string) => {
         if (name === 'vscode') { return vscode; }
+        if (name === '../shared/messages') { return { AI_CONNECTION_TEST_PROMPT }; }
         if (name === './contracts') { return { AiBridgeError }; }
         if (name === './clientSetup') { return { setupAiClient: async (client: string, launch: AiClientLaunch) => {
             clientCalls.push({ client, launch }); return setupClient(client, launch);
@@ -117,13 +122,14 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
     return {
         connect: () => command('enableAiIntegration'), disconnect: () => command('disableAiIntegration'),
         showSetup: () => command('showAiSetup'), setup: (client?: string) => command('setupAiClient', client),
-        command, registration, vscode, settings, states, preferences, sessionOptions, clientCalls, executed, information, setups,
+        command, registration, vscode, settings, states, preferences, sessionOptions, clientCalls, executed, information, setups, clipboardWrites,
         hasCommand: (name: string) => commands.has(`arduinoMakerWorkshop.${name}`),
         folderChange: () => folderChange(), trustChange: () => trustChange(), counts: () => ({ created, disposed, shown, writes, warnings }),
         definitions: () => provider?.provideMcpServerDefinitions(), resolve: (definition: unknown) => provider?.resolveMcpServerDefinition(definition),
         createSession: (callback: typeof createSession) => { createSession = callback; }, setupClient: (callback: typeof setupClient) => { setupClient = callback; },
         execute: (callback: typeof execute) => { execute = callback; }, pick: (callback: typeof picker) => { picker = callback; },
         notify: (callback: typeof notify) => { notify = callback; },
+        writeClipboard: (callback: typeof writeClipboard) => { writeClipboard = callback; },
         observe: (callback: typeof observe) => { observe = callback; },
         changeSketch: (value: string | undefined = path.resolve('other-sketch')) => { sketch = value; },
         ready: (value: boolean) => { ready = value; }, validSketch: (value: boolean) => { validSketch = value; }, flush: () => registration.refresh(),
@@ -178,7 +184,11 @@ test('remote and non-sketch folders remain waiting without listener or files', a
 test('unsupported native API falls back without breaking external integration', async () => {
     for (const nativeApi of [false, 'throws'] as const) {
         const f = fixture({ nativeApi }); await f.connect(); assert.equal(f.registration.getState().nativeMcpAvailable, false); assert.equal(f.counts().created, 1);
-        await f.setup('copilot'); assert.equal(f.counts().shown, 1); assert.equal(f.executed.length, 0);
+        await f.setup('copilot');
+        assert.equal(f.counts().shown, 1);
+        assert.equal(f.executed.length, 0);
+        assert.deepEqual(f.registration.getState().clientSetup, { client: 'copilot', manual: true });
+        assert.match(f.information[0], /manual Copilot instructions/);
     }
 });
 
@@ -286,7 +296,11 @@ test('client setup uses the same bundled runtime as Copilot and makes restart gu
     assert.deepEqual(f.clientCalls[1].launch, f.clientCalls[0].launch);
     assert.equal(command, process.execPath);
     assert.deepEqual(env, { ELECTRON_RUN_AS_NODE: '1' });
-    assert.match(f.information[0], /Restart/); assert.match(f.registration.getState().message, /new Claude Code conversation/); assert.equal(f.registration.getState().busy, false);
+    assert.match(f.information[0], /Restart/);
+    assert.match(f.information[1], /new Claude Code session/);
+    assert.match(f.registration.getState().message, /VS Code bridge is ready/);
+    assert.deepEqual(f.registration.getState().clientSetup, { client: 'claude', configPath: '/private/client-config' });
+    assert.equal(f.registration.getState().busy, false);
     const state = await f.command('getAiIntegrationState') as AiIntegrationState; state.message = 'changed by caller'; assert.notEqual(f.registration.getState().message, state.message);
 });
 
@@ -325,14 +339,92 @@ test('setup refuses disabled integration and serializes concurrent client writes
 });
 
 test('client setup failures preserve actionable errors and release the busy state', async () => {
-    const f = fixture({ settings: configuration(true) }); await f.flush(); f.setupClient(async () => { throw new AiBridgeError('CONFIG_CONFLICT', 'The configuration changed; retry setup.'); });
-    await assert.rejects(f.setup('codex'), /configuration changed/); assert.equal(f.registration.getState().busy, false); assert.match(f.registration.getState().message, /configuration changed/); assert.equal(f.definitions()?.length, 1);
+    const f = fixture({ settings: configuration(true) }); await f.flush();
+    const rejectSetup = async () => { throw new AiBridgeError('CONFIG_CONFLICT', 'The configuration changed; retry setup.'); };
+    f.setupClient(rejectSetup);
+    await assert.rejects(f.setup('codex'), /configuration changed/);
+    assert.equal(f.registration.getState().clientSetup, undefined);
+    assert.deepEqual(f.information, []);
+
+    f.setupClient(async () => ({ configPath: '/client', changed: false }));
+    await f.setup('claude');
+    f.setupClient(rejectSetup);
+    await assert.rejects(f.setup('codex'), /configuration changed/);
+    assert.equal(f.registration.getState().busy, false);
+    assert.match(f.registration.getState().message, /VS Code bridge is ready/);
+    assert.deepEqual(f.registration.getState().clientSetup, { client: 'claude', configPath: '/client' });
+    assert.equal(f.information.length, 1);
+    assert.equal(f.definitions()?.length, 1);
 });
 
 test('palette chooser and Copilot list use native setup with manual fallback', async () => {
     const f = fixture({ settings: configuration(true) }); await f.flush(); f.pick(async () => ({ client: 'claude' })); await f.setup(); assert.equal(f.clientCalls[0].client, 'claude');
-    await f.setup('copilot'); assert.deepEqual(f.executed, ['workbench.mcp.listServer']);
-    f.execute(async () => { throw new Error('Command unavailable'); }); await f.setup('copilot'); assert.equal(f.counts().shown, 1); assert.equal(f.clientCalls.length, 1);
+    await f.setup('copilot');
+    assert.deepEqual(f.executed, ['workbench.mcp.listServer']);
+    assert.deepEqual(f.registration.getState().clientSetup, { client: 'copilot' });
+    assert.match(f.information.at(-1) ?? '', /start it if needed/);
+
+    f.execute(async () => { throw new Error('Command unavailable'); });
+    await f.setup('copilot');
+    assert.equal(f.counts().shown, 1);
+    assert.equal(f.clientCalls.length, 1);
+    assert.deepEqual(f.registration.getState().clientSetup, { client: 'copilot', manual: true });
+    assert.equal(f.registration.getState().nativeMcpAvailable, true);
+    assert.match(f.information.at(-1) ?? '', /manual Copilot instructions/);
+});
+
+test('the latest setup survives a ready refresh but is only visible while the same window is enabled and ready', async () => {
+    const f = fixture({ settings: configuration(true) }); await f.flush();
+    await f.setup('codex');
+    const expected = { client: 'codex', configPath: '/private/client-config' };
+    assert.deepEqual(f.registration.getState().clientSetup, expected);
+    await f.flush();
+
+    const copy = f.registration.getState();
+    copy.clientSetup!.configPath = '/changed-by-caller';
+    assert.deepEqual(f.registration.getState().clientSetup, expected);
+
+    f.ready(false); await f.flush();
+    assert.equal(f.registration.getState().status, 'waiting');
+    assert.equal(f.registration.getState().clientSetup, undefined);
+    f.ready(true); await f.flush();
+    assert.deepEqual(f.registration.getState().clientSetup, expected);
+
+    await f.disconnect();
+    assert.equal(f.registration.getState().clientSetup, undefined);
+    await f.connect();
+    assert.equal(f.registration.getState().clientSetup, undefined);
+});
+
+test('a setup that finishes after disable and re-enable cannot restore the previous window status', async () => {
+    const f = fixture({ settings: configuration(true) }); await f.flush();
+    const pending = deferred<{ configPath: string; changed: boolean }>();
+    f.setupClient(() => pending.promise);
+    const writing = f.setup('codex');
+    await waitUntil(() => f.clientCalls.length === 1);
+    await f.disconnect();
+    await f.connect();
+    pending.resolve({ configPath: '/client', changed: true });
+    await writing;
+    assert.equal(f.registration.getState().status, 'ready');
+    assert.equal(f.registration.getState().clientSetup, undefined);
+    assert.deepEqual(f.information, []);
+});
+
+test('connection prompt is copied only on request while the bridge is ready', async () => {
+    const f = fixture();
+    await assert.rejects(f.command('copyAiConnectionTestPrompt'), /Enable AI Integration/);
+    await f.connect();
+    await f.setup('codex');
+    await f.flush();
+    assert.deepEqual(f.clipboardWrites, []);
+
+    await f.command('copyAiConnectionTestPrompt');
+    assert.deepEqual(f.clipboardWrites, [AI_CONNECTION_TEST_PROMPT]);
+
+    f.writeClipboard(async () => { throw new Error('Clipboard unavailable'); });
+    await assert.rejects(f.command('copyAiConnectionTestPrompt'), { code: 'CLIPBOARD_WRITE_FAILED' });
+    assert.equal(f.registration.getState().status, 'ready');
 });
 
 test('ready state and setup guide explain automatic compilation without an approval setting', async () => {
@@ -341,6 +433,7 @@ test('ready state and setup guide explain automatic compilation without an appro
     assert.equal('confirmCompile' in f.registration.getState(), false);
     assert.equal(f.hasCommand('setAiCompileApproval'), false);
     assert.match(f.setups[0], /Compilation starts without an extension approval prompt/);
+    assert.ok(f.setups[0].includes(AI_CONNECTION_TEST_PROMPT));
     assert.match(f.setups[0], /Your AI client controls its own tool permissions/);
     assert.match(f.setups[0], /Firmware upload requires an explicit discovered local serial port and a successful current AI compilation/);
     assert.match(f.setups[0], /interrupted uploads are never automatically retried/);

@@ -498,9 +498,12 @@ export interface AiIntegrationState {
   message: string;
   nativeMcpAvailable: boolean;
   busy?: boolean;
+  clientSetup?: { client: AiSetupClient; configPath?: string; manual?: boolean };
 }
 
 export type AiSetupClient = 'codex' | 'claude' | 'copilot';
+
+export const AI_CONNECTION_TEST_PROMPT = "Use the Arduino Maker Workshop MCP tools to list my connected sketches. If there's one sketch, show its path and selected board or build profile. If there are several, ask me which one to inspect. If the tool call fails, show me the error.";
 
 // Dedicated AI Serial Capture panel; serial text is always rendered as plain text.
 export const AI_SERIAL_CAPTURE_MESSAGES = {
@@ -557,6 +560,7 @@ export const ARDUINO_MESSAGES = {
   AI_SET_ENABLED: 'aiSetEnabled',
   AI_SETUP_CLIENT: 'aiSetupClient',
   AI_SHOW_SETUP: 'aiShowSetup',
+  AI_COPY_TEST_PROMPT: 'aiCopyTestPrompt',
 
   // arduino-cli commands
   CLI_BOARD_OPTIONS: 'cli_getArduinoBoardOptions',

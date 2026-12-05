@@ -1,13 +1,30 @@
 # Practical AI prompts for your Arduino projects
 
-Start with the first prompt to choose your current sketch, then copy the prompt
-for the goal you want to achieve. Replace text in square brackets with your own
-values. You can describe your goal in your own words; you do not need to know tool names.
+Start with the connection check, then copy the prompt for the goal you want to
+achieve. Replace text in square brackets with your own values. You can describe
+your goal in your own words; you do not need to know tool names.
 
-First complete the [AI assistant setup](AI_ASSISTANTS.md#enable-use-and-disable).
 Keep your sketch open in a trusted local VS Code window with AI integration enabled.
+See [AI assistant setup](AI_ASSISTANTS.md#enable-use-and-disable) for prerequisites.
 These examples use capabilities available in the current preview, including local
 serial firmware upload. The bridge does not edit source files or send serial commands.
+
+## Check my assistant connection
+
+When the AI integration page shows **Ready in VS Code**, choose your client's
+setup button and complete the steps on the page. Select **Copy test prompt** and
+paste it into that client.
+
+> Use the Arduino Maker Workshop MCP tools to list my connected sketches. If
+> there's one sketch, show its path and selected board or build profile. If
+> there are several, ask me which one to inspect. If the tool call fails, show
+> me the error.
+
+Open the client's tool call details. Check that Arduino Maker Workshop's
+`list_connected_sketches` returned your open sketch's path. If several sketches
+are listed, choose the matching path. Check the `get_project_context` result
+against the board or build profile in Arduino Home. If a call fails or returns
+no sketches, see [troubleshooting](AI_ASSISTANTS.md#troubleshooting).
 
 ## Get oriented in a project
 

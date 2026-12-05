@@ -59,6 +59,7 @@ export class VueWebviewPanel {
                     case ARDUINO_MESSAGES.AI_SET_ENABLED:
                     case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
                     case ARDUINO_MESSAGES.AI_SHOW_SETUP:
+                    case ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT:
                         void this.handleAiIntegrationMessage(message);
                         break;
                     case ARDUINO_MESSAGES.CLI_CREATE_NEW_SKETCH:
@@ -444,6 +445,9 @@ export class VueWebviewPanel {
                     break;
                 case ARDUINO_MESSAGES.AI_SHOW_SETUP:
                     await commands.executeCommand('arduinoMakerWorkshop.showAiSetup');
+                    break;
+                case ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT:
+                    await commands.executeCommand('arduinoMakerWorkshop.copyAiConnectionTestPrompt');
                     break;
                 default:
                     throw new Error('This AI integration action is unavailable.');

@@ -2,7 +2,7 @@ import { defineStore } from 'pinia';
 import { ARDUINO_MESSAGES, ArduinoCLIStatus, ArduinoProjectConfiguration, BacktraceDecodeResult, BoardConfiguration, WebviewToExtensionMessage, PlatformsList, CorePlatforms, Libsearch, Liblist, BoardConnected, ArduinoProjectStatus, Outdated, ArduinoConfig, LibraryInformation, THEME_COLOR, SketchProjectFile, PROFILES_STATUS, ESP32_PARTITION_BUILDER_BASE_URL } from '@shared/messages';
 import { vscode } from '@/utilities/vscode';
 import * as yaml from 'yaml';
-import type { AiIntegrationState } from '@shared/messages';
+import { AI_CONNECTION_TEST_PROMPT, type AiIntegrationState, type AiSetupClient } from '@shared/messages';
 
 async function loadMockData(
     mockFile: string,
@@ -68,6 +68,7 @@ export const useVsCodeStore = defineStore('vsCode', {
         backtraceDecodeError: "" as string,
         aiIntegration: null as AiIntegrationState | null,
         aiActionPending: false,
+        aiTestPromptCopied: false,
         aiIntegrationError: '',
     }),
     actions: {
@@ -100,21 +101,33 @@ export const useVsCodeStore = defineStore('vsCode', {
                     case ARDUINO_MESSAGES.AI_GET_STATE:
                     case ARDUINO_MESSAGES.AI_SET_ENABLED:
                     case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
-                    case ARDUINO_MESSAGES.AI_SHOW_SETUP: {
+                    case ARDUINO_MESSAGES.AI_SHOW_SETUP:
+                    case ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT: {
                         const enabled = message.command === ARDUINO_MESSAGES.AI_SET_ENABLED
                             ? message.payload === true : this.aiIntegration?.enabled ?? false;
+                        let clientSetup = enabled ? this.aiIntegration?.clientSetup : undefined;
                         let description = enabled
-                            ? 'Development preview: this sketch is available to assistants.'
+                            ? 'Development preview. The local bridge is simulated.'
                             : 'Enable AI integration to make trusted local sketches available to assistants.';
+                        let errorMessage = '';
                         if (message.command === ARDUINO_MESSAGES.AI_SETUP_CLIENT) {
-                            const client = message.payload === 'claude' ? 'Claude Code' : message.payload === 'copilot' ? 'Copilot' : 'Codex';
-                            description = `Development preview: ${client} setup completed. No configuration files were changed.`;
+                            const client: AiSetupClient = message.payload === 'claude' || message.payload === 'copilot'
+                                ? message.payload : 'codex';
+                            const configPath = client === 'codex' ? '~/.codex/config.toml'
+                                : client === 'claude' ? '~/.claude.json' : undefined;
+                            clientSetup = { client, configPath };
                         } else if (message.command === ARDUINO_MESSAGES.AI_SHOW_SETUP) {
-                            description = 'Development preview: VS Code opens manual setup instructions with the generated paths.';
+                            description = 'Development preview. The installed extension opens the manual setup instructions.';
+                        } else if (message.command === ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT) {
+                            try { await navigator.clipboard.writeText(AI_CONNECTION_TEST_PROMPT); }
+                            catch { errorMessage = 'Could not copy the test prompt. Check clipboard access and try again.'; }
                         }
                         this.handleMessage({
-                            command: message.command, errorMessage: '',
-                            payload: { enabled, status: enabled ? 'ready' : 'disabled', message: description, nativeMcpAvailable: true, busy: false } satisfies AiIntegrationState
+                            command: message.command, errorMessage,
+                            payload: {
+                                enabled, status: enabled ? 'ready' : 'disabled', message: description,
+                                nativeMcpAvailable: true, busy: false, clientSetup,
+                            } satisfies AiIntegrationState
                         });
                         break;
                     }
@@ -280,8 +293,10 @@ export const useVsCodeStore = defineStore('vsCode', {
                 case ARDUINO_MESSAGES.AI_SET_ENABLED:
                 case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
                 case ARDUINO_MESSAGES.AI_SHOW_SETUP:
+                case ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT:
                     if (this.aiActionPending || this.aiIntegration?.busy) { return; }
                     this.aiActionPending = true;
+                    this.aiTestPromptCopied = false;
                     this.aiIntegrationError = '';
                     try { vscode.postMessage(message); }
                     catch (error) {
@@ -355,13 +370,16 @@ export const useVsCodeStore = defineStore('vsCode', {
             switch (message.command) {
                 case ARDUINO_MESSAGES.AI_GET_STATE:
                     this.aiIntegration = message.payload;
+                    if (this.aiIntegration?.status !== 'ready') { this.aiTestPromptCopied = false; }
                     if (message.errorMessage) { this.aiIntegrationError = message.errorMessage; }
                     break;
                 case ARDUINO_MESSAGES.AI_SET_ENABLED:
                 case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
                 case ARDUINO_MESSAGES.AI_SHOW_SETUP:
+                case ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT:
                     this.aiIntegration = message.payload;
                     this.aiActionPending = false;
+                    this.aiTestPromptCopied = message.command === ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT && !message.errorMessage;
                     this.aiIntegrationError = message.errorMessage || '';
                     break;
                 case ARDUINO_MESSAGES.ARDUINO_PROJECT_INFO:

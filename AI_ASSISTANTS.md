@@ -52,20 +52,24 @@ workspaces, and clients running on another computer are not supported by this pr
    when necessary.
 2. Complete Arduino CLI setup. Select a board or build profile in Arduino Home for
    board details, board examples, and compilation.
-3. On the **AI integration** navigation page, enable the integration and use the setup
-   button for your client. Restart the client's MCP server or open a new client
-   session as directed. Copilot may ask you to enable the registered server's tools.
-4. Once the status shows **Available to assistants**, use the
-   [prompt guide](AI_PROMPTS.md) to choose a connected sketch and inspect its setup.
+3. On **AI integration**, turn on **Enable AI integration** and wait for
+   **Ready in VS Code**. The extension has registered the sketch for client
+   connections. Choose your client's setup button, then follow the steps shown
+   with the setup confirmation to load the server in that client.
+4. Select **Copy test prompt** and paste it into your chosen client. In the
+   client's tool call details, check that Arduino Maker Workshop's
+   `list_connected_sketches` returned your sketch's path. If there are several
+   sketches, choose yours by path. Check that the `get_project_context` result
+   matches the board or build profile selected in Arduino Home. See
+   [AI prompts](AI_PROMPTS.md) for other tasks.
 5. Turn off **Enable AI integration** to revoke access and prevent automatic
    reconnection in all windows sharing this VS Code profile. Closing one sketch
    window ends only that window's session. Reopening a trusted sketch restores its
    availability while the integration is enabled. Saved client entries remain.
 
-The same actions are exposed in the Command Palette as **Arduino Maker Workshop:
+The Command Palette also provides **Arduino Maker Workshop:
 Enable AI Integration**, **Disable AI Integration**, **Set Up AI Client**, and
 **AI Setup Instructions**. The user setting is `arduinoMakerWorkshop.ai.enabled`.
-**Available to assistants** means the integration is ready for requests.
 
 When switching to another trusted local sketch, reuse the same client entry.
 Several different sketches can be available at once.
@@ -503,8 +507,10 @@ tools while preparing the installed package list.
 
 ## Client setup
 
-Use the AI integration page's setup buttons for automatic configuration. Manual
-alternatives are also available through **Manual setup instructions**. Copy the matching TOML
+Use the AI integration page's setup buttons for guided configuration. The
+confirmation and next steps appear on the page. Finish those steps in the chosen
+client before sending the test prompt. For manual configuration, open
+**Manual setup instructions** and copy the matching TOML
 or JSON example from your generated document, without the Markdown
 code fences. If the destination file already contains settings, preserve them
 and merge only the `arduino_maker_workshop` server entry. Replace an existing entry
@@ -520,9 +526,10 @@ connector without opening another VS Code window.
 
 ### Copilot / VS Code
 
-On supported VS Code versions, enabling the integration makes the Arduino Maker
-Workshop server available in VS Code's MCP/tool picker. Select it there to use it
-with Copilot. Older VS Code versions may not support MCP.
+Choose **Use with Copilot**, then select **Arduino Maker Workshop** in VS Code's
+MCP server list. Start it if needed, then enable its tools in the Copilot tool
+picker. If automatic registration is unavailable in your VS Code version, use
+**Manual setup instructions**. Older VS Code versions may not support MCP.
 
 For manual setup, run **MCP: Open User Configuration** from VS Code's Command
 Palette. In the profile's `mcp.json`, merge
@@ -553,6 +560,10 @@ user account and configuration location on your computer. You do not need to add
 the same server separately in each one.
 
 **Set up Codex** handles this file for you, including `tool_timeout_sec = 900`.
+After setup, open **Settings > MCP servers** in Codex desktop and choose
+**Restart** for Arduino Maker Workshop. If the server is missing from the list,
+quit and reopen Codex. For Codex in the IDE or CLI, restart the Codex client.
+
 For manual setup, open `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows) and
 paste the generated TOML block. If `[mcp_servers.arduino_maker_workshop]` already
 exists, update its `command`, `args`, `env`, and `tool_timeout_sec` instead of
@@ -569,9 +580,9 @@ env = { ELECTRON_RUN_AS_NODE = "1" }
 tool_timeout_sec = 900
 ```
 
-Save the file, then restart the MCP server or your Codex client. Follow the
-[prompt guide](AI_PROMPTS.md) to select a connected sketch and verify its path
-and board or profile before requesting a compile.
+Save the file, then follow the Codex restart steps above. Use
+**Copy test prompt** on the AI integration page to check the connection before
+requesting a compile.
 
 `tool_timeout_sec = 900` is a client setting, not a command argument. It allows
 up to 15 minutes for a tool request, including compilation. Codex's own tool permissions
@@ -603,19 +614,19 @@ First enable AI integration in VS Code and open **Manual setup instructions**. T
 4. Add the environment variable `ELECTRON_RUN_AS_NODE` with value `1`. If the form
    does not provide an environment field, use the complete generated TOML block
    in `config.toml` instead.
-5. Save the configuration, then restart the MCP server or your Codex client.
-6. Follow the [prompt guide](AI_PROMPTS.md) to select the intended sketch and
-   verify its path and board or profile before requesting a compile.
+5. Save the configuration, then choose **Restart** for Arduino Maker Workshop.
+6. Use **Copy test prompt** on the AI integration page to check the connection.
 
 For compilation, also set `tool_timeout_sec = 900` in this server's `config.toml`
 table and restart it. Do not enter that setting as a fourth argument.
 
 ### Claude Code
 
-**Set up Claude Code** handles its user configuration for you. Start a new Claude
-conversation or restart the client after setup. Project-specific overrides and
-disabled-server choices are preserved and can take precedence over this user entry.
-Use `/mcp` to check them if the server is missing or disabled.
+**Set up Claude Code** handles its user configuration for you. After setup, start
+a new local Claude Code session and use `/mcp` to check the
+`arduino_maker_workshop` server before sending the test prompt. Project-specific
+overrides and disabled-server choices are preserved and can take precedence over
+this user entry.
 
 For manual setup, close Claude Code, then open its user configuration, `~/.claude.json`
 (`%USERPROFILE%\.claude.json` on Windows). This file applies across projects.
@@ -662,6 +673,10 @@ newly generated setup document, including `command`, `args`, and `env`.
   entries, test the connection, then remove the duplicates.
 - **The client's tool list differs from this guide:** Restart its MCP server or
   fully quit and reopen the client while the sketch remains open in VS Code.
+- **The client loads the server but reports a sketch connection authentication
+  error:** In the VS Code window for that sketch, run **Developer: Reload Window**
+  from the Command Palette. Wait for **Ready in VS Code**, then send the test
+  prompt again.
 - **The server cannot start after moving or reinstalling VS Code:** Run the
   matching client setup button again, then restart the client to use the current
   runtime path.

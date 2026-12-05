@@ -16,7 +16,7 @@ const aiAvailability = computed(() => {
     case 'disabled': return 'Disabled';
     case 'waiting': return 'Not yet available';
     case 'connecting': return 'Starting...';
-    case 'ready': return 'Available to assistants';
+    case 'ready': return 'Ready in VS Code';
     case 'error': return 'Needs attention';
     default: return 'Checking availability...';
   }

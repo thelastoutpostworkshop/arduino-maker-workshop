@@ -6,14 +6,20 @@ import { ARDUINO_MESSAGES, type AiSetupClient } from '@shared/messages';
 const store = useVsCodeStore();
 const state = computed(() => store.aiIntegration);
 const busy = computed(() => store.aiActionPending || !!state.value?.busy);
-const setupDisabled = computed(() => busy.value || !state.value?.enabled);
+const setupDisabled = computed(() => busy.value || state.value?.status !== 'ready');
+const clientSetup = computed(() => state.value?.clientSetup);
+const clientNames: Record<AiSetupClient, string> = {
+  codex: 'Codex',
+  claude: 'Claude Code',
+  copilot: 'Copilot',
+};
 const statusTitle = computed(() => {
   if (!state.value) { return 'Checking AI integration...'; }
   switch (state.value.status) {
     case 'disabled': return 'Disabled';
     case 'waiting': return 'Not yet available';
     case 'connecting': return 'Starting AI integration...';
-    case 'ready': return 'Available to assistants';
+    case 'ready': return 'Ready in VS Code';
     case 'error': return 'AI integration needs attention';
   }
 });
@@ -32,6 +38,10 @@ function setEnabled(enabled: boolean | null) {
 
 function setup(client: AiSetupClient) {
   store.sendMessage({ command: ARDUINO_MESSAGES.AI_SETUP_CLIENT, errorMessage: '', payload: client });
+}
+
+function copyTestPrompt() {
+  store.sendMessage({ command: ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT, errorMessage: '', payload: '' });
 }
 
 function showInstructions() {
@@ -103,9 +113,65 @@ onMounted(() => {
               Manual setup instructions
             </v-btn>
           </div>
-          <p v-if="state?.enabled && !state.nativeMcpAvailable" class="text-body-2 text-medium-emphasis mt-3">
-            Automatic Copilot registration is unavailable in this VS Code version. Open setup instructions for the available options.
+          <p v-if="state?.enabled && !state.nativeMcpAvailable && clientSetup?.client !== 'copilot'"
+            class="text-body-2 text-medium-emphasis mt-3">
+            Automatic Copilot registration is unavailable. Use the manual instructions if your VS Code supports MCP.
           </p>
+
+          <template v-if="state?.status === 'ready'">
+            <v-divider class="my-4" />
+            <h3 class="text-subtitle-1 font-weight-bold" data-testid="ai-client-next-step">
+              {{ clientSetup ? "Finish setup in " + clientNames[clientSetup.client] : "Test the connection" }}
+            </h3>
+            <p v-if="clientSetup?.configPath" class="text-body-2 text-medium-emphasis mt-2 text-break">
+              Configuration saved to <code>{{ clientSetup.configPath }}</code>
+            </p>
+            <p v-if="clientSetup?.client === 'codex'" class="text-body-2 mt-2">
+              In Codex desktop, open <strong>Settings &gt; MCP servers</strong> and restart Arduino Maker Workshop.
+              If the server is missing, quit and reopen Codex. If you use the Codex IDE extension or CLI, restart that client.
+            </p>
+            <p v-else-if="clientSetup?.client === 'claude'" class="text-body-2 mt-2">
+              Start a new local Claude Code session and run <code>/mcp</code> to check that Arduino Maker Workshop is connected.
+            </p>
+            <p v-else-if="clientSetup?.client === 'copilot'" class="text-body-2 mt-2">
+              <template v-if="state.nativeMcpAvailable && !clientSetup.manual">
+                In <strong>MCP: List Servers</strong>, find Arduino Maker Workshop and start it if needed.
+                Then enable its tools in Copilot. Use the manual setup instructions if the server is missing from the picker.
+              </template>
+              <template v-else-if="state.nativeMcpAvailable">
+                Follow the manual setup instructions opened in VS Code. After adding Arduino Maker Workshop, start it and
+                enable its tools in Copilot.
+              </template>
+              <template v-else>
+                Use the manual setup instructions if your VS Code supports MCP. Update VS Code if MCP commands are unavailable.
+              </template>
+            </p>
+            <p class="text-body-2 mt-2">
+              Paste the test prompt into a local chat. Check that Arduino Maker Workshop's MCP tool ran and returned the
+              intended sketch path and any selected board or profile.
+            </p>
+            <div class="d-flex flex-wrap align-center ga-2 mt-3">
+              <v-btn :disabled="busy" variant="tonal" data-testid="ai-copy-test-prompt" @click="copyTestPrompt">
+                Copy test prompt
+              </v-btn>
+              <span v-if="store.aiTestPromptCopied" class="text-body-2" role="status">Test prompt copied.</span>
+            </div>
+            <details class="mt-4 text-body-2">
+              <summary>Connection troubleshooting</summary>
+              <p class="mt-2">
+                If the client cannot find the server, check its configuration and restart the client. In Claude Code, use
+                <code>/mcp</code> to check for a project setting that overrides the user configuration.
+              </p>
+              <p class="mt-2">
+                If the server lists no sketches, open and trust a local sketch and wait for <strong>Ready in VS Code</strong>.
+                Check that the client points to the same VS Code profile as the sketch window.
+              </p>
+              <p class="mt-2">
+                If the server cannot connect to or authenticate the sketch window, run <strong>Developer: Reload Window</strong>
+                in that VS Code window and try the test prompt again.
+              </p>
+            </details>
+          </template>
         </v-card-text>
       </v-card>
     </v-responsive>

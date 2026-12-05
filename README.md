@@ -80,12 +80,14 @@ To build elsewhere, set an absolute path such as `"output": "E:/builds/MyProject
 ### AI Assistant Bridge (Preview)
 
 Select **AI integration** (the robot icon) in the extension's navigation bar,
-enable the bridge, then choose **Set up Codex**, **Set up Claude Code**, or
-**Use with Copilot**. Codex and Claude Code
-setup saves a user configuration entry with paths generated for your computer;
-Copilot uses VS Code's automatic registration where supported. Other client
-settings are preserved. Restart the selected client if requested.
-Setup uses the runtime included with VS Code; no separate Node.js installation is needed.
+enable the bridge, and wait for **Ready in VS Code**. Choose **Set up Codex**,
+**Set up Claude Code**, or **Use with Copilot** and follow the steps shown for
+your client. Select **Copy test prompt**, paste it into that client, and check
+that the reply identifies your sketch and its board or build profile.
+
+Codex and Claude Code use a user configuration entry with paths generated for
+your computer. Copilot uses VS Code's automatic registration where supported.
+Setup uses the runtime included with VS Code and preserves other client settings.
 
 Enablement is off by default and remembered for this computer and VS Code profile.
 Once enabled, trusted local sketches become available automatically after reloads
