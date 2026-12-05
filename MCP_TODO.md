@@ -5,7 +5,6 @@ Complete each step with tests, user documentation, and a separate commit.
 
 ## Progress
 
-- [ ] 10. Serial command and response
 - [ ] 11. Read installed examples
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
@@ -26,23 +25,6 @@ upload and capture tools.
 - Update the tool list and limitations in [AI_ASSISTANTS.md](AI_ASSISTANTS.md) and the relevant [user prompts](AI_PROMPTS.md) whenever an MCP tool is added, changed, or removed.
 - Organize `AI_PROMPTS.md` around meaningful user goals, covering every available tool through natural workflows with copyable prompts and expected results. State any values to replace and prerequisites; keep future tools out of the user guides until implemented.
 - Use these prompts for manual checks in an AI client and keep regression-only variants in this roadmap. Track manual checks separately from automated tests and leave them pending until actually performed.
-
-## 10. Serial command and response
-
-Let an assistant query firmware that implements serial commands and collect a
-bounded response, enabling active diagnosis and later hardware self-tests.
-
-- [ ] Reuse the reset-and-capture transport's port-open/readiness reporting for command exchange; the ordinary CLI capture transport does not provide a readiness event.
-- [ ] Add `serial_exchange` with explicit sketch, port, baud rate, command text, line ending, bounded startup/response timeouts, and input/output byte limits.
-- [ ] Send the requested command once; never replay it automatically after failure, cancellation, or reconnection. Coordinate port ownership with uploads and Serial Monitor and release resources on every exit path.
-- [ ] Return the response, timing, stop reason, truncation, and write outcome, distinguishing bytes handed to the transport from firmware acknowledgement. Report possible partial writes without claiming the command was processed.
-- [ ] Run automated tests for readiness failure, framing, partial writes, silent firmware, timeouts, output limits, cancellation, disconnect, device removal, concurrency, and no replay.
-- [ ] Add a command-and-response prompt to `AI_PROMPTS.md` with explicit port/baud/command substitutions, firmware prerequisites, and expected results; update the tool reference and port-opening/reset limitations in `AI_ASSISTANTS.md`.
-- [ ] Verify the prompt on physical hardware with a known command protocol in an AI client; check timeout, cancellation, device removal, and port reuse without duplicated commands.
-- [ ] Extend the development-loop scenario from step 13 with a command-triggered self-test; verify response correlation and that an interrupted command is not automatically replayed.
-- [ ] Commit this step.
-
-Suggested commit: `Add bounded MCP serial command exchange`
 
 ## 11. Read installed examples
 
@@ -82,10 +64,10 @@ uses its own editor/filesystem tools for source changes and orchestrates individ
 bridge tools. This milestone does not require a new all-in-one MCP tool.
 
 - [ ] Define the sketch, profile where applicable, port, baud rate, expected test results, maximum attempts, and time/output limits before the loop starts. Keep the target fixed and stop if its identity becomes ambiguous.
-- [ ] Provide a minimal validation sketch that emits a per-build identifier, a firmware-ready marker, and named PASS/FAIL results. Correlate its identifier with the compiled/uploaded artifact and repeat complete result batches so capture can observe them after upload or a port-opening reset. Command-driven tests follow in step 10.
+- [ ] Provide a minimal validation sketch that emits a per-build identifier, a firmware-ready marker, and named PASS/FAIL results. Correlate its identifier with the compiled/uploaded artifact and repeat complete result batches so capture can observe them after upload or a port-opening reset.
 - [ ] Distinguish firmware readiness from transport readiness. Treat absent readiness, incomplete or truncated results, and stale or mismatched build identifiers as inconclusive; a successful compile/upload or silent capture cannot establish runtime success.
 - [ ] Exercise deliberate bounded revisions: edit and save source, compile, upload only the successful current build, capture matching firmware results, evaluate the declared criteria, and revise only when the evidence supports a software fix.
-- [ ] Stop on success, exhausted attempts, cancellation, device removal, changed target, or a problem requiring physical intervention. Do not automatically restart the loop or replay an interrupted upload/serial command after reconnection.
+- [ ] Stop on success, exhausted attempts, cancellation, device removal, changed target, or a problem requiring physical intervention. Do not automatically restart the loop or retry an interrupted upload after reconnection.
 - [ ] Decode ESP32 crashes with the matching ELF before editing or recompiling replaces it; retain the decoded evidence for the next revision.
 - [ ] Report each attempt's source changes, build/upload outcome, firmware identity, observed test results, and final stop reason. Distinguish firmware-reported behavior from physical effects requiring sensors or human observation.
 - [ ] Run automated integration tests with controlled build/upload/serial fixtures for success, compile failure, stale artifacts, delayed readiness, mismatched or incomplete telemetry, timeouts, cancellation, and port release. Keep these tests separate from AI-client and hardware validation.
