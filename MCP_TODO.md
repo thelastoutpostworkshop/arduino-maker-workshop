@@ -10,7 +10,7 @@ Complete each step with tests, user documentation, and a separate commit.
 - [x] 3. Better compile results (completed)
 - [x] 4. ESP32 crash decoding (completed)
 - [x] 5. Library installation (completed)
-- [ ] 6. Firmware upload (implemented; hardware validation pending)
+- [x] 6. Firmware upload (completed; hardware validation confirmed by the user)
 - [x] 7. Serial capture (completed)
 - [x] 7a. Firmware restart and startup capture (completed)
 - [ ] 7b. Persistent Serial Monitor controls (implemented; hardware validation pending)
@@ -22,12 +22,12 @@ Complete each step with tests, user documentation, and a separate commit.
 - [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
-Finish the remaining firmware upload, monitor, capture panel, profile, and
-board-platform AI-client checks. Per-request compile verbosity is a smaller
+Finish the remaining monitor, capture panel, profile, and board-platform
+AI-client checks. Per-request compile verbosity is a smaller
 improvement that can be implemented earlier. Serial command and response builds on
 validated upload and capture workflows. New tool names below are proposed until implemented.
-Validate the baseline development loop (step 13) once upload and capture are ready;
-it can run before the later additions and does not require serial command support.
+The baseline development loop (step 13) can now be validated with the existing
+upload and capture tools.
 
 ## Requirements for every step
 
@@ -128,9 +128,12 @@ Suggested commit: `Add MCP library installation`
 - [x] Update `AI_ASSISTANTS.md` and `README.md` with upload behavior and limitations, including build identity, monitor handling, and partial writes after interruption.
 - [x] Verify the basic compile-then-upload prompt with a physical board in an AI client (compile and upload succeeded, confirmed by the user).
 - [x] Repeat the ESP32 upload in an AI client after the reference-copy fix; confirm a successful result and matching submitted build identity (confirmed by the user: ESP32-S3 on `COM8`, profile `avi-player`, ESP32 3.3.12, GFX 1.6.9; compilation and upload returned `success`, firmware verification and reset completed, and `COM8` was rediscovered; neither the COM error nor `STALE_BUILD` recurred).
+- [x] Commit the implementation (`26ef425`).
+
+Additional manual upload regression checks:
+
 - [ ] Verify an explicitly named profile and port differing from Home/profile defaults in an AI client; confirm progress, build identity, and unchanged selections.
 - [ ] Verify stale source/artifact and target-mismatch rejection, an unavailable port, an upload failure, and cancellation in an AI client. Check Serial Monitor reuse and that interrupted uploads are not automatically retried.
-- [x] Commit the implementation (`26ef425`).
 
 Suggested commit: `Add MCP firmware upload`
 
@@ -252,7 +255,7 @@ Suggested commit: `Add MCP board-platform discovery and installation`
 Let an assistant query firmware that implements serial commands and collect a
 bounded response, enabling active diagnosis and later hardware self-tests.
 
-- [ ] Complete upload and capture hardware validation before implementing `serial_exchange`.
+- [x] Confirm baseline hardware validation for upload and capture before implementing `serial_exchange` (steps 6 and 7).
 - [ ] Reuse the reset-and-capture transport's port-open/readiness reporting for command exchange; the ordinary CLI capture transport does not provide a readiness event.
 - [ ] Add `serial_exchange` with explicit sketch, port, baud rate, command text, line ending, bounded startup/response timeouts, and input/output byte limits.
 - [ ] Send the requested command once; never replay it automatically after failure, cancellation, or reconnection. Coordinate port ownership with uploads and Serial Monitor and release resources on every exit path.
@@ -302,9 +305,9 @@ capture, diagnosis, and bounded retries on a physical microcontroller. The AI cl
 uses its own editor/filesystem tools for source changes and orchestrates individual
 bridge tools. This milestone does not require a new all-in-one MCP tool.
 
-- [ ] Complete firmware upload and serial capture hardware validation (steps 6 and 7). Start with firmware that repeatedly emits self-test results; command-driven tests follow in step 10.
+- [x] Confirm baseline firmware upload and serial capture hardware validation (steps 6 and 7).
 - [ ] Define the sketch, profile where applicable, port, baud rate, expected test results, maximum attempts, and time/output limits before the loop starts. Keep the target fixed and stop if its identity becomes ambiguous.
-- [ ] Provide a minimal validation sketch that emits a per-build identifier, a firmware-ready marker, and named PASS/FAIL results. Correlate its identifier with the compiled/uploaded artifact and repeat complete result batches so capture can observe them after upload or a port-opening reset.
+- [ ] Provide a minimal validation sketch that emits a per-build identifier, a firmware-ready marker, and named PASS/FAIL results. Correlate its identifier with the compiled/uploaded artifact and repeat complete result batches so capture can observe them after upload or a port-opening reset. Command-driven tests follow in step 10.
 - [ ] Distinguish firmware readiness from transport readiness. Treat absent readiness, incomplete or truncated results, and stale or mismatched build identifiers as inconclusive; a successful compile/upload or silent capture cannot establish runtime success.
 - [ ] Exercise deliberate bounded revisions: edit and save source, compile, upload only the successful current build, capture matching firmware results, evaluate the declared criteria, and revise only when the evidence supports a software fix.
 - [ ] Stop on success, exhausted attempts, cancellation, device removal, changed target, or a problem requiring physical intervention. Do not automatically restart the loop or replay an interrupted upload/serial command after reconnection.
