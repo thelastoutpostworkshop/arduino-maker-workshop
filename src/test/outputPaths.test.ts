@@ -34,6 +34,11 @@ function createFixture(paths: typeof path, projectPath: string, output?: string)
         path: paths,
         './extension': extension,
         './VueWebviewPanel': { VueWebviewPanel: { sendMessage: () => {} } },
+        '@microsoft/vscode-serial-monitor-api': {
+            LineEnding: { CRLF: '\r\n' },
+            Parity: { None: 'none' },
+            StopBits: { One: 'one' },
+        },
         vscode: {
             workspace: {
                 workspaceFolders: [{ uri: { fsPath: projectPath } }],

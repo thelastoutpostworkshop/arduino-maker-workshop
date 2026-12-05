@@ -59,6 +59,14 @@
 - `VueWebviewPanel` resolves `partitions.csv`, flash size, and builds the URL.
 - Webview mock data should use the same base URL constant.
 
+## AI Bridge Documentation and Prompts
+
+- The AI bridge and its user documentation are unreleased. Keep only the current launch modes and commands; do not add compatibility aliases or migration instructions for earlier branch implementations.
+- When adding, changing, or removing an MCP tool, update the tool list and limitations in `AI_ASSISTANTS.md` and the relevant prompts in `AI_PROMPTS.md` in the same change.
+- Keep both guides user-facing: `AI_ASSISTANTS.md` contains setup, tool reference, and limitations; `AI_PROMPTS.md` contains natural, copyable prompts organized around meaningful user goals. Cover every available tool through these workflows and explain the expected user-visible result. Keep test-only scenarios in `MCP_TODO.md`. Do not prefix each prompt with "Use Arduino Maker Workshop" or use fictional sketch names; refer to the user's current sketch and explain how to choose it when several are connected.
+- Explain which sketch/profile names or other inputs users must replace and any prerequisites needed to try a prompt. Document only implemented capabilities.
+- Keep the corresponding step in `MCP_TODO.md` updated. Track prompt-based manual checks separately from automated tests; leave manual checks pending until actually exercised with an AI client and any required hardware.
+
 ## Common Pitfalls
 - If you add new settings or message types, update both the extension and webview.
 - Keep ASCII when editing files unless the file already contains Unicode.

@@ -3,7 +3,7 @@
   "displayName": "Arduino Maker Workshop",
   "publisher": "TheLastOutpostWorkshop",
   "description": "The ultimate tool for makers to bring Arduino projects to life!",
-  "version": "1.1.12",
+  "version": "1.2.0",
   "engines": {
     "vscode": "^1.93.0"
   },
@@ -31,9 +31,20 @@
     "C++"
   ],
   "main": "./build/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Arduino builds execute board-package recipes. Trust this workspace before running Arduino or AI bridge operations."
+    }
+  },
   "activationEvents": [
+    "workspaceContains:*.ino",
+    "workspaceContains:*.pde",
+    "workspaceContains:sketch.yaml",
+    "workspaceContains:.vscode/arduino.json",
     "onView:quickAccessView",
     "onView:arduinoMakerWorkshop.compileOutput",
+    "onView:arduinoMakerWorkshop.aiSerialCapture",
     "onWebviewPanel:vueWebview",
     "onCommand:arduinoMakerWorkshop.decodeEsp32Backtrace",
     "onCommand:arduinoMakerWorkshop.clearCache"
@@ -52,6 +63,11 @@
           "id": "arduinoCliOutput",
           "title": "Arduino CLI Output",
           "icon": "resources/arduino.svg"
+        },
+        {
+          "id": "aiSerialCapture",
+          "title": "AI Serial Capture",
+          "icon": "resources/arduino.svg"
         }
       ]
     },
@@ -69,9 +85,41 @@
           "name": "Compile Output",
           "type": "webview"
         }
+      ],
+      "aiSerialCapture": [
+        {
+          "id": "arduinoMakerWorkshop.aiSerialCapture",
+          "name": "AI Serial Capture",
+          "type": "webview"
+        }
       ]
     },
     "commands": [
+      {
+        "command": "arduinoMakerWorkshop.showAiSerialCapture",
+        "title": "Show AI Serial Capture",
+        "category": "Arduino Maker Workshop"
+      },
+      {
+        "command": "arduinoMakerWorkshop.enableAiIntegration",
+        "title": "Enable AI Integration",
+        "category": "Arduino Maker Workshop"
+      },
+      {
+        "command": "arduinoMakerWorkshop.disableAiIntegration",
+        "title": "Disable AI Integration",
+        "category": "Arduino Maker Workshop"
+      },
+      {
+        "command": "arduinoMakerWorkshop.setupAiClient",
+        "title": "Set Up AI Client",
+        "category": "Arduino Maker Workshop"
+      },
+      {
+        "command": "arduinoMakerWorkshop.showAiSetup",
+        "title": "AI Setup Instructions",
+        "category": "Arduino Maker Workshop"
+      },
       {
         "command": "extension.openVueWebview",
         "title": "Arduino Home",
@@ -123,6 +171,12 @@
         "category": "Arduino"
       }
     ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "arduinoMakerWorkshop.aiBridge",
+        "label": "Arduino Maker Workshop"
+      }
+    ],
     "menus": {
       "explorer/context": [
         {
@@ -135,6 +189,12 @@
     "configuration": {
       "title": "Arduino Maker Workshop",
       "properties": {
+        "arduinoMakerWorkshop.ai.enabled": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": false,
+          "markdownDescription": "Enable the local AI assistant bridge in trusted Arduino workspaces on this computer and VS Code profile. Remembers your choice across reloads and restarts. Configure your AI client once from the AI Integration page."
+        },
         "arduinoMakerWorkshop.arduinoCLI.executable": {
           "type": "string",
           "scope": "machine",
@@ -209,12 +269,15 @@
   ],
   "scripts": {
     "vscode:prepublish": "npm run compile && npm run build:vue",
-    "compile": "vite build",
-    "watch": "vite build --watch",
-    "package": "vite build --mode production",
+    "compile": "vite build && npm run build:ai",
+    "build:ai": "vite build --config vite.ai.config.ts",
+    "watch": "node scripts/watch.mjs",
+    "package": "vite build --mode production && vite build --config vite.ai.config.ts --mode production",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src",
     "test": "vscode-test",
+    "test:ai": "npm run build:ai && tsc -p tsconfig.ai-tests.json && node --test .ai-test-build/ai/tests/*.test.js",
+    "typecheck": "tsc --noEmit",
     "test:webview": "npm --prefix vue_webview run test:e2e",
     "build:vue": "cd vue_webview && npm run build"
   },
@@ -242,6 +305,7 @@
   "dependencies": {
     "@microsoft/vscode-serial-monitor-api": "^0.1.7",
     "ansi_up": "^6.0.6",
+    "toml-eslint-parser": "^0.10.0",
     "usb": "^2.14.0",
     "which": "^4.0.0",
     "yaml": "^2.9.1"

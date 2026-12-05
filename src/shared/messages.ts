@@ -492,8 +492,72 @@ export interface BuildProfileUpdate {
   programmer?: string;
 }
 
+export interface AiIntegrationState {
+  enabled: boolean;
+  status: 'disabled' | 'waiting' | 'connecting' | 'ready' | 'error';
+  message: string;
+  nativeMcpAvailable: boolean;
+  busy?: boolean;
+}
+
+export type AiSetupClient = 'codex' | 'claude' | 'copilot';
+
+// Dedicated AI Serial Capture panel; serial text is always rendered as plain text.
+export const AI_SERIAL_CAPTURE_MESSAGES = {
+  READY: 'aiSerialCaptureReady',
+  STATE: 'aiSerialCaptureState',
+  STOP: 'aiSerialCaptureStop',
+  COPY: 'aiSerialCaptureCopy',
+  SAVE: 'aiSerialCaptureSave',
+} as const;
+
+export interface AiSerialCaptureViewState {
+  sessionId: string;
+  sketchName: string;
+  port: string;
+  baudRate: number;
+  durationLimitMs: number;
+  outputLimitBytes: number;
+  reset: boolean;
+  phase: 'preparing' | 'capturing' | 'stopping' | 'finishing' | 'success' | 'stopped' | 'failed' | 'canceled';
+  startedAt: string;
+  captureStartedAt?: string;
+  elapsedMs?: number;
+  message: string;
+  output: string;
+  stderr: string;
+  receivedBytes: number;
+  returnedBytes: number;
+  truncated: boolean;
+  stderrTruncated: boolean;
+  startupOutputMayBeIncomplete: boolean;
+  reconnectCount: number;
+  stopReason?: 'duration' | 'output_limit' | 'user_stop' | 'canceled' | 'process_exit' | 'context_changed';
+  resetOutcome?: 'not_attempted' | 'signal_sent' | 'uncertain';
+  notes: string[];
+  canStop: boolean;
+  completed: boolean;
+  actionMessage: string;
+}
+
+export type AiSerialCaptureViewRequest = { command: typeof AI_SERIAL_CAPTURE_MESSAGES.READY } | {
+  command: typeof AI_SERIAL_CAPTURE_MESSAGES.STOP | typeof AI_SERIAL_CAPTURE_MESSAGES.COPY | typeof AI_SERIAL_CAPTURE_MESSAGES.SAVE;
+  sessionId: string;
+};
+
+export interface AiSerialCaptureViewMessage {
+  command: typeof AI_SERIAL_CAPTURE_MESSAGES.STATE;
+  payload: AiSerialCaptureViewState | null;
+}
+
 // Messages exchanged between the extension and the webview
 export const ARDUINO_MESSAGES = {
+  // AI integration requests and state updates
+  AI_GET_STATE: 'aiGetState',
+  AI_SET_ENABLED: 'aiSetEnabled',
+  AI_SETUP_CLIENT: 'aiSetupClient',
+  AI_SHOW_SETUP: 'aiShowSetup',
+
   // arduino-cli commands
   CLI_BOARD_OPTIONS: 'cli_getArduinoBoardOptions',
   CLI_BOARD_OPTIONS_PROFILE: 'cli_getProfileBoardOptions',
@@ -569,6 +633,7 @@ export const ARDUINO_MESSAGES = {
   OPEN_LIBRARY: 'openExample',
   CHANGE_THEME_COLOR: "changeThemeColor",
   WEBVIEW_READY: "webviewReady",
+  WEBVIEW_HEARTBEAT_REQUEST: "webviewHeartbeatRequest",
   EXTENSION_HEARTBEAT: "extensionHeartbeat",
   LOG_DEBUG: "logDebug"
 };
