@@ -5,11 +5,8 @@ Complete each step with tests, user documentation, and a separate commit.
 
 ## Progress
 
-- [ ] 12. Per-request compile verbosity
 - [ ] 13. End-to-end development loop validation
 
-Per-request compile verbosity can be implemented independently. New tool names
-below are proposed until implemented.
 The baseline development loop (step 13) can now be validated with the existing
 upload and capture tools.
 
@@ -24,20 +21,6 @@ upload and capture tools.
 - Update the tool list and limitations in [AI_ASSISTANTS.md](AI_ASSISTANTS.md) and the relevant [user prompts](AI_PROMPTS.md) whenever an MCP tool is added, changed, or removed.
 - Organize `AI_PROMPTS.md` around meaningful user goals, covering every available tool through natural workflows with copyable prompts and expected results. State any values to replace and prerequisites; keep future tools out of the user guides until implemented.
 - Use these prompts for manual checks in an AI client and keep regression-only variants in this roadmap. Track manual checks separately from automated tests and leave them pending until actually performed.
-
-## 12. Per-request compile verbosity
-
-Let an assistant request dependency details for one compilation without requiring
-the user to change the VS Code Verbose Compile setting first.
-
-- [ ] Add an optional boolean `verbose` input to `compile_sketch`; when omitted, retain the current VS Code setting, and when supplied, apply it only to that request.
-- [ ] Preserve output limits, redaction, progress, cancellation, and build identity semantics; expose the effective verbosity and continue reporting missing or partial dependency details honestly.
-- [ ] Run automated tests for omitted/true/false values, invalid inputs, unchanged user settings, dependency reporting, and bounded verbose output.
-- [ ] Update compilation prompts and prerequisites in `AI_PROMPTS.md` so assistants can request used-dependency details without a manual setting change; update the compile behavior and limitations in `AI_ASSISTANTS.md`.
-- [ ] Verify verbose and non-verbose requests in an AI client with the saved setting in the opposite state; compare dependency results with Arduino CLI Output and confirm the setting stays unchanged.
-- [ ] Commit this step.
-
-Suggested commit: `Allow per-request MCP compile verbosity`
 
 ## 13. End-to-end development loop validation
 
