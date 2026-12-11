@@ -196,7 +196,9 @@ test('MCP negotiates supported versions and offers discovery plus eighteen expli
             try {
                 const response = await bridge.initialize(version);
                 assert.equal(response.result.protocolVersion, version === 'unsupported-version' ? '2025-06-18' : version);
-                assert.ok(response.result.instructions.includes('Call list_connected_sketches first'));
+                const openingInstructions = response.result.instructions.slice(0, 512);
+                assert.match(openingInstructions, /open Arduino sketches in VS Code.*compilation.*firmware uploads.*serial monitoring/);
+                assert.match(openingInstructions, /Call list_connected_sketches first.*sketchPath.*get_project_context/);
                 assert.equal(response.result.instructions.includes(context.sketchPath), false);
                 bridge.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
                 const listed = await bridge.waitFor(message => message.id === 1);

@@ -503,7 +503,7 @@ export interface AiIntegrationState {
 
 export type AiSetupClient = 'codex' | 'claude' | 'copilot';
 
-export const AI_CONNECTION_TEST_PROMPT = "Use the Arduino Maker Workshop MCP tools to list my connected sketches. If there's one sketch, show its path and selected board or build profile. If there are several, ask me which one to inspect. If the tool call fails, show me the error.";
+export const AI_CONNECTION_TEST_PROMPT = "Which Arduino sketches are open in VS Code? If there's one, show its path and selected board or build profile. If there are several, ask me which one to inspect. If the connection fails, show me the error.";
 
 // Dedicated AI Serial Capture panel; serial text is always rendered as plain text.
 export const AI_SERIAL_CAPTURE_MESSAGES = {

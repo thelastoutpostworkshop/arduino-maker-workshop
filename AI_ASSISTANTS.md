@@ -41,8 +41,10 @@ installation path.
 
 ## Available tools
 
-Describe what you want to do and which sketch to use. Your assistant chooses the
-tool and fills in its arguments.
+Once your client is connected and the tools are enabled, describe what you want
+to do in your own words. For example, say "Compile my current Arduino sketch."
+If several sketches are open, identify yours by path. Your AI client decides
+which tools to use for the request.
 
 | Tool | What it does |
 | --- | --- |

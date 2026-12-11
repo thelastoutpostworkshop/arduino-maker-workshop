@@ -13,6 +13,29 @@ const MAX_LINE_BYTES = 64 * 1024;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_REQUESTS = 16;
 
+const SERVER_INSTRUCTIONS = [
+    'Use the Arduino Maker Workshop tools to identify open Arduino sketches in VS Code, inspect boards, build profiles, dependencies, and connected ports, and perform requested compilation, firmware uploads, or serial monitoring and capture.',
+    'Call list_connected_sketches first, then pass the selected absolute sketchPath to other tools. Use the project requested by the user. Ask if the target is unclear.',
+    'Use get_project_context to read the selected board or build profile.',
+    'If no sketches are listed, ask the user to open a trusted local sketch and enable AI integration in VS Code.',
+    'AI operations run without extension approval dialogs. Interrupted operations are never replayed.',
+    'Firmware upload requires an explicit discovered local serial port and a successful current AI build matching the sketch/profile; it replaces the board firmware and may reset the board.',
+    'Serial capture requires an explicit discovered port, baud rate, duration and output limit; opening a port can reset some boards.',
+    'Ordinary and reset/startup capture automatically open the AI Serial Capture panel with a redacted preview.',
+    'The user can press Stop capture to return collected text early for analysis with success and stopReason user_stop; existing 1-60 second and 1-64 KiB limits still apply.',
+    'The assistant receives text only at completion, never through progress. Cancel/client disconnect remains canceled and may prevent delivery.',
+    'Closing the panel does not stop capture; its latest result stays in memory until the next capture or VS Code reload, with Copy/Save available for finished output only.',
+    'Reset and capture intentionally resets once after confirming capture is listening; it supports selected ESP32 boards on native Espressif USB Serial/JTAG ports and reports possible startup gaps.',
+    'Use start_serial_monitor and stop_serial_monitor to control the visible VS Code monitor through this integration; computer use is unnecessary.',
+    'For restart followed by persistent monitoring, wait for successful reset_and_capture_serial completion before start_serial_monitor, and never repeat the reset automatically.',
+    'A pending monitor result means its operation or cleanup has not settled; report uncertainty without another port operation. Monitor output is visible to the user, not returned as an AI transcript.',
+    'If an action is unsupported, explain the missing capability instead of falling back to computer control unless the user explicitly requested that fallback.',
+    'Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling.',
+    'Creating and duplicating preserve the current Home/default selections and never overwrite another profile.',
+    'When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles.',
+    'Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and serial-write tools are unavailable.'
+].join(' ');
+
 type RequestId = string | number | null;
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -233,8 +256,7 @@ export async function runMcpBridge(input: Readable, output: Writable, resolver: 
                 }
                 initializationRequested = true;
                 const version = PROTOCOL_VERSIONS.find(value => value === params.protocolVersion) ?? PROTOCOL_VERSIONS[0];
-                const instructions = 'Arduino Maker Workshop connects to enabled, trusted VS Code sketch windows. Call list_connected_sketches first, then pass the selected absolute sketchPath to other tools. Use the project requested by the user; ask if the target is unclear. If none are listed, enable AI integration in VS Code. AI operations run without extension approval dialogs. Interrupted operations are never replayed. Firmware upload requires an explicit discovered local serial port and a successful current AI build matching the sketch/profile; it replaces the board firmware and may reset the board. Serial capture requires an explicit discovered port, baud rate, duration and output limit; opening a port can reset some boards. Ordinary and reset/startup capture automatically open the AI Serial Capture panel with a redacted preview. The user can press Stop capture to return collected text early for analysis with success and stopReason user_stop; existing 1-60 second and 1-64 KiB limits still apply. The assistant receives text only at completion, never through progress. Cancel/client disconnect remains canceled and may prevent delivery. Closing the panel does not stop capture; its latest result stays in memory until the next capture or VS Code reload, with Copy/Save available for finished output only. Reset and capture intentionally resets once after confirming capture is listening; it supports selected ESP32 boards on native Espressif USB Serial/JTAG ports and reports possible startup gaps. Use start_serial_monitor and stop_serial_monitor to control the visible VS Code monitor through this integration; computer use is unnecessary. For restart followed by persistent monitoring, wait for successful reset_and_capture_serial completion before start_serial_monitor, and never repeat the reset automatically. A pending monitor result means its operation or cleanup has not settled; report uncertainty without another port operation. Monitor output is visible to the user, not returned as an AI transcript. If an action is unsupported, explain the missing capability instead of falling back to computer control unless the user explicitly requested that fallback. Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling. Creating and duplicating preserve the current Home/default selections and never overwrite another profile. When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles. Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and serial-write tools are unavailable.';
-                result(id, { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'arduino-maker-workshop-local', version: '1.0.0' }, instructions });
+                result(id, { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'arduino-maker-workshop-local', version: '1.0.0' }, instructions: SERVER_INSTRUCTIONS });
                 return;
             }
             case 'ping': result(id, {}); return;

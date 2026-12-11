@@ -15,10 +15,9 @@ When the AI integration page shows **Ready in VS Code**, choose your client's
 setup button and complete the steps on the page. Select **Copy test prompt** and
 paste it into that client.
 
-> Use the Arduino Maker Workshop MCP tools to list my connected sketches. If
-> there's one sketch, show its path and selected board or build profile. If
-> there are several, ask me which one to inspect. If the tool call fails, show
-> me the error.
+> Which Arduino sketches are open in VS Code? If there's one, show its path and
+> selected board or build profile. If there are several, ask me which one to
+> inspect. If the connection fails, show me the error.
 
 Open the client's tool call details. Check that Arduino Maker Workshop's
 `list_connected_sketches` returned your open sketch's path. If several sketches
