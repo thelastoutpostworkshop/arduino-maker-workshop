@@ -143,19 +143,21 @@ If you already know the library, replace `[library name]` with its installed nam
 Save your sketch and select a valid board or profile in Arduino Home first.
 
 > Compile my current sketch. If it fails, explain the most useful error to address
-> first, with its file and line number when available. If the build is stale, tell
-> me which input the result identifies. If it succeeds, show the reported flash
-> and RAM usage, generated firmware paths, and Arduino CLI version.
+> first, with its file and line number when available. If a change stops the
+> request before compilation or makes the build stale, tell me which input the
+> result identifies. If it succeeds, show the reported flash and RAM usage,
+> generated firmware paths, and Arduino CLI version.
 
 **What you get**
 
 A build result, recognized errors and warnings, and available memory and artifact
 information. Follow live output in Arduino CLI Output in VS Code through
 completion. Long logs keep the latest entries, and the result identifies any
-unavailable details. If a change made the build stale, the result reports the
-reason when available and withholds the firmware paths. Finish and save your
-changes, then request another compile. Use the upload workflow below to check
-the firmware on the board.
+unavailable details. A change during setup can stop the request before Arduino
+CLI runs. A stale build result gives the reason when available and withholds
+firmware paths. In either case, finish and save your changes, then request
+another compile. Use the upload workflow below to check the firmware on the
+board.
 
 If you need to rule out old build output, use this follow-up:
 

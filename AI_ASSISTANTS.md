@@ -131,10 +131,11 @@ Compile** to see which libraries and board platforms the build used. For
 projects that rely on a pre-compile script, use the extension's **Compile**
 command.
 
-Changes to source files or build settings can make a build stale after Arduino
-CLI finishes successfully. Arduino CLI Output and the assistant result report
-the reason when available and ask you to compile again. Firmware artifact paths
-require a current build. Saved upload-port and Serial Monitor preferences in
+Changes to source files or build settings during setup can stop the request
+before Arduino CLI starts. Changes during compilation can make the build stale
+even if Arduino CLI finishes successfully. The result reports the reason when
+available and asks you to compile again. Firmware artifact paths require a
+current build. Saved upload-port and Serial Monitor preferences in
 `.vscode/arduino.json` are outside the compile freshness check.
 
 Compile and upload progress appears in Arduino CLI Output and can be canceled

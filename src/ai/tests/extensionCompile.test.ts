@@ -5,7 +5,7 @@ import * as vm from 'node:vm';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
 import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from '../contracts';
-import { findUnsavedCompileInput, inspectProject } from '../projectInspection';
+import { describeCompileInputChange, findUnsavedCompileInput, inspectProject } from '../projectInspection';
 import { runProcess, type ProcessOptions, type ProcessResult } from '../processRunner';
 import * as redaction from '../redaction';
 import * as compileOutput from '../compileOutput';
@@ -764,7 +764,8 @@ test('assistant upload rejects missing, invalidated, changed and mismatched buil
         let target = f.target();
         if (change === 'missing') { fs.unlinkSync(path.join(target.buildPath, 'compile_result.json')); }
         if (change === 'invalidated') {
-            const stale = await f.compile(undefined, target, () => 'A sketch input changed. Compile again before using the artifacts.');
+            const callsBefore = f.calls.length;
+            const stale = await f.compile(undefined, target, () => f.calls.length > callsBefore ? 'A sketch input changed.' : undefined);
             assert.equal(stale.error?.code, 'STALE_INPUT');
         }
         if (change === 'artifact') { fs.writeFileSync(path.join(target.buildPath, 'Blink.ino.hex'), 'different firmware'); }
@@ -2144,7 +2145,8 @@ test('actual AI compilation records a matching ESP32 ELF and clears that record 
     assert.ok(marker.backtrace, 'successful AI builds must persist ELF provenance for later decoding');
     assert.match(JSON.stringify(marker.backtrace), /[a-f0-9]{64}/);
     assert.equal(target.buildFingerprint, f.target().buildFingerprint, 'clean builds must match ordinary decode requests');
-    const stale = await f.compile(undefined, target, () => 'A sketch input changed. Compile again before using the artifacts.');
+    const callsBefore = f.calls.length;
+    const stale = await f.compile(undefined, target, () => f.calls.length > callsBefore ? 'A sketch input changed.' : undefined);
     assert.equal(stale.error?.code, 'STALE_INPUT');
     const invalid = JSON.parse(fs.readFileSync(path.join(target.buildPath, 'compile_result.json'), 'utf8'));
     assert.equal(invalid.result, false);
@@ -2369,21 +2371,50 @@ test('actual extension rechecks trust after asynchronous output setup', async (t
     assert.equal(f.marker().result, false);
 });
 
+test('actual extension refuses to launch if a header is saved during build preparation', async t => {
+    const f = host(t);
+    const header = path.join(f.sketch, 'helper.h');
+    fs.writeFileSync(header, '#pragma once\n');
+    const target = f.target();
+    f.onSourceHash(async (...args) => {
+        const snapshot = await uploadArtifacts.snapshotUploadSourceHash(...args);
+        fs.appendFileSync(header, '// saved while preparing the build\n');
+        return snapshot;
+    });
+
+    const result = await f.compile(undefined, target, () => describeCompileInputChange(target, f.target()));
+
+    assert.equal(result.status, 'invalid');
+    assert.equal(result.error?.code, 'STALE_TARGET');
+    assert.match(result.error?.message ?? '', /helper\.h changed.*compile again/i);
+    assert.equal(result.exitCode, null);
+    assert.equal(result.artifacts.status, 'unavailable');
+    assert.deepEqual(f.calls, [], 'an obsolete compile must never launch');
+    assert.equal(f.statuses.at(-1)?.state, 'failure');
+    assert.match(f.statuses.at(-1)?.message ?? '', /helper\.h changed/);
+    assert.equal(f.compileStatusBarItem.text, 'idle');
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
 test('actual extension returns a stale build without showing success and preserves compiler diagnostics', async (t) => {
     const f = host(t, `
+        require('node:fs').appendFileSync('helper.h', '// edited during compilation\\n');
         process.stdout.write(("x".repeat(200)+"\\n").repeat(1200));
         process.stdout.write("Linking finished\\n");
         process.stdout.write("Sketch uses 100 bytes (10%) of program storage space. Maximum is 1000 bytes.\\n");
         process.stderr.write("Blink.ino:2:3: warning: deprecated declaration\\n");
         process.stderr.write("password=dummy-value\\n");
     `);
-    const message = 'Arduino CLI finished successfully. helper.h changed during compilation. Compile again before using the artifacts.';
-    const result = await f.compile(undefined, undefined, () => {
+    fs.writeFileSync(path.join(f.sketch, 'helper.h'), '#pragma once\n');
+    const target = f.target();
+    const message = 'Arduino CLI finished successfully, but the build could not be verified. The source file helper.h changed. Compile again before using the artifacts.';
+    const result = await f.compile(undefined, target, () => {
         assert.equal(f.marker().result, false, 'the build must remain invalid until the final check passes');
-        return message;
+        return describeCompileInputChange(target, f.target());
     });
     assert.equal(result.status, 'failed');
     assert.equal(result.exitCode, 0);
+    assert.equal(f.calls.length, 1);
     assert.equal(result.error?.code, 'STALE_INPUT');
     assert.equal(result.error?.message, message);
     assert.match(result.diagnostics.items[0]?.message ?? '', /deprecated declaration/);
@@ -2412,8 +2443,12 @@ test('actual extension shows final compiler errors after a long verbose log', as
         process.stderr.write('Blink.ino:2:3: error: missing declaration\\n');
         process.exitCode = 1;
     `);
-    const result = await f.compile(undefined, undefined, () => assert.fail('failed compiler exits must keep their own diagnostic'));
+    const result = await f.compile(undefined, undefined, () => {
+        assert.equal(f.calls.length, 0, 'failed compiler exits must keep their own diagnostic');
+        return undefined;
+    });
     assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'CLI_FAILED');
     assert.equal(result.truncated, true);
     assert.equal(result.exitCode, 1);
     assert.match(f.displayed.join(''), /Blink.ino:2:3: error: missing declaration/);

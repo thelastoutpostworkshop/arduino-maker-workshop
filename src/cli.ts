@@ -1435,8 +1435,7 @@ export class ArduinoCLI {
 		try {
 			this.writeAssistantBuildResult(target, false);
 			await compileOutputView?.prepare(title);
-			compileOutputView?.setStatus('info', 'Starting assistant compilation...');
-			compileOutputView?.showCommand(this.arduinoCLIPath, target.compileArgs.map((arg) => redactText(arg, sensitiveValues)));
+			compileOutputView?.setStatus('info', 'Preparing assistant compilation...');
 			progress({ message: title });
 			const result = await window.withProgress(
 				{ location: ProgressLocation.Notification, title, cancellable: true },
@@ -1454,6 +1453,12 @@ export class ArduinoCLI {
 							this.arduinoCLIChannel.append(text);
 							compileOutputView?.append(text);
 						};
+						const change = checkCurrent();
+						if (change) {
+							throw new AiBridgeError('STALE_TARGET', `Compilation stopped before Arduino CLI launched. ${change} Request fresh context and compile again.`);
+						}
+						compileOutputView?.setStatus('info', 'Starting assistant compilation...');
+						compileOutputView?.showCommand(this.arduinoCLIPath, target.compileArgs.map((arg) => redactText(arg, sensitiveValues)));
 						return await runProcess(this.arduinoCLIPath, target.compileArgs, {
 							cwd: target.sketchPath, signal: controller.signal, sensitiveValues, maxOutputBytes: 64 * 1024,
 							onStdout: text => { output.stdout(text); append(text); },
@@ -1471,7 +1476,7 @@ export class ArduinoCLI {
 			const upload = cliSucceeded && uploadSourceHash !== undefined
 				? await createUploadBuildRecord(target, { executable: this.arduinoCLIPath, cliVersion }, controller.signal, uploadSourceHash) : undefined;
 			const changed = cliSucceeded ? checkCurrent() : undefined;
-			const staleMessage = changed ? redactText(changed, sensitiveValues) : undefined;
+			const staleMessage = changed ? redactText(`Arduino CLI finished successfully, but the build could not be verified. ${changed} Compile again before using the artifacts.`, sensitiveValues) : undefined;
 			const status = result.canceled ? 'canceled' : cliSucceeded && !staleMessage ? 'success' : 'failed';
 			if (status === 'success' && !upload) {
 				artifacts.notes.push('Upload verification is unavailable for this build. Assistant upload requires bounded, unchanged sketch sources and a supported firmware image.');
@@ -1508,8 +1513,14 @@ export class ArduinoCLI {
 			};
 		} catch (error) {
 			const message = redactText(error instanceof Error ? error.message : String(error), sensitiveValues);
-			compileOutputView?.setStatus(controller.signal.aborted ? 'canceled' : 'failure', message);
-			const failure = empty(controller.signal.aborted ? 'canceled' : 'failed', controller.signal.aborted ? 'CANCELED' : error instanceof AiBridgeError ? error.code : 'COMPILE_FAILED', message);
+			const code = controller.signal.aborted ? 'CANCELED' : error instanceof AiBridgeError ? error.code : 'COMPILE_FAILED';
+			compileOutputView?.setStatus(code === 'CANCELED' ? 'canceled' : 'failure', message);
+			if (code === 'STALE_TARGET') {
+				compileOutputView?.appendInfo(`${message}\n`);
+				this.arduinoCLIChannel.appendLine(message);
+				progress({ message });
+			}
+			const failure = empty(code === 'CANCELED' ? 'canceled' : code === 'STALE_TARGET' ? 'invalid' : 'failed', code, message);
 			return processResult ? { ...failure, exitCode: processResult.exitCode, signal: processResult.signal,
 				stdout: processResult.stdout, stderr: processResult.stderr, truncated: processResult.truncated,
 				...output.finish({ status: failure.status, truncated: processResult.truncated }) } : failure;

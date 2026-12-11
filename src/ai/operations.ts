@@ -483,10 +483,7 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
             if (before) {
                 throw new AiBridgeError('STALE_TARGET', redactText(`${before} Request fresh context and compile again.`, sensitiveValues));
             }
-            const result = await dependencies.compile(target, signal, progress, () => {
-                const change = inputChange();
-                return change ? `Arduino CLI finished successfully, but the build could not be verified. ${change} Compile again before using the artifacts.` : undefined;
-            });
+            const result = await dependencies.compile(target, signal, progress, inputChange);
             return redactForAssistant(result, sensitiveValues);
         } finally {
             compilePending = false;
