@@ -5,7 +5,7 @@ import * as vm from 'node:vm';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
 import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from '../contracts';
-import { inspectProject } from '../projectInspection';
+import { findUnsavedCompileInput, inspectProject } from '../projectInspection';
 import { runProcess, type ProcessOptions, type ProcessResult } from '../processRunner';
 import * as redaction from '../redaction';
 import * as compileOutput from '../compileOutput';
@@ -31,11 +31,11 @@ interface TestedCli {
     arduinoCLIPath: string;
     compileOrUploadRunning: boolean;
     getCLIStatus(): { VersionString: string };
-    compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<AiOperationResult>;
+    compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
+        checkCurrent: () => string | undefined): Promise<AiOperationResult>;
     decodeBacktraceForAssistant(target: ProjectInspection, log: string, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<backtrace.BacktraceDecodeResult>;
     discoverForAssistant(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
     queryForAssistant(query: AiDiscoveryQuery, signal: AbortSignal): Promise<unknown>;
-    invalidateAssistantBuild(target: ProjectInspection): void;
     installLibraryForAssistant(target: ProjectInspection, library: string, version: string, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void, onInventory: (value: unknown, outdated?: unknown) => void): Promise<libraryInstallation.LibraryInstallationResult>;
     installPlatformForAssistant(target: ProjectInspection, platform: string, version: string, signal: AbortSignal,
@@ -215,6 +215,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         } }, './debugConfiguration': {},
         './ai/contracts': { AiBridgeError }, './ai/redaction': redaction,
         './ai/compileOutput': compileOutput, './ai/compileArtifacts': compileArtifacts,
+        './ai/projectInspection': { findUnsavedCompileInput },
         './ai/backtrace': { ...backtrace, decodeEsp32Backtrace: (options: Parameters<typeof backtrace.decodeEsp32Backtrace>[0]) => onDecode(options) },
         './ai/libraryInstallation': libraryInstallation,
         './ai/platformDiscovery': platformDiscovery,
@@ -256,7 +257,8 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     cli.getCLIStatus().VersionString = '1.5.1';
     extension.arduinoCLI = cli;
     const target = () => inspectProject({ sketchPath: sketch }, sketch);
-    const compile = (signal = new AbortController().signal, selected = target()) => cli.compileForAssistant(selected, signal, (value) => progress.push(value));
+    const compile = (signal = new AbortController().signal, selected = target(), checkCurrent: () => string | undefined = () => undefined) =>
+        cli.compileForAssistant(selected, signal, (value) => progress.push(value), checkCurrent);
     return {
         cli, sketch, configurationPath, configuration, workspace, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories, platformInventories,
         compileStatusBarItem, target, compile, captureView,
@@ -761,7 +763,10 @@ test('assistant upload rejects missing, invalidated, changed and mismatched buil
         assert.equal((await f.compile()).status, 'success');
         let target = f.target();
         if (change === 'missing') { fs.unlinkSync(path.join(target.buildPath, 'compile_result.json')); }
-        if (change === 'invalidated') { f.cli.invalidateAssistantBuild(target); }
+        if (change === 'invalidated') {
+            const stale = await f.compile(undefined, target, () => 'A sketch input changed. Compile again before using the artifacts.');
+            assert.equal(stale.error?.code, 'STALE_INPUT');
+        }
         if (change === 'artifact') { fs.writeFileSync(path.join(target.buildPath, 'Blink.ino.hex'), 'different firmware'); }
         if (change === 'source') { fs.appendFileSync(path.join(f.sketch, 'Blink.ino'), '// changed source\n'); target = f.target(); }
         if (change === 'board') { fs.writeFileSync(f.configurationPath, JSON.stringify({ board: 'arduino:avr:nano' })); target = f.target(); }
@@ -2139,7 +2144,8 @@ test('actual AI compilation records a matching ESP32 ELF and clears that record 
     assert.ok(marker.backtrace, 'successful AI builds must persist ELF provenance for later decoding');
     assert.match(JSON.stringify(marker.backtrace), /[a-f0-9]{64}/);
     assert.equal(target.buildFingerprint, f.target().buildFingerprint, 'clean builds must match ordinary decode requests');
-    f.cli.invalidateAssistantBuild(target);
+    const stale = await f.compile(undefined, target, () => 'A sketch input changed. Compile again before using the artifacts.');
+    assert.equal(stale.error?.code, 'STALE_INPUT');
     const invalid = JSON.parse(fs.readFileSync(path.join(target.buildPath, 'compile_result.json'), 'utf8'));
     assert.equal(invalid.result, false);
     assert.equal(invalid.backtrace, undefined);
@@ -2332,7 +2338,9 @@ test('actual extension rejects trust, dirty documents, forbidden argv and pre-ab
     assert.equal((await f.compile()).error?.code, 'WORKSPACE_UNTRUSTED');
     f.workspace.isTrusted = true;
     f.workspace.textDocuments.push({ isDirty: true, uri: { scheme: 'file', fsPath: path.join(f.sketch, 'Blink.ino') } });
-    assert.equal((await f.compile()).error?.code, 'UNSAVED_DOCUMENTS');
+    const dirty = await f.compile();
+    assert.equal(dirty.error?.code, 'UNSAVED_DOCUMENTS');
+    assert.match(dirty.error?.message ?? '', /Blink\.ino/);
     f.workspace.textDocuments = [];
     const target = f.target();
     target.compileArgs.splice(1, 0, '--upload');
@@ -2341,6 +2349,13 @@ test('actual extension rejects trust, dirty documents, forbidden argv and pre-ab
     assert.equal((await f.compile(controller.signal)).status, 'canceled');
     assert.equal(f.calls.length, 0);
     assert.equal(fs.existsSync(f.target().buildPath), false);
+    assert.equal(f.saves(), 0);
+});
+
+test('actual extension permits compilation with an unrelated unsaved document', async (t) => {
+    const f = host(t);
+    f.workspace.textDocuments.push({ isDirty: true, uri: { scheme: 'file', fsPath: path.join(f.sketch, 'README.md') } });
+    assert.equal((await f.compile()).status, 'success');
     assert.equal(f.saves(), 0);
 });
 
@@ -2354,14 +2369,27 @@ test('actual extension rechecks trust after asynchronous output setup', async (t
     assert.equal(f.marker().result, false);
 });
 
-test('actual extension streams late compile progress while bounding retained results before stale-input invalidation', async (t) => {
+test('actual extension returns a stale build without showing success and preserves compiler diagnostics', async (t) => {
     const f = host(t, `
         process.stdout.write(("x".repeat(200)+"\\n").repeat(1200));
         process.stdout.write("Linking finished\\n");
+        process.stdout.write("Sketch uses 100 bytes (10%) of program storage space. Maximum is 1000 bytes.\\n");
+        process.stderr.write("Blink.ino:2:3: warning: deprecated declaration\\n");
         process.stderr.write("password=dummy-value\\n");
     `);
-    const result = await f.compile();
-    assert.equal(result.status, 'success');
+    const message = 'Arduino CLI finished successfully. helper.h changed during compilation. Compile again before using the artifacts.';
+    const result = await f.compile(undefined, undefined, () => {
+        assert.equal(f.marker().result, false, 'the build must remain invalid until the final check passes');
+        return message;
+    });
+    assert.equal(result.status, 'failed');
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.error?.code, 'STALE_INPUT');
+    assert.equal(result.error?.message, message);
+    assert.match(result.diagnostics.items[0]?.message ?? '', /deprecated declaration/);
+    assert.equal(result.memory.status, 'unavailable');
+    assert.equal(result.dependencies.status, 'unavailable');
+    assert.equal(result.artifacts.status, 'unavailable');
     assert.equal(result.truncated, true);
     assert.ok(Buffer.byteLength(result.stdout) <= 64 * 1024);
     assert.ok(Buffer.byteLength(result.stderr) <= 64 * 1024);
@@ -2369,12 +2397,13 @@ test('actual extension streams late compile progress while bounding retained res
         assert.match(text, /Linking finished/);
         assert.doesNotMatch(text, /dummy-value/);
     }
-    assert.match(f.displayed.at(-1) ?? '', /compilation completed successfully/);
     assert.match(result.stderr, /password=<redacted>/);
-    f.cli.invalidateAssistantBuild(result.target);
     assert.equal(f.marker().result, false);
-    assert.equal(f.statuses.at(-1)?.state, 'failure');
-    assert.match(f.displayed.at(-1) ?? '', /Inputs changed.*Compile again/);
+    assert.ok(f.statuses.every(status => status.state !== 'success'));
+    assert.deepEqual(f.statuses.at(-1), { state: 'failure', message });
+    assert.equal(f.displayed.at(-1), `${message}\n`);
+    assert.equal(f.channel.at(-1), `${message}\n`);
+    assert.equal(f.progress.at(-1)?.message, message);
 });
 
 test('actual extension shows final compiler errors after a long verbose log', async (t) => {
@@ -2383,7 +2412,7 @@ test('actual extension shows final compiler errors after a long verbose log', as
         process.stderr.write('Blink.ino:2:3: error: missing declaration\\n');
         process.exitCode = 1;
     `);
-    const result = await f.compile();
+    const result = await f.compile(undefined, undefined, () => assert.fail('failed compiler exits must keep their own diagnostic'));
     assert.equal(result.status, 'failed');
     assert.equal(result.truncated, true);
     assert.equal(result.exitCode, 1);

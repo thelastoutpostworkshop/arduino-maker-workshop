@@ -1,12 +1,10 @@
 import { StringDecoder } from 'node:string_decoder';
 import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult, CreateBuildProfileRequest, DuplicateBuildProfileRequest, ProfileMutationResult, SelectBuildProfileRequest, ProfileSelectionResult } from './contracts';
-import { collectSensitiveValues, redactForAssistant } from './redaction';
+import { collectSensitiveValues, redactForAssistant, redactText } from './redaction';
 import { buildDependencyReport } from './dependencies';
 import { buildBoardDetails, buildLibrarySearch, buildExamples } from './discovery';
 import { AI_TOOL_NAMES, validateToolCall } from './toolInputs';
-import { unavailableCompileArtifacts } from './compileArtifacts';
-import { unavailableCompileOutput } from './compileOutput';
-import { unavailableCompileDependencies } from './compileDependencies';
+import { describeCompileInputChange, displayCompileInputPath } from './projectInspection';
 import type { BacktraceDecodeResult } from './backtrace';
 import type { LibraryInstallationResult } from './libraryInstallation';
 import { buildPlatformSearch } from './platformDiscovery';
@@ -22,7 +20,10 @@ export interface AiOperationDependencies {
     cliInfo(): { executable: string; version: string };
     hasUnsavedSketchDocuments(sketchPath: string): boolean;
     revision(): number;
-    compile(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<AiOperationResult>;
+    unsavedCompileInput(target: ProjectInspection): string | undefined;
+    compileRevision(): { revision: number; relativePath?: string };
+    compile(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
+        checkCurrent: () => string | undefined): Promise<AiOperationResult>;
     decode(target: ProjectInspection, log: string, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<BacktraceDecodeResult>;
     install(target: ProjectInspection, library: string, version: string, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<LibraryInstallationResult>;
@@ -47,7 +48,6 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     discover(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
     query(query: AiDiscoveryQuery, signal: AbortSignal): Promise<unknown>;
-    invalidateBuild(target: ProjectInspection): void;
 }
 
 /** Authorization is enforced here, independently of any client's tool annotations. */
@@ -448,40 +448,45 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
         }
         compilePending = true;
         try {
-            const initialRevision = dependencies.revision();
+            const initialRevision = dependencies.compileRevision().revision;
             const initialToolchain = JSON.stringify(dependencies.cliInfo());
-            if (dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
-                throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch documents in VS Code before compiling. Other files will not be saved.');
+            const unsaved = dependencies.unsavedCompileInput(target);
+            if (unsaved) {
+                throw new AiBridgeError('UNSAVED_DOCUMENTS', redactText(`Save ${unsaved} in VS Code before compiling.`, sensitiveValues));
             }
+            const inputChange = (): string | undefined => {
+                if (signal.aborted) { return 'The compile request was canceled.'; }
+                if (!dependencies.isTrusted()) { return 'Workspace trust changed.'; }
+                const currentPath = dependencies.activeSketchPath();
+                if (currentPath !== activePath) { return 'The active sketch changed.'; }
+                if (JSON.stringify(dependencies.cliInfo()) !== initialToolchain) { return 'The Arduino CLI executable or version changed.'; }
+                const dirty = dependencies.unsavedCompileInput(target);
+                if (dirty) { return `${dirty} has unsaved changes in VS Code.`; }
+                let current: ProjectInspection;
+                try {
+                    current = dependencies.inspect(inspectionInput, currentPath);
+                } catch {
+                    return 'The sketch inputs could no longer be inspected.';
+                }
+                const change = describeCompileInputChange(target, current);
+                if (change) { return change; }
+                const revision = dependencies.compileRevision();
+                if (revision.revision !== initialRevision) {
+                    return revision.relativePath
+                        ? `VS Code reported an input change for ${displayCompileInputPath(revision.relativePath)}.`
+                        : 'VS Code reported an input change.';
+                }
+            };
             progress({ message: 'Preparing compilation...' });
             assertAvailable();
-            const currentPath = dependencies.activeSketchPath();
-            const currentTarget = currentPath && dependencies.inspect(inspectionInput, currentPath);
-            if (!currentTarget || currentTarget.fingerprint !== target.fingerprint ||
-                dependencies.revision() !== initialRevision || JSON.stringify(dependencies.cliInfo()) !== initialToolchain || dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
-                throw new AiBridgeError('STALE_TARGET', 'The sketch or target changed before compilation. Request fresh context and retry.');
+            const before = inputChange();
+            if (before) {
+                throw new AiBridgeError('STALE_TARGET', redactText(`${before} Request fresh context and compile again.`, sensitiveValues));
             }
-            const result = await dependencies.compile(target, signal, progress);
-            if (result.status === 'success') {
-                let finalTarget: ProjectInspection | undefined;
-                try {
-                    const finalPath = dependencies.activeSketchPath();
-                    finalTarget = finalPath ? dependencies.inspect(inspectionInput, finalPath) : undefined;
-                } catch { /* Invalid or removed inputs also make the successful artifact stale. */ }
-                if (!finalTarget || finalTarget.fingerprint !== target.fingerprint || dependencies.revision() !== initialRevision || dependencies.hasUnsavedSketchDocuments(target.sketchPath) || JSON.stringify(dependencies.cliInfo()) !== initialToolchain || !dependencies.isTrusted() || signal.aborted) {
-                    try { dependencies.invalidateBuild(target); } catch {
-                        // Keep the failure result even when a changed output path cannot safely be written.
-                    }
-                    result.status = 'failed';
-                    result.error = { code: 'STALE_INPUT', message: 'Inputs changed during compilation. Compile again before using the artifacts.' };
-                    result.memory = unavailableCompileOutput(result.error.message).memory;
-                    result.dependencies = unavailableCompileDependencies(result.error.message);
-                    progress({ message: result.error.message });
-                }
-            }
-            if (result.status !== 'success') {
-                result.artifacts = unavailableCompileArtifacts(result.error?.message ?? 'Artifacts are only reported after successful compilation.');
-            }
+            const result = await dependencies.compile(target, signal, progress, () => {
+                const change = inputChange();
+                return change ? `Arduino CLI finished successfully, but the build could not be verified. ${change} Compile again before using the artifacts.` : undefined;
+            });
             return redactForAssistant(result, sensitiveValues);
         } finally {
             compilePending = false;

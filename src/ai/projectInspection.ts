@@ -10,6 +10,7 @@ const MAX_METADATA_BYTES = 1024 * 1024;
 const MAX_SOURCE_ENTRIES = 20000;
 const MAX_PROFILE_SUMMARIES = 100;
 const MAX_PROFILE_SUMMARY_DEPENDENCY_BYTES = 256 * 1024;
+const MAX_INPUT_PATH_LENGTH = 160;
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const SOURCE_EXTENSIONS = new Set(['.ino', '.pde', '.cpp', '.h', '.hpp', '.hh', '.ipp', '.tpp', '.c', '.cc', '.cxx', '.s']);
 const EXCLUDED_DIRECTORIES = new Set(['.git', '.vscode', 'node_modules']);
@@ -18,16 +19,95 @@ const EXCLUDED_DIRECTORIES = new Set(['.git', '.vscode', 'node_modules']);
 // Character classes keep the watcher as case-insensitive as the source filter.
 export const AI_INPUT_GLOB = `**/*.{${[...SOURCE_EXTENSIONS].map(extension =>
     extension.slice(1).replace(/[a-z]/g, letter => `[${letter}${letter.toUpperCase()}]`)
-).join(',')},yaml,json}`;
+).join(',')},yaml,json,[cC][sS][vV]}`;
 
 export function isAiSourceFile(filePath: string): boolean {
     return SOURCE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
+
+export function isAiBuildSource(relativePath: string): boolean {
+    return isAiSourceFile(relativePath) || relativePath.toLowerCase() === 'partitions.csv';
+}
+
 type Metadata = Record<string, unknown>;
 interface SourceMetadata {
     path: string;
     size: number;
     mtimeMs: number;
+}
+
+interface CompileInputSnapshot {
+    sources: SourceMetadata[] | undefined;
+    profileFileHash: string | undefined;
+    partitionFileStamp: string | undefined;
+}
+
+const compileInputSnapshots = new WeakMap<ProjectInspection, CompileInputSnapshot>();
+
+export function displayCompileInputPath(relativePath: string): string {
+    const displayPath = relativePath.split(path.sep).join('/').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+    return displayPath.length > MAX_INPUT_PATH_LENGTH ? `...${displayPath.slice(3 - MAX_INPUT_PATH_LENGTH)}` : displayPath;
+}
+
+export function findUnsavedCompileInput(target: ProjectInspection, documents: readonly {
+    isDirty: boolean;
+    uri: { scheme: string; fsPath: string };
+}[]): string | undefined {
+    const buildRoot = target.resolvedProfile ? path.dirname(target.buildPath) : target.buildPath;
+    for (const { isDirty, uri } of documents) {
+        if (!isDirty || uri.scheme !== 'file' || !isWithin(target.sketchPath, uri.fsPath) || isWithin(buildRoot, uri.fsPath)) {
+            continue;
+        }
+        const relative = path.relative(target.sketchPath, uri.fsPath);
+        const normalized = process.platform === 'win32' ? relative.toLowerCase() : relative;
+        if (normalized === 'sketch.yaml' || normalized === path.join('.vscode', 'arduino.json')
+            || (isAiBuildSource(relative) && !relative.split(path.sep).some(part => EXCLUDED_DIRECTORIES.has(part.toLowerCase())))) {
+            return displayCompileInputPath(relative);
+        }
+    }
+    return undefined;
+}
+
+function describeSourceChange(before: SourceMetadata[], after: SourceMetadata[]): string | undefined {
+    const previousFiles = new Map(before.map(source => [source.path, source]));
+    for (const source of after) {
+        const previous = previousFiles.get(source.path);
+        if (!previous) { return `The source file ${displayCompileInputPath(source.path)} was added.`; }
+        if (previous.size !== source.size || previous.mtimeMs !== source.mtimeMs) {
+            return `The source file ${displayCompileInputPath(source.path)} changed.`;
+        }
+        previousFiles.delete(source.path);
+    }
+    const removed = previousFiles.keys().next();
+    return removed.done ? undefined : `The source file ${displayCompileInputPath(removed.value)} was removed.`;
+}
+
+export function describeCompileInputChange(before: ProjectInspection, after: ProjectInspection): string | undefined {
+    if (before.sketchPath !== after.sketchPath) { return 'The active sketch changed.'; }
+    if (!after.canCompile) { return 'The sketch or build configuration could no longer be validated.'; }
+
+    const previous = compileInputSnapshots.get(before);
+    const current = compileInputSnapshots.get(after);
+    const profileFileChanged = previous && current && previous.profileFileHash !== current.profileFileHash;
+    const partitionFileChanged = previous && current && previous.partitionFileStamp !== current.partitionFileStamp;
+    if (before.buildFingerprint === after.buildFingerprint && !profileFileChanged && !partitionFileChanged) { return undefined; }
+
+    if (before.resolvedProfile !== after.resolvedProfile) { return 'The selected build profile changed.'; }
+    if (before.fqbn !== after.fqbn) { return 'The board or board options changed.'; }
+    if (before.buildPath !== after.buildPath) { return 'The build output path changed.'; }
+    if (before.compileArgs.includes('--optimize-for-debug') !== after.compileArgs.includes('--optimize-for-debug')) {
+        return 'The debug optimization setting changed.';
+    }
+    if (before.buildProperties.length !== after.buildProperties.length
+        || before.buildProperties.some((property, index) => property !== after.buildProperties[index])) {
+        return 'The build properties changed.';
+    }
+    if (profileFileChanged) { return 'The build profile file sketch.yaml changed.'; }
+    if (previous?.sources && current?.sources) {
+        const sourceChange = describeSourceChange(previous.sources, current.sources);
+        if (sourceChange) { return sourceChange; }
+    }
+    return 'The build inputs changed.';
 }
 
 function isRecord(value: unknown): value is Metadata {
@@ -169,7 +249,7 @@ function inspectSources(root: string, buildRoot: string, issues: AiIssue[]): Sou
                 }
                 if (stat.isDirectory()) {
                     pending.push(fullPath);
-                } else if (stat.isFile() && isAiSourceFile(entry.name)) {
+                } else if (stat.isFile() && (directory === root ? isAiBuildSource(entry.name) : isAiSourceFile(entry.name))) {
                     sources.push({ path: path.relative(root, fullPath).split(path.sep).join('/'), size: stat.size, mtimeMs: stat.mtimeMs });
                 }
             }
@@ -404,7 +484,11 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
     rejectReservedOutput(sketchPath, buildPath);
     requireOutputDirectory(buildRoot);
     requireOutputDirectory(buildPath);
-    const sources = inspectSources(sketchPath, buildRoot, issues);
+    const compileSources = inspectSources(sketchPath, buildRoot, issues);
+    // Keep persisted artifact fingerprints compatible. Upload already hashes the
+    // partition table itself, and the compile guard tracks it separately.
+    const partitionTables = compileSources?.filter(source => source.path.toLowerCase() === 'partitions.csv');
+    const sources = partitionTables?.length ? compileSources?.filter(source => isAiSourceFile(source.path)) : compileSources;
     const canCompile = issues.length === 0 && !!fqbn;
     const compileArgs: string[] = [];
     if (canCompile) {
@@ -458,7 +542,7 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
         profileBuildInputs, buildPath, sources: sources ?? null,
     })).digest('hex');
     const profileSummary = summarizeProfiles(profiles, defaultProfile, resolvedProfile);
-    return {
+    const inspection: ProjectInspection = {
         schemaVersion: 1,
         sketchPath,
         sketchName,
@@ -482,4 +566,11 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
         canCompile,
         issues,
     };
+    compileInputSnapshots.set(inspection, {
+        sources: compileSources,
+        // Arduino CLI reads the profile file itself when passed --profile.
+        profileFileHash: resolvedProfile && yamlRaw !== undefined ? createHash('sha256').update(yamlRaw).digest('hex') : undefined,
+        partitionFileStamp: partitionTables?.length ? JSON.stringify(partitionTables) : undefined,
+    });
+    return inspection;
 }

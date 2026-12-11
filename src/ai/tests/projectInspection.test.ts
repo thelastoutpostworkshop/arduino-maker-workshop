@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { AiBridgeError, AiOperationResult } from '../contracts';
 import { createAiOperationHandler } from '../operations';
-import { inspectProject } from '../projectInspection';
+import { describeCompileInputChange, displayCompileInputPath, findUnsavedCompileInput, inspectProject } from '../projectInspection';
 import { unavailableCompileOutput } from '../compileOutput';
 import { unavailableCompileArtifacts } from '../compileArtifacts';
 
@@ -245,6 +245,79 @@ test('build identity matches clean and explicit requests for the same resolved p
     assert.notEqual(inspectProject({ sketchPath: f.sketch }, f.sketch).buildFingerprint, initial.buildFingerprint);
 });
 
+test('compile input comparison ignores upload settings and identifies effective build settings', (t) => {
+    const f = fixture(t);
+    const board = 'arduino:avr:uno';
+    const inspect = () => inspectProject({ sketchPath: f.sketch }, f.sketch);
+    f.config({ board, port: 'COM1' });
+    const before = inspect();
+    f.config({ board, port: 'COM9', monitorPortSettings: { port: 'COM9', baudRate: 115200 } });
+    assert.equal(describeCompileInputChange(before, inspect()), undefined);
+
+    f.config({ board, configuration: 'cpu=atmega328' });
+    assert.match(describeCompileInputChange(before, inspect()) ?? '', /board or board options/);
+    f.config({ board, optimize_for_debug: true });
+    assert.match(describeCompileInputChange(before, inspect()) ?? '', /debug optimization/);
+    f.config({ board, output: 'new-output' });
+    assert.match(describeCompileInputChange(before, inspect()) ?? '', /output path/);
+    f.config({ board, configuration: true });
+    assert.match(describeCompileInputChange(before, inspect()) ?? '', /could no longer be validated/);
+});
+
+test('compile input comparison detects a changed profile file even when build identity matches', (t) => {
+    const f = fixture(t);
+    const inspect = () => inspectProject({ sketchPath: f.sketch }, f.sketch);
+    const yaml = 'profiles:\n  one:\n    fqbn: arduino:avr:uno\n  two:\n    fqbn: arduino:avr:nano\n';
+    f.yaml(yaml);
+    f.config({ compile_profile: 'one' });
+    const before = inspect();
+    f.yaml(`${yaml}# Updated profile file\n`);
+    const after = inspect();
+    assert.equal(after.buildFingerprint, before.buildFingerprint);
+    assert.match(describeCompileInputChange(before, after) ?? '', /profile file sketch\.yaml changed/);
+    f.config({ compile_profile: 'two' });
+    assert.match(describeCompileInputChange(before, inspect()) ?? '', /selected build profile changed/);
+});
+
+test('compile input comparison names added, changed and removed source files and tracks root partition tables', (t) => {
+    const f = fixture(t);
+    f.config({ board: 'esp32:esp32:esp32' });
+    fs.mkdirSync(path.join(f.sketch, 'src'));
+    const inspect = () => inspectProject({ sketchPath: f.sketch }, f.sketch);
+    const before = inspect();
+    const source = path.join(f.sketch, 'src', 'helper.h');
+    fs.writeFileSync(source, 'void helper();\n');
+    const added = inspect();
+    assert.match(describeCompileInputChange(before, added) ?? '', /src\/helper\.h was added/);
+    assert.ok(!JSON.stringify(added).includes('src/helper.h'));
+    fs.appendFileSync(source, 'void other();\n');
+    const changed = inspect();
+    assert.match(describeCompileInputChange(added, changed) ?? '', /src\/helper\.h changed/);
+    fs.unlinkSync(source);
+    assert.match(describeCompileInputChange(changed, inspect()) ?? '', /src\/helper\.h was removed/);
+
+    fs.writeFileSync(path.join(f.sketch, 'src', 'partitions.csv'), 'unrelated table');
+    assert.equal(describeCompileInputChange(before, inspect()), undefined);
+    fs.writeFileSync(path.join(f.sketch, 'partitions.csv'), 'firmware partition table');
+    assert.match(describeCompileInputChange(before, inspect()) ?? '', /partitions\.csv was added/);
+});
+
+test('unsaved compile input check is scoped to relevant local documents', (t) => {
+    const f = fixture(t);
+    f.yaml('profiles:\n  one:\n    fqbn: arduino:avr:uno\ndefault_profile: one\n');
+    const target = inspectProject({ sketchPath: f.sketch }, f.sketch);
+    const document = (file: string, isDirty = true, scheme = 'file') => ({ isDirty, uri: { scheme, fsPath: path.join(f.sketch, file) } });
+    const unrelated = [document('README.md'), document('build/sketch/main.ino'), document('build/build_other/main.ino'),
+        document('src/.git/main.ino'), document('node_modules/helper.h'), document('.vscode/helper.h'), document('src/partitions.csv'),
+        document('../outside.ino'), document('src/clean.h', false), document('src/virtual.h', true, 'untitled')];
+    assert.equal(findUnsavedCompileInput(target, unrelated), undefined);
+    for (const file of ['src/Helper.H', 'sketch.yaml', '.vscode/arduino.json', 'partitions.csv']) {
+        assert.equal(findUnsavedCompileInput(target, [...unrelated, document(file)]), file);
+    }
+    assert.equal(displayCompileInputPath('src/one\nline.h'), 'src/one?line.h');
+    assert.match(displayCompileInputPath(`${'a'.repeat(200)}/name.h`), /^\.\.\..*\/name\.h$/);
+});
+
 test('invalid selected profile data cannot produce executable compile arguments', (t) => {
     const f = fixture(t);
     f.yaml('profiles:\n  invalid:\n    fqbn: not-an-fqbn\n    build_properties: [42]\ndefault_profile: invalid\n');
@@ -298,17 +371,21 @@ test('header edits during assistant preflight or compilation reject stale builds
     const source = path.join(f.sketch, 'helper.hh');
     fs.writeFileSync(source, 'before\n');
     let changeDuringPreflight = true;
+    let changeSource = true;
     let compiles = 0;
-    let invalidations = 0;
     const handler = createAiOperationHandler({
         isTrusted: () => true, activeSketchPath: () => f.sketch, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
-        compile: async target => {
+        unsavedCompileInput: () => undefined, compileRevision: () => ({ revision: 0 }),
+        compile: async (target, _signal, _progress, checkCurrent) => {
             compiles++;
-            fs.appendFileSync(source, 'changed during compilation\n');
+            if (changeSource) { fs.appendFileSync(source, 'changed during compilation\n'); }
+            else { f.config({ board: 'arduino:avr:uno', port: 'COM5', monitorPortSettings: { baudRate: 115200 } }); }
+            const stale = checkCurrent();
             return {
-                schemaVersion: 1, operationId: 'simulated-operation', target, status: 'success',
+                schemaVersion: 1, operationId: 'simulated-operation', target, status: stale ? 'failed' : 'success',
+                ...(stale ? { error: { code: 'STALE_INPUT', message: stale } } : {}),
                 exitCode: 0, stdout: '', stderr: '', durationMs: 1, truncated: false, cliVersion: 'test',
                 ...unavailableCompileOutput('Simulated compile.'), artifacts: unavailableCompileArtifacts('Simulated compile.'),
             };
@@ -316,7 +393,7 @@ test('header edits during assistant preflight or compilation reject stale builds
         discover: async () => ({}), query: async () => ({}), decode: async () => { throw new Error('Unexpected decoding.'); },
         install: async () => { throw new Error('Unexpected library installation.'); },
         installPlatform: async () => { throw new Error('Unexpected platform installation.'); },
-        capture: async () => { throw new Error('Unexpected serial capture.'); }, invalidateBuild: () => { invalidations++; },
+        capture: async () => { throw new Error('Unexpected serial capture.'); },
         resetCapture: async () => { throw new Error('Unexpected reset and capture.'); },
         startMonitor: async () => { throw new Error('Unexpected monitor start.'); },
         stopMonitor: async () => { throw new Error('Unexpected monitor stop.'); },
@@ -335,8 +412,11 @@ test('header edits during assistant preflight or compilation reject stale builds
     const result = await compile() as AiOperationResult;
     assert.equal(result.status, 'failed');
     assert.equal(result.error?.code, 'STALE_INPUT');
+    assert.match(result.error?.message ?? '', /helper\.hh changed/);
     assert.equal(compiles, 1);
-    assert.equal(invalidations, 1, 'a header changed during compilation must invalidate its artifacts');
+
+    changeSource = false;
+    assert.equal((await compile() as AiOperationResult).status, 'success', 'a saved port-only update must preserve the build');
 });
 
 test('only current build output is excluded; old output directories become tracked sources', (t) => {

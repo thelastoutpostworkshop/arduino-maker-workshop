@@ -30,6 +30,7 @@ import { prepareProfileMutation, commitProfileMutation } from './ai/profileManag
 import { parseProfileCompilation, readProfileCompilationOutput } from './ai/profileCompilation';
 import { findProfilePlatformIndexes } from './ai/profileIndexes';
 import { selectBuildProfile } from './ai/profileSelection';
+import { findUnsavedCompileInput } from './ai/projectInspection';
 
 const CPP_PROPERTIES: string = "c_cpp_properties.json";
 
@@ -1395,7 +1396,8 @@ export class ArduinoCLI {
 	}
 
 	/** The bridge passes an inspected plan, never client-provided executable/argv. */
-	public async compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<AiOperationResult> {
+	public async compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
+		checkCurrent: () => string | undefined): Promise<AiOperationResult> {
 		const operationId = randomUUID();
 		const startedAt = Date.now();
 		const cliVersion = this.cliStatus.VersionString || null;
@@ -1409,12 +1411,11 @@ export class ArduinoCLI {
 		if (!this.arduinoCLIPath) { return empty('invalid', 'CLI_NOT_READY', 'Arduino CLI is not ready.'); }
 		if (!target.canCompile || !this.isAssistantCompilePlan(target)) { return empty('invalid', 'INVALID_TARGET', 'The inspected compile plan is invalid. Request fresh project context.'); }
 		if (this.compileOrUploadRunning) { return empty('busy', 'BUSY', 'Another Arduino operation is running in this window.'); }
-		const dirtySketchDocument = workspace.textDocuments.some((document) => {
-			const relative = path.relative(target.sketchPath, document.uri.fsPath);
-			return document.isDirty && document.uri.scheme === 'file' && relative !== '..'
-				&& !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-		});
-		if (dirtySketchDocument) { return empty('invalid', 'UNSAVED_DOCUMENTS', 'Save the sketch documents before compiling. Other files will not be saved.'); }
+		const unsavedInput = findUnsavedCompileInput(target, workspace.textDocuments);
+		if (unsavedInput) {
+			const file = redactText(unsavedInput, collectSensitiveValues(target.compileArgs));
+			return empty('invalid', 'UNSAVED_DOCUMENTS', `Save ${file} in VS Code before compiling.`);
+		}
 
 		// Verbosity comes from the same VS Code setting as manual compilation.
 		// Apply it to a copy after validating the plan; it does not change build inputs.
@@ -1462,31 +1463,47 @@ export class ArduinoCLI {
 				}
 			);
 			processResult = result;
-			const status = result.canceled ? 'canceled' : result.error || result.exitCode !== 0 ? 'failed' : 'success';
-			const artifacts = status === 'success' && artifactSnapshot
+			const cliSucceeded = !result.canceled && !result.error && result.exitCode === 0;
+			const artifacts = cliSucceeded && artifactSnapshot
 				? await collectCompileArtifacts(target, artifactSnapshot)
 				: unavailableCompileArtifacts('Artifacts are only reported after successful compilation.');
-			const backtrace = status === 'success' ? await createBacktraceBuildRecord(target) : undefined;
-			const upload = status === 'success' && uploadSourceHash !== undefined
+			const backtrace = cliSucceeded ? await createBacktraceBuildRecord(target) : undefined;
+			const upload = cliSucceeded && uploadSourceHash !== undefined
 				? await createUploadBuildRecord(target, { executable: this.arduinoCLIPath, cliVersion }, controller.signal, uploadSourceHash) : undefined;
+			const changed = cliSucceeded ? checkCurrent() : undefined;
+			const staleMessage = changed ? redactText(changed, sensitiveValues) : undefined;
+			const status = result.canceled ? 'canceled' : cliSucceeded && !staleMessage ? 'success' : 'failed';
 			if (status === 'success' && !upload) {
 				artifacts.notes.push('Upload verification is unavailable for this build. Assistant upload requires bounded, unchanged sketch sources and a supported firmware image.');
 			}
-			this.writeAssistantBuildResult(target, status === 'success', backtrace, upload);
-			const message = status === 'success' ? 'Assistant compilation completed successfully.' : status === 'canceled' ? 'Assistant compilation canceled.' : 'Assistant compilation failed.';
+			try {
+				this.writeAssistantBuildResult(target, status === 'success', backtrace, upload);
+			} catch (error) {
+				if (!staleMessage) { throw error; }
+				// A stale target may have lost its original output path.
+			}
+			const message = staleMessage ?? (status === 'success' ? 'Assistant compilation completed successfully.' : status === 'canceled' ? 'Assistant compilation canceled.' : 'Assistant compilation failed.');
 			compileOutputView?.setStatus(status === 'success' ? 'success' : status === 'canceled' ? 'canceled' : 'failure', message);
 			compileOutputView?.appendInfo(`${message}\n`);
+			if (staleMessage) { this.arduinoCLIChannel.appendLine(message); }
 			progress({ message });
 			if (status === 'success' && this.isCurrentAssistantTarget(target)) {
 				try { this.createIntellisenseFile(result.stdout); } catch (error) {
 					arduinoExtensionChannel.appendLine(`Assistant compile: IntelliSense update failed: ${redactText(error instanceof Error ? error.message : String(error), sensitiveValues)}`);
 				}
 			}
+			const report = output.finish({ status, truncated: result.truncated });
+			if (staleMessage) {
+				const { memory, dependencies } = unavailableCompileOutput(staleMessage);
+				report.memory = memory;
+				report.dependencies = dependencies;
+			}
 			return {
 				schemaVersion: 1, operationId, status, target, exitCode: result.exitCode, signal: result.signal,
 				stdout: result.stdout, stderr: result.stderr, truncated: result.truncated, durationMs: Date.now() - startedAt, cliVersion,
-				...output.finish({ status, truncated: result.truncated }), artifacts,
-				...(status === 'canceled' ? { error: { code: 'CANCELED', message } } : result.error ? { error: result.error }
+				...report, artifacts: staleMessage ? unavailableCompileArtifacts(staleMessage) : artifacts,
+				...(staleMessage ? { error: { code: 'STALE_INPUT', message } }
+					: status === 'canceled' ? { error: { code: 'CANCELED', message } } : result.error ? { error: result.error }
 					: status === 'failed' ? { error: { code: 'CLI_FAILED', message: `Arduino CLI exited with code ${result.exitCode}. See stderr and Arduino CLI Output.` } } : {})
 			};
 		} catch (error) {
@@ -1502,17 +1519,6 @@ export class ArduinoCLI {
 			this.compileOrUploadRunning = false;
 			// The legacy state renderer may persist a default profile. An operation-
 			// local assistant target must never change the user's saved selection.
-		}
-	}
-
-	public invalidateAssistantBuild(target: ProjectInspection): void {
-		try {
-			this.writeAssistantBuildResult(target, false);
-		} finally {
-			const message = 'Inputs changed during compilation. Compile again before using the artifacts.';
-			compileOutputView?.setStatus('failure', message);
-			compileOutputView?.appendInfo(`${message}\n`);
-			this.arduinoCLIChannel.appendLine(message);
 		}
 	}
 

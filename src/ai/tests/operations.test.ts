@@ -30,7 +30,14 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         isTrusted: () => true, activeSketchPath: () => '/sketch', isReady: () => true,
         inspect: () => target, cliInfo: () => ({ executable: '/tools/arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
-        compile: async () => { compiles++; return result(); },
+        unsavedCompileInput: () => undefined, compileRevision: () => ({ revision: 0 }),
+        compile: async (_target, _signal, _progress, checkCurrent) => {
+            compiles++;
+            const message = checkCurrent();
+            if (!message) { return result(); }
+            invalidated++;
+            return { ...result(), status: 'failed', error: { code: 'STALE_INPUT', message } };
+        },
         decode: async () => { throw new Error('Unexpected decoder invocation.'); },
         install: async () => { throw new Error('Unexpected library installation.'); },
         installPlatform: async () => { throw new Error('Unexpected platform installation.'); },
@@ -44,7 +51,7 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         upload: async () => { throw new Error('Unexpected firmware upload.'); },
         discover: async () => ({ boards: [], password: 'hidden' }),
         query: async () => ({ installed_libraries: [] }),
-        invalidateBuild: () => { invalidated++; }, ...overrides,
+        ...overrides,
     };
     return { target, dependencies, handler: createAiOperationHandler(dependencies), compiles: () => compiles, invalidated: () => invalidated };
 }
@@ -640,8 +647,8 @@ test('normal and clean compilation start automatically and return redacted compl
 });
 
 test('dirty and invalid targets never execute', async () => {
-    const dirty = fixture({ hasUnsavedSketchDocuments: () => true });
-    await assert.rejects(call(dirty), code('UNSAVED_DOCUMENTS'));
+    const dirty = fixture({ unsavedCompileInput: () => 'helper.h' });
+    await assert.rejects(call(dirty), error => error instanceof AiBridgeError && error.code === 'UNSAVED_DOCUMENTS' && error.message.includes('helper.h'));
     const invalid = fixture(); invalid.target.canCompile = false;
     await assert.rejects(call(invalid), code('INVALID_TARGET'));
     assert.equal(dirty.compiles() + invalid.compiles(), 0);
@@ -651,7 +658,8 @@ test('target and executable changes during preflight invalidate the request', as
     const changed = fixture();
     // Return immutable inspection snapshots as the real inspector does.
     const original = { ...changed.target };
-    changed.target.fingerprint = 'changed';
+    changed.target.fqbn = 'arduino:avr:mega';
+    changed.target.buildFingerprint = 'changed';
     let inspections = 0;
     changed.dependencies.inspect = () => ++inspections === 1 ? original : changed.target;
     await assert.rejects(call(changed), code('STALE_TARGET'));
@@ -690,34 +698,39 @@ test('concurrent compiles are rejected while compilation is running and lock is 
     assert.equal((await call(f) as AiOperationResult).status, 'success');
 });
 
-test('source changes and invalid metadata during compilation invalidate successful artifacts', async () => {
+test('compile ignores unrelated edits and project setting changes outside the build', async () => {
     let revision = 0;
-    const f = fixture({ revision: () => revision });
+    let port = 'COM3';
+    const f = fixture({ revision: () => revision, hasUnsavedSketchDocuments: () => true });
+    f.dependencies.inspect = () => ({ ...f.target, port, fingerprint: port });
     const compile = f.dependencies.compile;
-    f.dependencies.compile = async (...args) => { const result = await compile(...args); revision++; return result; };
+    f.dependencies.compile = async (...args) => { port = 'COM4'; revision++; return compile(...args); };
+    assert.equal((await call(f) as AiOperationResult).status, 'success');
+});
+
+test('compile reports a source event, invalid metadata or a newly dirty input', async () => {
+    let revision = 0;
+    const f = fixture({ compileRevision: () => ({ revision, relativePath: 'helper.h' }) });
+    const compile = f.dependencies.compile;
+    f.dependencies.compile = async (...args) => { revision++; return compile(...args); };
     const result = await call(f) as AiOperationResult;
     assert.equal(result.error?.code, 'STALE_INPUT');
-    assert.equal(result.memory.status, 'unavailable');
-    assert.equal(result.memory.flash, undefined);
-    assert.equal(result.dependencies.status, 'unavailable');
-    assert.deepEqual(result.dependencies.libraries, []);
-    assert.deepEqual(result.dependencies.platforms, []);
-    assert.equal(result.artifacts.status, 'unavailable');
-    assert.deepEqual(result.artifacts.files, []);
-    assert.equal(result.diagnostics.items.length, 1, 'diagnostics still describe the attempted build');
+    assert.match(result.error?.message ?? '', /VS Code reported an input change for .*helper\.h/);
     assert.equal(f.invalidated(), 1);
     const missing = fixture();
     let compiled = false;
     const run = missing.dependencies.compile;
-    missing.dependencies.compile = async (...args) => { const value = await run(...args); compiled = true; return value; };
+    missing.dependencies.compile = async (...args) => { compiled = true; return run(...args); };
     missing.dependencies.inspect = () => { if (compiled) { throw new Error('removed'); } return missing.target; };
     assert.equal((await call(missing) as AiOperationResult).status, 'failed');
     assert.equal(missing.invalidated(), 1);
     let dirty = false;
-    const unsaved = fixture({ hasUnsavedSketchDocuments: () => dirty });
+    const unsaved = fixture({ unsavedCompileInput: () => dirty ? 'helper.h' : undefined });
     const originalCompile = unsaved.dependencies.compile;
-    unsaved.dependencies.compile = async (...args) => { const value = await originalCompile(...args); dirty = true; return value; };
-    assert.equal((await call(unsaved) as AiOperationResult).error?.code, 'STALE_INPUT');
+    unsaved.dependencies.compile = async (...args) => { dirty = true; return originalCompile(...args); };
+    const unsavedResult = await call(unsaved) as AiOperationResult;
+    assert.equal(unsavedResult.error?.code, 'STALE_INPUT');
+    assert.match(unsavedResult.error?.message ?? '', /helper\.h.*unsaved changes/);
 });
 
 function decoded(target: ProjectInspection): BacktraceDecodeResult {

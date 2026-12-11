@@ -62,7 +62,7 @@ which tools to use for the request.
 | `create_build_profile` | Compiles a target and saves its board options and pinned dependencies as a new profile. |
 | `duplicate_build_profile` | Copies an existing profile's declared settings without compiling. |
 | `select_build_profile` | Makes an existing profile active in Arduino Home. |
-| `compile_sketch` | Builds a sketch, with an optional clean build, and reports diagnostics, memory usage, dependencies, and artifacts when available. |
+| `compile_sketch` | Builds a sketch, with an optional clean build, and reports diagnostics, memory usage, and dependencies when available. Lists new or changed artifacts for a current build. |
 | `upload_sketch` | Uploads a current AI build over a detected local serial port. |
 | `decode_esp32_backtrace` | Uses the matching ESP32 build to resolve crash addresses to functions and source locations. |
 | `capture_serial_output` | Collects a bounded serial transcript for analysis. |
@@ -130,6 +130,12 @@ Save your sketch and set the build output inside its folder. Enable **Verbose
 Compile** to see which libraries and board platforms the build used. For
 projects that rely on a pre-compile script, use the extension's **Compile**
 command.
+
+Changes to source files or build settings can make a build stale after Arduino
+CLI finishes successfully. Arduino CLI Output and the assistant result report
+the reason when available and ask you to compile again. Firmware artifact paths
+require a current build. Saved upload-port and Serial Monitor preferences in
+`.vscode/arduino.json` are outside the compile freshness check.
 
 Compile and upload progress appears in Arduino CLI Output and can be canceled
 in VS Code. Request interrupted operations again when ready. They are never

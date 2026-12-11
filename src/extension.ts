@@ -9,8 +9,8 @@ import { CliOutputView } from "./cliOutputView";
 import { AiSerialCaptureView } from './aiSerialCaptureView';
 import { registerAiConnection } from './ai/connection';
 import { createAiOperationHandler } from './ai/operations';
-import { AI_INPUT_GLOB, inspectProject, isAiSourceFile } from './ai/projectInspection';
-import { ProjectInspection, type ProfileSelectionResult } from './ai/contracts';
+import { AI_INPUT_GLOB, findUnsavedCompileInput, inspectProject, isAiBuildSource } from './ai/projectInspection';
+import type { ProfileSelectionResult } from './ai/contracts';
 
 const os = require('os');
 const path = require('path');
@@ -106,27 +106,13 @@ async function ensureSerialMonitorAvailable(): Promise<void> {
 export async function activate(context: ExtensionContext) {
 	let aiReady = false;
 	let aiRevision = 0;
+	let aiCompileRevision: { revision: number; relativePath?: string } = { revision: 0 };
 	let aiCompileOutput: string | undefined;
 	const activeSketchPath = () => workspace.workspaceFolders?.[0]?.uri.scheme === 'file'
 		? workspace.workspaceFolders[0].uri.fsPath : undefined;
 	const isWithin = (root: string, candidate: string) => {
 		const relative = path.relative(root, candidate);
 		return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
-	};
-	const affectsAiInput = (filePath: string) => {
-		const root = activeSketchPath();
-		if (!root || !isWithin(root, filePath) || (aiCompileOutput && isWithin(aiCompileOutput, filePath))) {
-			return false;
-		}
-		const relative = path.relative(root, filePath);
-		if (relative.split(path.sep).some((part: string) => part === '.git' || part === 'node_modules')) {
-			return false;
-		}
-		return isAiSourceFile(filePath) ||
-			relative === 'sketch.yaml' || relative === path.join('.vscode', 'arduino.json');
-	};
-	const invalidateAssistantBuild = (target: ProjectInspection) => {
-		arduinoCLI.invalidateAssistantBuild(target);
 	};
 	const aiHandler = createAiOperationHandler({
 		isTrusted: () => workspace.isTrusted,
@@ -137,9 +123,11 @@ export async function activate(context: ExtensionContext) {
 		hasUnsavedSketchDocuments: (root) => workspace.textDocuments.some((document) =>
 			document.isDirty && document.uri.scheme === 'file' && isWithin(root, document.uri.fsPath)),
 		revision: () => aiRevision,
-		compile: async (target, signal, progress) => {
-			aiCompileOutput = target.buildPath;
-			try { return await arduinoCLI.compileForAssistant(target, signal, progress); }
+		unsavedCompileInput: (target) => findUnsavedCompileInput(target, workspace.textDocuments),
+		compileRevision: () => aiCompileRevision,
+		compile: async (target, signal, progress, checkCurrent) => {
+			aiCompileOutput = target.resolvedProfile ? path.dirname(target.buildPath) : target.buildPath;
+			try { return await arduinoCLI.compileForAssistant(target, signal, progress, checkCurrent); }
 			finally { aiCompileOutput = undefined; }
 		},
 		createProfile: async (target, request, signal, progress, assertCurrent) => {
@@ -199,7 +187,6 @@ export async function activate(context: ExtensionContext) {
 					}
 				}
 			}),
-		invalidateBuild: invalidateAssistantBuild,
 	});
 	const aiConnection = registerAiConnection(context, {
 		handler: aiHandler,
@@ -211,9 +198,28 @@ export async function activate(context: ExtensionContext) {
 	});
 	context.subscriptions.push(aiConnection);
 	const aiInputWatcher = workspace.createFileSystemWatcher(AI_INPUT_GLOB);
-	const onAiInputChanged = (uri: Uri) => { if (affectsAiInput(uri.fsPath)) { aiRevision++; } };
+	const onAiInputChanged = (uri: Uri, contentChanged = true) => {
+		const root = activeSketchPath();
+		if (uri.scheme !== 'file' || !root || !isWithin(root, uri.fsPath) || (aiCompileOutput && isWithin(aiCompileOutput, uri.fsPath))) {
+			return;
+		}
+		const relativePath: string = path.relative(root, uri.fsPath);
+		const parts = relativePath.toLowerCase().split(path.sep);
+		if (parts.includes('.git') || parts.includes('node_modules')) { return; }
+
+		const source = isAiBuildSource(relativePath);
+		const metadataPath = process.platform === 'win32' ? relativePath.toLowerCase() : relativePath;
+		const sketchYaml = metadataPath === 'sketch.yaml';
+		if (source || sketchYaml || metadataPath === path.join('.vscode', 'arduino.json')) { aiRevision++; }
+
+		// Arduino JSON is resolved into a fixed compile command. Compare its effective
+		// settings in the compile guard so port and monitor writes can pass.
+		if (contentChanged && (sketchYaml || (source && !parts.includes('.vscode')))) {
+			aiCompileRevision = { revision: aiCompileRevision.revision + 1, relativePath };
+		}
+	};
 	context.subscriptions.push(aiInputWatcher, aiInputWatcher.onDidChange(onAiInputChanged), aiInputWatcher.onDidCreate(onAiInputChanged), aiInputWatcher.onDidDelete(onAiInputChanged));
-	context.subscriptions.push(workspace.onDidChangeTextDocument((event) => onAiInputChanged(event.document.uri)));
+	context.subscriptions.push(workspace.onDidChangeTextDocument((event) => onAiInputChanged(event.document.uri, event.contentChanges.length > 0)));
 	let resolveExtensionReady!: (ready: boolean) => void;
 	const extensionReady = new Promise<boolean>((resolve) => {
 		resolveExtensionReady = resolve;
@@ -304,7 +310,7 @@ export async function activate(context: ExtensionContext) {
 
 			// Listen to file modifications
 			workspace.onDidChangeTextDocument((event) => {
-				if (isWatchedExtension(event.document.uri.fsPath)) {
+				if (event.contentChanges.length > 0 && isWatchedExtension(event.document.uri.fsPath)) {
 					// A source file has changed, recompile is necessary
 					arduinoCLI.setBuildResult(false);
 					updateStateCompileUpload();

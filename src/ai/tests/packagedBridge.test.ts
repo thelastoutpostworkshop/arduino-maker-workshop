@@ -83,6 +83,7 @@ async function fixture() {
         isTrusted: () => true, activeSketchPath: () => sketchPath, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
+        unsavedCompileInput: () => undefined, compileRevision: () => ({ revision: 0 }),
         startMonitor: (_target, request, signal, progress, assertCurrent) => monitor('start', request, signal, progress, assertCurrent),
         stopMonitor: (_target, request, signal, progress, assertCurrent) => monitor('stop', request, signal, progress, assertCurrent),
         createProfile: (target, request, signal, progress, guard) => mutateProfile('create', target, request, signal, progress, guard),
@@ -110,7 +111,7 @@ async function fixture() {
         },
         discover: async kind => kind === 'cores'
             ? { platforms: [{ id: 'arduino:avr', installed_version: '1.8.6' }] }
-            : kind === 'libraries' ? { installed_libraries: [] } : { kind, entries: [] }, invalidateBuild: () => {},
+            : kind === 'libraries' ? { installed_libraries: [] } : { kind, entries: [] },
         query: async query => {
             queries.push(query);
             if (query.kind === 'boardDetails') {
@@ -232,7 +233,7 @@ async function fixture() {
                 durationMs: 100, cliVersion: 'test', notes: ['The currently running firmware is not verified.'],
                 ...(mode === 'failure' ? { error: { code: 'UPLOAD_FAILED', message: 'Fixture upload failed.' } } : {}) };
         },
-        compile: async (target, signal, progress) => {
+        compile: async (target, signal, progress, checkCurrent) => {
             compiles++;
             progress({ message: 'Simulated extension compiler starting.' });
             await fs.mkdir(target.buildPath, { recursive: true });
@@ -260,6 +261,7 @@ async function fixture() {
             activeCompile = running;
             const result = await running;
             const status = result.canceled ? 'canceled' : result.exitCode === 0 ? 'success' : 'failed';
+            if (status === 'success') { assert.equal(checkCurrent(), undefined); }
             return {
                 schemaVersion: 1, operationId: 'simulated-operation', target,
                 status,
