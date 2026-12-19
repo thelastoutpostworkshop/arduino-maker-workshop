@@ -1,10 +1,10 @@
 {
   "cli_status": {
     "Application": "arduino-cli",
-    "VersionString": "1.6.0",
-    "Commit": "50a0e80da",
+    "VersionString": "1.6.1",
+    "Commit": "36efbd95c",
     "Status": "",
-    "Date": "2026-11-10T15:30:44Z"
+    "Date": "2026-12-17T17:12:47Z"
   },
   "status": "1"
 }
