@@ -71,6 +71,7 @@ test('retains bounded UTF-8 tails and reports truncation on both streams', async
     const result = await fixture('process.stdout.write("start"+("x".repeat(100)+"\\n").repeat(200)+"\\u00e9-tail"); process.stderr.write(("y".repeat(100)+"\\n").repeat(200)+"error-tail");', { maxOutputBytes: 128 });
     assert.equal(result.exitCode, 0);
     assert.equal(result.truncated, true);
+    assert.ok(!result.linesOmitted);
     assert.ok(Buffer.byteLength(result.stdout) <= 128);
     assert.ok(Buffer.byteLength(result.stderr) <= 128);
     assert.ok(Buffer.byteLength(result.output) <= 128);
@@ -176,11 +177,28 @@ test('omits oversized lines without emitting a credential prefix and resumes aft
     });
     assert.equal(result.exitCode, 0);
     assert.equal(result.truncated, true);
+    assert.equal(result.linesOmitted, true);
     assert.ok(visible.includes('output line omitted'));
     assert.ok(visible.endsWith('safe final line\n'));
     assert.ok(!visible.includes('password=') && !visible.includes('dummy-long-secret'));
     assert.ok(Buffer.byteLength(visible) < 128);
     assert.ok(Buffer.byteLength(result.stdout) <= 128);
+});
+
+test('long compiler lines reach callbacks intact even when the retained tail is small', async () => {
+    const lines: string[] = [];
+    const result = await fixture('console.log("avr-gcc -c " + "-Ipath ".repeat(12000) + "main.c")', {
+        maxOutputBytes: 128, maxLineBytes: 100000, onStdout: text => lines.push(text),
+    });
+    assert.equal(result.truncated, true);
+    assert.ok(!result.linesOmitted);
+    assert.deepEqual(lines, ['avr-gcc -c ' + '-Ipath '.repeat(12000) + 'main.c\n']);
+});
+
+test('exceeding the redaction budget reports omitted live output', async () => {
+    const result = await fixture('console.log("must not be visible")', { sensitiveValues: ['x'.repeat(4097)] });
+    assert.equal(result.linesOmitted, true);
+    assert.doesNotMatch(result.stdout, /must not be visible/);
 });
 
 test('omits an oversized unterminated line and reports truncation at EOF', async () => {

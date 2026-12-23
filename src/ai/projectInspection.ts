@@ -339,6 +339,16 @@ function validateInput(input: InspectionInput): void {
     }
 }
 
+/** Check window scope without rescanning the source tree for every page of a saved log. */
+export function resolveActiveSketch(requestedPath: string, activeSketchPath: string): string {
+    const active = canonicalDirectory(activeSketchPath, 'Active sketch');
+    const sketchPath = canonicalDirectory(requestedPath, 'sketchPath');
+    if (path.relative(active, sketchPath) !== '') {
+        throw new AiBridgeError('OUT_OF_SCOPE', 'sketchPath must identify the active sketch directory. Switching workspace folders is not supported by this operation.');
+    }
+    return sketchPath;
+}
+
 /**
  * Inspect only the explicitly identified active sketch. No VS Code state, CLI process,
  * repair, migration, or filesystem write is performed. Callers must redact execution
@@ -346,11 +356,7 @@ function validateInput(input: InspectionInput): void {
  */
 export function inspectProject(input: InspectionInput, activeSketchPath: string): ProjectInspection {
     validateInput(input);
-    const active = canonicalDirectory(activeSketchPath, 'Active sketch');
-    const sketchPath = canonicalDirectory(input.sketchPath, 'sketchPath');
-    if (path.relative(active, sketchPath) !== '') {
-        throw new AiBridgeError('OUT_OF_SCOPE', 'sketchPath must identify the active sketch directory. Switching workspace folders is not supported by this operation.');
-    }
+    const sketchPath = resolveActiveSketch(input.sketchPath, activeSketchPath);
     const sketchName = path.basename(sketchPath);
     const mainFile = scopedPath(sketchPath, path.join(sketchPath, `${sketchName}.ino`), 'Sketch file');
     try {

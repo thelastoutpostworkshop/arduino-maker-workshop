@@ -107,7 +107,7 @@ export class CompileDependenciesCollector {
         }
     }
 
-    public finish(input: { status: OperationStatus; truncated: boolean; incomplete: boolean }): CompileDependenciesReport {
+    public finish(input: { status: OperationStatus; incomplete: boolean }): CompileDependenciesReport {
         if (this.result) { return this.result; }
         const notes = ['Only dependency usage recognized in this compiler invocation is included; installed or declared dependencies are not substituted.'];
         let partial = false;
@@ -123,9 +123,9 @@ export class CompileDependenciesCollector {
             partial = true;
             notes.push('Some used dependencies have no reported version or installation path.');
         }
-        if (input.truncated || input.incomplete) {
+        if (input.incomplete) {
             partial = true;
-            notes.push('Compiler output was truncated or omitted; recognized live usage was collected separately and may be incomplete.');
+            notes.push('Some live compiler output was omitted. Dependency usage may be incomplete.');
         }
         if (input.status !== 'success') {
             partial = true;

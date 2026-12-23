@@ -9,6 +9,7 @@ import { CliOutputView } from "./cliOutputView";
 import { AiSerialCaptureView } from './aiSerialCaptureView';
 import { registerAiConnection } from './ai/connection';
 import { createAiOperationHandler } from './ai/operations';
+import { CompileLogStore } from './ai/compileLog';
 import { AI_INPUT_GLOB, findUnsavedCompileInput, inspectProject, isAiBuildSource } from './ai/projectInspection';
 import type { ProfileSelectionResult } from './ai/contracts';
 
@@ -115,7 +116,9 @@ export async function activate(context: ExtensionContext) {
 	let aiCompileOutput: string | undefined;
 	const activeSketchPath = () => workspace.workspaceFolders?.[0]?.uri.scheme === 'file'
 		? workspace.workspaceFolders[0].uri.fsPath : undefined;
+	const compileLogs = new CompileLogStore();
 	const aiHandler = createAiOperationHandler({
+		compileLogs,
 		isTrusted: () => workspace.isTrusted,
 		activeSketchPath,
 		isReady: () => aiReady,
@@ -128,7 +131,7 @@ export async function activate(context: ExtensionContext) {
 		compileRevision: () => aiCompileRevision,
 		compile: async (target, signal, progress, checkCurrent) => {
 			aiCompileOutput = target.resolvedProfile ? path.dirname(target.buildPath) : target.buildPath;
-			try { return await arduinoCLI.compileForAssistant(target, signal, progress, checkCurrent); }
+			try { return await arduinoCLI.compileForAssistant(target, signal, progress, checkCurrent, compileLogs); }
 			finally { aiCompileOutput = undefined; }
 		},
 		createProfile: async (target, request, signal, progress, assertCurrent) => {
@@ -194,6 +197,7 @@ export async function activate(context: ExtensionContext) {
 		ready: () => aiReady,
 		activeSketchPath,
 		onStateChanged: (state) => {
+			if (state.status !== 'ready') { compileLogs.clear(); }
 			if (VueWebviewPanel.currentPanel) {
 				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.AI_GET_STATE, payload: state, errorMessage: '' });
 			}

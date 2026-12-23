@@ -149,7 +149,7 @@ test('global packaged bridge lists and routes changing connected sketches withou
     const f = await fixture(t);
     const tools = await f.request('tools/list');
     assert.deepEqual(tools.result.tools.map((tool: any) => tool.name).sort(),
-        ['capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_project_context', 'install_library', 'install_platform', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch']);
+        ['capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch']);
     assertSketches(await f.list(), []);
     assertSketches(await f.request('tools/call', { name: 'list_connected_sketches' }), []);
 

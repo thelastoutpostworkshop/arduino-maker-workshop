@@ -152,8 +152,8 @@ Save your sketch and select a valid board or profile in Arduino Home first.
 
 A build result, recognized errors and warnings, and available memory and artifact
 information. Follow live output in Arduino CLI Output in VS Code through
-completion. Long logs keep the latest entries, and the result identifies any
-unavailable details. A change during setup can stop the request before Arduino
+completion. The assistant gets a short preview and can request specific lines
+from the log. A change during setup can stop the request before Arduino
 CLI runs. A stale build result gives the reason when available and withholds
 firmware paths. In either case, finish and save your changes, then request
 another compile. Use the upload workflow below to check the firmware on the
@@ -166,6 +166,34 @@ If you need to rule out old build output, use this follow-up:
 
 This requests a clean compilation. Artifact paths cover newly produced or changed
 files from a successful current build; unchanged cached files can be omitted.
+
+## Investigate a build without compiling again
+
+Use these follow-ups in the same conversation after your assistant compiles
+your current sketch. Keep the sketch connected and use the latest build,
+even if it failed. The assistant uses the build's operation ID for you.
+
+> Show only the errors from that build. Which one should I fix first?
+
+> Show only the warnings from that build. Group repeated warnings by source file.
+
+> Show the errors, warnings, and notes for [source file] from that build. Include
+> the line numbers and explain how the messages are related.
+
+> Show me the last 100 lines of that build in order, including any output the
+> diagnostics parser missed.
+
+Replace `[source file]` with the filename or a path ending in that filename.
+For the next prompt, enable **Verbose Compile** before building. A clean build
+helps when the compiler would otherwise reuse a cached object file.
+
+> Show the complete compiler command for [source file] from that build. Join
+> any split pieces and point out the include paths and compiler flags. If the
+> log has no matching command, tell me why that might be. Do not rebuild.
+
+These requests return matching lines from the same redacted log. Warnings
+must have been emitted by the compiler. If anything was omitted, the assistant
+can check the [compiler log limits](AI_ASSISTANTS.md#read-the-compiler-log).
 
 ## Try my changes on the board
 

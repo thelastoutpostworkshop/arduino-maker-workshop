@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { createAiIpcServer } from '../ipcServer';
@@ -17,6 +18,7 @@ import { installPlatformForTarget } from '../platformInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
 import type { ResetSerialCaptureResult } from '../resetSerialCapture';
 import { CompileOutputCollector } from '../compileOutput';
+import { CompileLogStore } from '../compileLog';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts } from '../compileArtifacts';
 
 async function fixture() {
@@ -79,7 +81,9 @@ async function fixture() {
             ...(mode === 'failure' ? { error: { code: 'PROFILE_EXISTS', message: 'Destination already exists.' } } : {}),
             notes: ['Existing profiles and the current selection are preserved.'] };
     };
+    const compileLogs = new CompileLogStore();
     const handler = createAiOperationHandler({
+        compileLogs,
         isTrusted: () => true, activeSketchPath: () => sketchPath, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
@@ -239,9 +243,13 @@ async function fixture() {
             await fs.mkdir(target.buildPath, { recursive: true });
             const snapshot = await snapshotCompileArtifacts(target);
             const output = new CompileOutputCollector(target.sketchPath);
+            const operationId = randomUUID();
+            const log = compileLogs.begin(target.sketchPath, operationId);
             const code = mode === 'success' ? `
                 require('node:fs').writeFileSync(process.argv[1], 'firmware-${compiles}');
                 console.log('compiled');
+                console.log('avr-g++ -c -DAPI_KEY=dummy-secret Blink.ino.cpp -o Blink.ino.cpp.o');
+                console.log('verbose output\\n'.repeat(5000));
                 console.log('Sketch uses 1000 bytes (10%) of program storage space. Maximum is 10000 bytes.');
                 console.log('Global variables use 100 bytes (5%) of dynamic memory, leaving 1900 bytes for local variables. Maximum is 2000 bytes.');
                 console.error('Blink.ino:3:2: warning: fixture warning [-Wunused-variable]');
@@ -255,19 +263,19 @@ async function fixture() {
                 ? 'console.error("Blink.ino:5: error: fixture compile failure"); process.exitCode=2;' : 'console.log("ready"); setInterval(()=>{},1000);';
             const running = runProcess(process.execPath, ['-e', code, path.join(target.buildPath, 'Blink.ino.bin')], {
                 signal, maxOutputBytes: 64 * 1024, sensitiveValues: collectSensitiveValues(target.compileArgs),
-                onStdout: value => { output.stdout(value); if (value.includes('ready')) { started(); } },
-                onStderr: value => output.stderr(value),
+                onStdout: value => { log.append(value); output.stdout(value); if (value.includes('ready')) { started(); } },
+                onStderr: value => { log.append(value); output.stderr(value); },
             });
             activeCompile = running;
             const result = await running;
             const status = result.canceled ? 'canceled' : result.exitCode === 0 ? 'success' : 'failed';
             if (status === 'success') { assert.equal(checkCurrent(), undefined); }
             return {
-                schemaVersion: 1, operationId: 'simulated-operation', target,
+                schemaVersion: 1, operationId, target, compileLog: log.finish(result.linesOmitted),
                 status,
                 exitCode: result.exitCode, signal: result.signal, stdout: result.stdout, stderr: result.stderr,
                 durationMs: result.durationMs, truncated: result.truncated, cliVersion: 'test',
-                ...output.finish({ status, truncated: result.truncated }),
+                ...output.finish({ status, linesOmitted: result.linesOmitted }),
                 artifacts: status === 'success' ? await collectCompileArtifacts(target, snapshot)
                     : unavailableCompileArtifacts('Compilation did not succeed.'),
             };
@@ -416,7 +424,7 @@ test('standalone packaged bridge reaches extension operations and reports compil
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 21);
+        assert.equal(tools.result.tools.length, 22);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });
@@ -436,6 +444,18 @@ test('standalone packaged bridge reaches extension operations and reports compil
         ]);
         assert.equal(compile.result.structuredContent.artifacts.files[0].path, path.join(compile.result.structuredContent.target.buildPath, 'Blink.ino.bin'));
         assert.deepEqual(JSON.parse(compile.result.content[0].text), compile.result.structuredContent);
+        const { operationId, compileLog, truncated, stdout } = compile.result.structuredContent;
+        assert.ok(compileLog.complete && truncated && Buffer.byteLength(stdout) <= 2048);
+        assert.doesNotMatch(stdout, /avr-g\+\+/);
+        const readLog = async (id: number, operationId: string, filter: string, file?: string) =>
+            (await f.request(id, 'tools/call', { name: 'get_compile_log', arguments: { sketchPath: f.sketchPath, operationId, filter, file } })).result;
+        const invocation = await readLog(40, operationId, 'invocation', 'Blink.ino');
+        assert.equal(invocation.isError, false);
+        assert.equal(invocation.structuredContent.output.trim(), 'avr-g++ -c -DAPI_KEY=<redacted> Blink.ino.cpp -o Blink.ino.cpp.o');
+        assert.doesNotMatch(JSON.stringify(invocation), /dummy-secret/);
+        const warning = await readLog(41, operationId, 'warnings', 'Blink.ino');
+        assert.match(warning.structuredContent.output, /fixture warning/);
+        assert.equal(f.compiles(), 1);
         assert.ok(f.notifications.some(frame => frame.method === 'notifications/progress'));
         f.mode('failure');
         const failure = await f.request(5, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath } });
@@ -447,6 +467,11 @@ test('standalone packaged bridge reaches extension operations and reports compil
         assert.equal(failure.result.structuredContent.memory.status, 'unavailable');
         assert.equal(failure.result.structuredContent.dependencies.status, 'unavailable');
         assert.deepEqual(failure.result.structuredContent.artifacts.files, []);
+        const stale = await readLog(42, operationId, 'warnings');
+        assert.equal(stale.structuredContent.error.code, 'COMPILE_LOG_UNAVAILABLE');
+        const errors = await readLog(43, failure.result.structuredContent.operationId, 'errors');
+        assert.equal(errors.isError, false);
+        assert.match(errors.structuredContent.output, /fixture compile failure/);
         f.mode('success');
         const clean = await f.request(6, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath, clean: true } });
         assert.equal(clean.result.structuredContent.status, 'success');

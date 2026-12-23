@@ -2,7 +2,7 @@ import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CompileDependenciesCollector, unavailableCompileDependencies } from '../compileDependencies';
 
-const successful = { status: 'success' as const, truncated: false, incomplete: false };
+const successful = { status: 'success' as const, incomplete: false };
 
 function table(kind: 'Used library' | 'Used platform', rows: string[][]): string[] {
     const names = Math.max(kind.length, ...rows.map(row => Array.from(row[0]).length)) + 1;
@@ -184,11 +184,10 @@ test('an absent library table does not claim a build has no libraries', () => {
     assert.match(new CompileDependenciesCollector().finish(successful).notes.join(' '), /Verbose Compile disabled/);
 });
 
-test('failed, canceled, omitted, and truncated output retains known entries but marks them partial', () => {
+test('failed or canceled builds and omitted live lines retain known entries but mark them partial', () => {
     for (const input of [
         { ...successful, status: 'failed' as const },
         { ...successful, status: 'canceled' as const },
-        { ...successful, truncated: true },
         { ...successful, incomplete: true },
     ]) {
         const collector = new CompileDependenciesCollector();

@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { AiBridgeError, AiOperationResult } from '../contracts';
 import { createAiOperationHandler } from '../operations';
+import { CompileLogStore } from '../compileLog';
 import { describeCompileInputChange, displayCompileInputPath, findUnsavedCompileInput, inspectProject } from '../projectInspection';
 import { unavailableCompileOutput } from '../compileOutput';
 import { unavailableCompileArtifacts } from '../compileArtifacts';
@@ -374,6 +375,7 @@ test('header edits during assistant preflight or compilation reject stale builds
     let changeSource = true;
     let compiles = 0;
     const handler = createAiOperationHandler({
+        compileLogs: new CompileLogStore(),
         isTrusted: () => true, activeSketchPath: () => f.sketch, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,

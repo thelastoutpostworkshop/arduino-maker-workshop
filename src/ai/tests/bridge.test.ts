@@ -188,7 +188,7 @@ test('descriptor validation refuses endpoint substitution without revealing its 
     } finally { await context.dispose(); }
 });
 
-test('MCP negotiates supported versions and offers discovery plus eighteen explicitly targeted tools', async () => {
+test('MCP negotiates supported versions and offers discovery plus explicitly targeted tools', async () => {
     const context = await fixture(async () => ({}));
     try {
         for (const version of ['2024-11-05', '2025-03-26', '2025-06-18', 'unsupported-version']) {
@@ -203,12 +203,13 @@ test('MCP negotiates supported versions and offers discovery plus eighteen expli
                 bridge.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
                 const listed = await bridge.waitFor(message => message.id === 1);
                 assert.deepEqual(listed.result.tools.map((tool: Record<string, unknown>) => tool.name).sort(), [
-                    'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_project_context', 'install_library', 'install_platform', 'list_boards',
+                    'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards',
                     'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
                 ]);
                 for (const tool of listed.result.tools) {
                     assert.deepEqual(tool.inputSchema.required, tool.name === 'list_connected_sketches' ? undefined
                         : ['search_libraries', 'search_platforms'].includes(tool.name) ? ['sketchPath', 'query']
+                        : tool.name === 'get_compile_log' ? ['sketchPath', 'operationId', 'filter']
                         : tool.name === 'create_build_profile' ? ['sketchPath', 'name']
                         : tool.name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile']
                         : tool.name === 'select_build_profile' ? ['sketchPath', 'profile']
@@ -229,8 +230,63 @@ test('MCP negotiates supported versions and offers discovery plus eighteen expli
                 }
             } finally { await bridge.dispose(); }
         }
-        assert.equal(getMcpTools().length, 21);
+        assert.equal(getMcpTools().length, 22);
     } finally { await context.dispose(); }
+});
+
+test('MCP exposes read-only compile log filters and bounded paging for one compile operation', () => {
+    const tools = getMcpTools() as Record<string, any>[];
+    const tool = tools.find(value => value.name === 'get_compile_log');
+    assert.ok(tool);
+    const properties = tool.inputSchema.properties;
+    assert.deepEqual(Object.keys(properties).sort(), ['file', 'filter', 'limit', 'offset', 'operationId', 'sketchPath']);
+    assert.deepEqual(properties.filter.enum, ['errors', 'warnings', 'diagnostics', 'tail', 'invocation']);
+    assert.equal(properties.file.maxLength, 4096);
+    assert.equal(properties.limit.minimum, 1);
+    assert.equal(properties.limit.maximum, 100);
+    assert.equal(properties.limit.default, 100);
+    assert.equal(properties.offset.minimum, 0);
+    assert.equal(properties.offset.maximum, 64 * 1024 * 1024);
+    assert.match(tool.description, /Verbose Compile.*nextOffset/);
+    assert.match(tools.find(value => value.name === 'compile_sketch')!.description, /operationId.*get_compile_log/);
+});
+
+test('MCP and authenticated IPC validate compile log filters before dispatch', async () => {
+    const calls: unknown[] = [];
+    const context = await fixture(async (name, input) => { calls.push({ name, input }); return {}; });
+    const bridge = await harness(context.sessionDirectory);
+    const client = await AiIpcClient.connect(context.server.sessionFile);
+    try {
+        await bridge.initialize();
+        const name = 'get_compile_log';
+        const base = { sketchPath: context.sketchPath, operationId: '9eb432b3-d5d8-401d-80b6-d3382cfdbbff' };
+        let id = 0;
+        for (const override of [
+            { operationId: undefined }, { operationId: 1 }, { operationId: '../other.log' }, { operationId: base.operationId + '\n' },
+            { filter: undefined }, { filter: ['errors'] }, { filter: 'all' }, { filter: 'invocation' }, { filter: 'tail', file: 'main.cpp' },
+            ...[null, '', '   ', 42, 'file\nname', 'bad\x00name', 'bad\x7fname', 'x'.repeat(4097)].map(file => ({ file })),
+            ...[0, 101, 1.5, '20', null].map(limit => ({ limit })),
+            ...[-1, 64 * 1024 * 1024 + 1, 1.5, '0', null].map(offset => ({ offset })),
+            { profile: 'release' }, { logPath: context.root }, { regex: '.*' }, { clean: true }, { command: 'compile' },
+        ]) {
+            const args = { ...base, filter: 'diagnostics', ...override };
+            bridge.send({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } });
+            assert.equal((await bridge.waitFor(message => message.id === id)).error?.code, -32602, JSON.stringify(override));
+            await assert.rejects(client.call(name, args as Parameters<AiIpcClient['call']>[1], new AbortController().signal, () => {}),
+                { code: 'INVALID_ARGUMENTS' });
+        }
+        assert.equal(calls.length, 0);
+        for (const query of [
+            { filter: 'tail', limit: 100 }, { filter: 'errors' }, { filter: 'warnings', file: 'main.cpp', limit: 1 },
+            { filter: 'diagnostics', file: 'src/main.cpp', offset: 0 },
+            { filter: 'invocation', file: 'C:\\My Sketch\\main.cpp', offset: 65536 },
+        ]) {
+            const args = { ...base, ...query };
+            bridge.send({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } });
+            assert.equal((await bridge.waitFor(message => message.id === id)).result.isError, false);
+            assert.deepEqual(calls.shift(), { name, input: args });
+        }
+    } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
 });
 
 test('MCP profile tools expose named creation, duplication and explicit Home selection without arbitrary YAML', () => {

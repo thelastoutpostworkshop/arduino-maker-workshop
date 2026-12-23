@@ -9,6 +9,7 @@ import { describeCompileInputChange, findUnsavedCompileInput, inspectProject } f
 import { runProcess, type ProcessOptions, type ProcessResult } from '../processRunner';
 import * as redaction from '../redaction';
 import * as compileOutput from '../compileOutput';
+import * as compileLog from '../compileLog';
 import * as compileArtifacts from '../compileArtifacts';
 import * as backtrace from '../backtrace';
 import * as libraryInstallation from '../libraryInstallation';
@@ -32,7 +33,7 @@ interface TestedCli {
     compileOrUploadRunning: boolean;
     getCLIStatus(): { VersionString: string };
     compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
-        checkCurrent: () => string | undefined): Promise<AiOperationResult>;
+        checkCurrent: () => string | undefined, compileLogs: compileLog.CompileLogStore): Promise<AiOperationResult>;
     decodeBacktraceForAssistant(target: ProjectInspection, log: string, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<backtrace.BacktraceDecodeResult>;
     discoverForAssistant(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
     queryForAssistant(query: AiDiscoveryQuery, signal: AbortSignal): Promise<unknown>;
@@ -214,7 +215,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
             delete(key: string) { cacheDeletes.push(key); cache.delete(key); }
         } }, './debugConfiguration': {},
         './ai/contracts': { AiBridgeError }, './ai/redaction': redaction,
-        './ai/compileOutput': compileOutput, './ai/compileArtifacts': compileArtifacts,
+        './ai/compileOutput': compileOutput, './ai/compileArtifacts': compileArtifacts, './ai/compileLog': compileLog,
         './ai/projectInspection': { findUnsavedCompileInput },
         './ai/backtrace': { ...backtrace, decodeEsp32Backtrace: (options: Parameters<typeof backtrace.decodeEsp32Backtrace>[0]) => onDecode(options) },
         './ai/libraryInstallation': libraryInstallation,
@@ -256,12 +257,13 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     cli.arduinoCLIPath = process.execPath;
     cli.getCLIStatus().VersionString = '1.5.1';
     extension.arduinoCLI = cli;
+    const compileLogs = new compileLog.CompileLogStore();
     const target = () => inspectProject({ sketchPath: sketch }, sketch);
     const compile = (signal = new AbortController().signal, selected = target(), checkCurrent: () => string | undefined = () => undefined) =>
-        cli.compileForAssistant(selected, signal, (value) => progress.push(value), checkCurrent);
+        cli.compileForAssistant(selected, signal, (value) => progress.push(value), checkCurrent, compileLogs);
     return {
         cli, sketch, configurationPath, configuration, workspace, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories, platformInventories,
-        compileStatusBarItem, target, compile, captureView,
+        compileStatusBarItem, target, compile, compileLogs, captureView,
         install: (library = 'ArduinoJson', version = '7.3.0', signal = new AbortController().signal, guard = () => {}) =>
             cli.installLibraryForAssistant(target(), library, version, signal, value => progress.push(value), guard, (value, outdated) => { inventories.push(value); outdatedInventories.push(outdated); }),
         installPlatform: (platform = 'arduino:avr', version = '1.8.6', signal = new AbortController().signal, guard = () => {}) =>
@@ -2027,7 +2029,9 @@ test('actual extension compile returns structured success, visible progress and 
     assert.equal(result.exitCode, 0);
     assert.equal(result.cliVersion, '1.5.1');
     assert.equal(result.stdout, 'compiled\n');
-    assert.equal(result.diagnostics.status, 'unavailable');
+    assert.equal(result.diagnostics.status, 'available');
+    assert.deepEqual(result.diagnostics.items, []);
+    assert.deepEqual(result.compileLog, { complete: true, retainedBytes: 9, notes: [] });
     assert.equal(result.memory.status, 'unavailable');
     assert.equal(result.artifacts.status, 'unavailable');
     assert.equal(result.dependencies.status, 'unavailable');
@@ -2202,6 +2206,7 @@ test('actual extension decoding rejects invalid CLI data and trust revocation wi
 test('actual extension retains early redacted diagnostics after verbose log truncation', async (t) => {
     const f = host(t, `
         console.log('Blink.ino:2:9: warning: password=dummy-value');
+        console.log('avr-g++ -c -DAPI_KEY=dummy-value ' + '-Iinclude '.repeat(7500) + 'Blink.ino.cpp -o Blink.ino.cpp.o');
         console.log('Using library Sensor Library at version 2.1.0 in folder: /libraries/password=dummy-value');
         process.stdout.write(('verbose line '.repeat(20) + '\\n').repeat(1200));
         console.log("Le croquis utilise 291184 octets (9%) de l'espace de stockage de programmes. Le maximum est de 3145728 octets.");
@@ -2210,17 +2215,33 @@ test('actual extension retains early redacted diagnostics after verbose log trun
     const result = await f.compile();
     assert.equal(result.status, 'success');
     assert.equal(result.truncated, true);
+    assert.ok(Buffer.byteLength(result.stdout) <= 64 * 1024);
+    assert.equal(result.compileLog?.complete, true);
+    assert.ok(result.compileLog!.retainedBytes > 300000);
     assert.doesNotMatch(result.stdout, /Blink.ino:2/);
-    assert.equal(result.diagnostics.status, 'partial');
+    assert.equal(result.diagnostics.status, 'available');
     assert.equal(result.diagnostics.items[0].line, 2);
     assert.match(result.diagnostics.items[0].message, /password=<redacted>/);
     assert.doesNotMatch(JSON.stringify(result), /dummy-value/);
     assert.equal(result.memory.flash?.usedBytes, 291184);
     assert.equal(result.memory.ram?.usedBytes, 29824);
-    assert.equal(result.memory.status, 'partial');
+    assert.equal(result.memory.status, 'available');
     assert.equal(result.dependencies.status, 'partial');
     assert.equal(result.dependencies.libraries[0].version, '2.1.0');
     assert.match(result.dependencies.libraries[0].path ?? '', /<redacted>/);
+    const signal = new AbortController().signal;
+    const operationId = result.operationId;
+    const warnings = await f.compileLogs.read(f.sketch, { operationId, filter: 'warnings' }, signal);
+    assert.equal(warnings.output.trim(), 'Blink.ino:2:9: warning: password=<redacted>');
+    let command = '';
+    let offset: number | undefined;
+    do {
+        const page = await f.compileLogs.read(f.sketch, { operationId, filter: 'invocation', file: 'Blink.ino', offset }, signal);
+        command += page.output;
+        offset = page.nextOffset;
+    } while (offset);
+    assert.equal(command.trim(), 'avr-g++ -c -DAPI_KEY=<redacted> ' + '-Iinclude '.repeat(7500) + 'Blink.ino.cpp -o Blink.ino.cpp.o');
+    assert.equal(f.calls.length, 1);
 });
 
 test('actual extension reports fresh artifacts when a clean compile recreates its output directory', async (t) => {

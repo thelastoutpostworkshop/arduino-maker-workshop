@@ -185,11 +185,27 @@ export interface UploadResult {
     notes: string[];
 }
 
-export interface AiToolInput extends InspectionInput {
+export const COMPILE_LOG_FILTERS = ['errors', 'warnings', 'diagnostics', 'tail', 'invocation'] as const;
+export const MAX_COMPILE_LOG_BYTES = 64 * 1024 * 1024;
+
+export interface CompileLogRequest {
+    operationId: string;
+    filter: typeof COMPILE_LOG_FILTERS[number];
+    file?: string;
+    limit?: number;
+    offset?: number;
+}
+
+export interface CompileLogSummary {
+    complete: boolean;
+    retainedBytes: number;
+    notes: string[];
+}
+
+export interface AiToolInput extends InspectionInput, Partial<CompileLogRequest> {
     name?: string;
     sourceProfile?: string;
     query?: string;
-    limit?: number;
     source?: ExampleSource;
     library?: string;
     platform?: string;
@@ -222,6 +238,7 @@ export interface AiOperationResult {
     truncated: boolean;
     durationMs: number;
     cliVersion: string | null;
+    compileLog?: CompileLogSummary;
     diagnostics: CompileDiagnostics;
     memory: CompileMemory;
     dependencies: CompileDependenciesReport;
@@ -234,7 +251,7 @@ export interface OperationProgress {
 }
 
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
-    'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'decode_esp32_backtrace' | 'install_library' |
+    'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'get_compile_log' | 'decode_esp32_backtrace' | 'install_library' |
     'search_platforms' | 'install_platform' |
     'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch' |
     'create_build_profile' | 'duplicate_build_profile' | 'select_build_profile';

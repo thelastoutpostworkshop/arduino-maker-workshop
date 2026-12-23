@@ -92,7 +92,8 @@ export class CompileOutputCollector {
 
     public finish(input: {
         status: 'success' | 'failed' | 'canceled' | 'busy' | 'invalid';
-        truncated: boolean;
+        /** Set for lost live output only, independently of the retained preview size. */
+        linesOmitted?: boolean;
     }): CompileOutputReport {
         if (this.result) { return this.result; }
         for (const stream of [this.out, this.err]) {
@@ -101,14 +102,12 @@ export class CompileOutputCollector {
             stream.bytes = 0;
         }
         const sharedNotes: string[] = [];
-        if (input.truncated) {
-            sharedNotes.push('Raw compiler output was truncated; recognized live output was collected separately and the report may be incomplete.');
-        }
-        if (this.boundedLines) {
-            sharedNotes.push('Oversized compiler output lines were omitted from structured parsing.');
+        const incomplete = this.boundedLines || Boolean(input.linesOmitted);
+        if (incomplete) {
+            sharedNotes.push('Oversized compiler output or redaction limits caused some lines to be omitted from structured parsing.');
         }
         if (input.status === 'canceled' || input.status === 'busy' || input.status === 'invalid') {
-            sharedNotes.push('Compilation did not finish; the report may be incomplete.');
+            sharedNotes.push('Compilation did not finish. The report may be incomplete.');
         }
         const diagnosticsNotes = [
             'Only recognized GCC, Clang, linker, and Arduino CLI diagnostic lines are included. Raw compiler output may contain additional details.',
@@ -130,10 +129,11 @@ export class CompileOutputCollector {
         if (this.conflictingMemory) {
             memoryNotes.push('Multiple different memory summaries were reported; the last recognized summary for each region is shown.');
         }
+        const diagnosticsUnavailable = !this.items.length && (input.status !== 'success' || incomplete);
         this.result = {
-            dependencies: this.dependencies.finish({ ...input, incomplete: this.boundedLines }),
+            dependencies: this.dependencies.finish({ status: input.status, incomplete }),
             diagnostics: {
-                status: !this.items.length ? 'unavailable' : sharedNotes.length || this.boundedDiagnostics ? 'partial' : 'available',
+                status: diagnosticsUnavailable ? 'unavailable' : sharedNotes.length || this.boundedDiagnostics ? 'partial' : 'available',
                 items: this.items,
                 notes: diagnosticsNotes,
             },
@@ -157,10 +157,14 @@ export class CompileOutputCollector {
                 const piece = text.slice(start, end);
                 const bytes = Buffer.byteLength(piece, 'utf8');
                 if (stream.bytes + bytes > MAX_LINE_BYTES) {
+                    // Long verbose compiler commands carry no structured report data.
+                    // Keep the parser bounded even when the saved log holds the whole command.
+                    const prefix = stream.pending + piece.slice(0, MAX_FILE_BYTES + 1);
+                    if (!isCompilerCommand(prefix)) { this.boundedLines = true; }
+                    this.dependencies.line('', stream.source);
                     stream.pending = '';
                     stream.bytes = 0;
                     stream.dropping = true;
-                    this.boundedLines = true;
                 } else {
                     stream.pending += piece;
                     stream.bytes += bytes;
@@ -181,7 +185,7 @@ export class CompileOutputCollector {
         const text = line.trim();
         if (!text) { return; }
         this.parseMemory(text);
-        const diagnostic = this.parseDiagnostic(text);
+        const diagnostic = parseCompileDiagnostic(text, this.sketchPath);
         if (!diagnostic) { return; }
         if (this.items.length >= MAX_DIAGNOSTICS) {
             this.boundedDiagnostics = true;
@@ -195,62 +199,6 @@ export class CompileOutputCollector {
             }
         }
         this.items.push(diagnostic);
-    }
-
-    private parseDiagnostic(text: string): CompileDiagnostic | undefined {
-        const located = /^(.*?):(\d+)(?::(\d+))?:\s*(fatal error|error|warning|note):\s*(.+)$/i.exec(text);
-        const locatedReference = located ? null : /^(.*?):(\d+)(?::(\d+))?:\s*((?:undefined reference to|multiple definition of)\s+.+)$/i.exec(text);
-        const location = located ?? locatedReference;
-        let message: string;
-        let diagnostic: CompileDiagnostic;
-        if (location) {
-            const line = Number(location[2]);
-            const column = location[3] === undefined ? undefined : Number(location[3]);
-            if (!Number.isSafeInteger(line) || (column !== undefined && !Number.isSafeInteger(column))) { return; }
-            const file = location[1].trim();
-            if (!file) { return; }
-            diagnostic = {
-                severity: located ? this.severity(located[4]) : 'error',
-                file: this.resolveFile(file), line,
-                ...(column === undefined ? {} : { column }),
-                message: '',
-            };
-            message = located ? located[5] : location[4];
-        } else {
-            const plain = /^(?:(?:[a-z]:)?[^:\r\n]*:\s*)?(fatal error|error|warning|note):\s*(.+)$/i.exec(text);
-            const cli = /^(?:Error during build|Compilation error):\s*(.+)$/i.exec(text);
-            // Linkers often omit an explicit "error:" severity prefix.
-            const linker = /^(?:.*[/\\])?(?:[\w.+-]*-)?(?:ld(?:\.bfd|\.gold)?|lld)(?:\.exe)?:\s*(.+)$/i.exec(text);
-            const reference = /^.+?:\s*((?:undefined reference to|multiple definition of)\s+.+)$/i.exec(text);
-            if (plain) {
-                diagnostic = { severity: this.severity(plain[1]), message: '' };
-                message = plain[2];
-            } else if (cli || reference || linker && /(?:cannot find|cannot open|undefined reference|multiple definition|overflowed by|will not fit|unrecognized|syntax error)/i.test(linker[1])) {
-                diagnostic = { severity: 'error', message: '' };
-                message = (cli ?? reference ?? linker)![1];
-            } else {
-                return;
-            }
-        }
-        const code = /\s+\[(-W[^\]\r\n]+)\]$/.exec(message);
-        if (code) {
-            diagnostic.code = code[1];
-            message = message.slice(0, code.index);
-        }
-        diagnostic.message = message.trim();
-        return diagnostic;
-    }
-
-    private severity(value: string): CompileDiagnostic['severity'] {
-        const lowered = value.toLowerCase();
-        return lowered === 'warning' || lowered === 'note' ? lowered : 'error';
-    }
-
-    private resolveFile(file: string): string {
-        if (/^<[^>]+>$/.test(file)) { return file; }
-        if (path.win32.isAbsolute(file) || path.posix.isAbsolute(file)) { return file; }
-        const paths = path.win32.isAbsolute(this.sketchPath) && !path.posix.isAbsolute(this.sketchPath) ? path.win32 : path.posix;
-        return paths.resolve(this.sketchPath, file);
     }
 
     private parseMemory(text: string): void {
@@ -274,4 +222,76 @@ export class CompileOutputCollector {
         if (this[region] && JSON.stringify(this[region]) !== JSON.stringify(value)) { this.conflictingMemory = true; }
         this[region] = value;
     }
+}
+
+const compilerName = /^(?:[\w.+-]+-)?(?:gcc|g\+\+|clang(?:\+\+)?|cc|c\+\+)(?:-\d+(?:\.\d+)*)?(?:\.exe)?$/i;
+
+/** Match the executable at the start of a verbose compiler command. */
+export function isCompilerCommand(line: string): boolean {
+    const prefix = stripVTControlCharacters(line.slice(0, MAX_FILE_BYTES + 1)).trimStart();
+    const command = /^(?:"([^"]+)"|'([^']+)'|(\S+))\s/.exec(prefix);
+    if (!command) { return false; }
+    if (compilerName.test(path.win32.basename(command[1] ?? command[2] ?? command[3]))) { return true; }
+    // Arduino CLI can print an unquoted Windows path with spaces, with or without .exe.
+    const windows = /^((?:[a-z]:[\\/]|\\\\)[^:"\r\n]*?(?:\.exe|(?=\s[-@])))\s/i.exec(prefix);
+    return windows !== null && compilerName.test(path.win32.basename(windows[1]));
+}
+
+/** Parse one trimmed, ANSI-free line for both live summaries and saved log queries. */
+export function parseCompileDiagnostic(text: string, sketchPath: string): CompileDiagnostic | undefined {
+    if (isCompilerCommand(text) || /[\r\n\u2028\u2029]/.test(text)) { return; }
+    const located = /^(.*?):(\d+)(?::(\d+))?:\s*(fatal error|error|warning|note):\s*(.+)$/i.exec(text);
+    const locatedReference = located ? null : /^(.*?):(\d+)(?::(\d+))?:\s*((?:undefined reference to|multiple definition of)\s+.+)$/i.exec(text);
+    const location = located ?? locatedReference;
+    let message: string;
+    let diagnostic: CompileDiagnostic;
+    if (location) {
+        const line = Number(location[2]);
+        const column = location[3] === undefined ? undefined : Number(location[3]);
+        if (!Number.isSafeInteger(line) || (column !== undefined && !Number.isSafeInteger(column))) { return; }
+        const file = location[1].trim();
+        if (!file) { return; }
+        diagnostic = {
+            severity: located ? severity(located[4]) : 'error',
+            file: resolveFile(file, sketchPath), line,
+            ...(column === undefined ? {} : { column }),
+            message: '',
+        };
+        message = located ? located[5] : location[4];
+    } else {
+        const plain = /^(?:(?:[a-z]:)?[^:\r\n]*:\s*)?(fatal error|error|warning|note):\s*(.+)$/i.exec(text);
+        const cli = /^(?:Error during build|Compilation error):\s*(.+)$/i.exec(text);
+        // Linkers often omit an explicit "error:" severity prefix.
+        const linker = /^(?:.*[/\\])?(?:[\w.+-]*-)?(?:ld(?:\.bfd|\.gold)?|lld)(?:\.exe)?:\s*(.+)$/i.exec(text);
+        const reference = /^.+?:\s*((?:undefined reference to|multiple definition of)\s+.+)$/i.exec(text);
+        if (plain) {
+            diagnostic = { severity: severity(plain[1]), message: '' };
+            message = plain[2];
+        } else if (cli || reference || linker && /(?:cannot find|cannot open|undefined reference|multiple definition|overflowed by|will not fit|unrecognized|syntax error)/i.test(linker[1])) {
+            diagnostic = { severity: 'error', message: '' };
+            message = (cli ?? reference ?? linker)![1];
+        } else {
+            return;
+        }
+    }
+    // Avoid repeated scans of long whitespace runs or nested brackets in saved lines.
+    const code = /\s\[(-W[^\[\]\r\n]+)\]$/.exec(message);
+    if (code) {
+        diagnostic.code = code[1];
+        message = message.slice(0, code.index);
+    }
+    diagnostic.message = message.trim();
+    return diagnostic;
+}
+
+function severity(value: string): CompileDiagnostic['severity'] {
+    const lowered = value.toLowerCase();
+    return lowered === 'warning' || lowered === 'note' ? lowered : 'error';
+}
+
+function resolveFile(file: string, sketchPath: string): string {
+    if (/^<[^>]+>$/.test(file)) { return file; }
+    if (path.win32.isAbsolute(file) || path.posix.isAbsolute(file)) { return file; }
+    const paths = path.win32.isAbsolute(sketchPath) && !path.posix.isAbsolute(sketchPath) ? path.win32 : path.posix;
+    return paths.resolve(sketchPath, file);
 }

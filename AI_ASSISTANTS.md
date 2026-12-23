@@ -63,6 +63,7 @@ which tools to use for the request.
 | `duplicate_build_profile` | Copies an existing profile's declared settings without compiling. |
 | `select_build_profile` | Makes an existing profile active in Arduino Home. |
 | `compile_sketch` | Builds a sketch, with an optional clean build, and reports diagnostics, memory usage, and dependencies when available. Lists new or changed artifacts for a current build. |
+| `get_compile_log` | Reads errors, warnings, diagnostics for a file, the last lines, or a compiler command from the latest assistant build without rebuilding. |
 | `upload_sketch` | Uploads a current AI build over a detected local serial port. |
 | `decode_esp32_backtrace` | Uses the matching ESP32 build to resolve crash addresses to functions and source locations. |
 | `capture_serial_output` | Collects a bounded serial transcript for analysis. |
@@ -141,6 +142,41 @@ current build. Saved upload-port and Serial Monitor preferences in
 Compile and upload progress appears in Arduino CLI Output and can be canceled
 in VS Code. Request interrupted operations again when ready. They are never
 retried automatically.
+
+### Read the compiler log
+
+The assistant receives a preview of up to 2 KiB each from standard output and
+standard error. The extension parses the live output for memory usage,
+dependencies, and up to 100 diagnostics. A shortened preview (`truncated`)
+does not reduce the quality of those reports. An empty diagnostics list on a
+successful build means the parser recognized no messages. The compiler can
+suppress warnings, and some output formats and languages are unsupported.
+
+After a successful or failed `compile_sketch`, the assistant can pass the same
+`sketchPath` and returned `operationId` to `get_compile_log`. Each request reads
+the redacted log in that VS Code window. It never runs a command or opens a
+source file. A new assistant compilation replaces the log when the compiler
+starts. Disconnecting the sketch from the bridge or reloading VS Code clears
+it. Manual builds and profile creation do not populate this log.
+
+| Filter | What the assistant receives |
+| --- | --- |
+| `errors` or `warnings` | Only recognized lines of that severity. Optionally supply `file`. |
+| `diagnostics` | Recognized errors, warnings, and notes, optionally filtered by `file`. |
+| `tail` | The last `limit` lines in order, including messages in unrecognized formats. |
+| `invocation` | Logged GCC or Clang compile commands for the required `file`. Enable **Verbose Compile** before building. A cached file may need a clean build. |
+
+Use a literal filename or path for `file`. Include trailing folder names to
+distinguish files with the same name. A sketch's `.ino` name also matches its
+generated `.ino.cpp` file. Commands show the arguments as logged. Contents of
+`@response` files are not expanded.
+
+Set `limit` from 1 to 100 lines (default 100). Each page holds up to 32 KiB.
+If a response includes `nextOffset`, repeat the same request with that value
+as `offset` and concatenate the returned `output` strings, including for a
+single long command. The window keeps up to 64 MiB in memory. Older lines
+can fall outside that limit, and individual lines over 1 MiB are omitted.
+Check `compileLog.complete` and `compileLog.notes` for any lost output.
 
 ### Firmware upload
 

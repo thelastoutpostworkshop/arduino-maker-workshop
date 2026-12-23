@@ -4,7 +4,8 @@ import { collectSensitiveValues, redactForAssistant, redactText } from './redact
 import { buildDependencyReport } from './dependencies';
 import { buildBoardDetails, buildLibrarySearch, buildExamples } from './discovery';
 import { AI_TOOL_NAMES, validateToolCall } from './toolInputs';
-import { describeCompileInputChange, displayCompileInputPath } from './projectInspection';
+import { describeCompileInputChange, displayCompileInputPath, resolveActiveSketch } from './projectInspection';
+import { compilePreview, type CompileLogStore } from './compileLog';
 import type { BacktraceDecodeResult } from './backtrace';
 import type { LibraryInstallationResult } from './libraryInstallation';
 import { buildPlatformSearch } from './platformDiscovery';
@@ -13,6 +14,7 @@ import type { SerialCaptureResult } from './serialCapture';
 import type { ResetSerialCaptureResult } from './resetSerialCapture';
 
 export interface AiOperationDependencies {
+    compileLogs: CompileLogStore;
     isTrusted(): boolean;
     activeSketchPath(): string | undefined;
     isReady(): boolean;
@@ -71,6 +73,17 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
         const activePath = dependencies.activeSketchPath();
         if (!activePath) {
             throw new AiBridgeError('NO_ACTIVE_SKETCH', 'Open and select a sketch folder in this VS Code window.');
+        }
+        if (name === 'get_compile_log') {
+            const sketchPath = resolveActiveSketch(input.sketchPath, activePath);
+            const page = await dependencies.compileLogs.read(sketchPath, {
+                operationId: input.operationId!, filter: input.filter!, file: input.file, limit: input.limit, offset: input.offset,
+            }, signal);
+            assertAvailable();
+            if (dependencies.activeSketchPath() !== activePath) {
+                throw new AiBridgeError('STALE_TARGET', 'The active sketch changed while reading the compiler log.');
+            }
+            return page;
         }
         const inspectionInput: InspectionInput = { sketchPath: input.sketchPath,
             ...(name === 'duplicate_build_profile' ? { profile: input.sourceProfile! } :
@@ -484,7 +497,14 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                 throw new AiBridgeError('STALE_TARGET', redactText(`${before} Request fresh context and compile again.`, sensitiveValues));
             }
             const result = await dependencies.compile(target, signal, progress, inputChange);
-            return redactForAssistant(result, sensitiveValues);
+            // Redaction can expand short secrets. Bound the final preview and keep
+            // generated identifiers and status enums intact for the next tool call.
+            const redacted = redactForAssistant(result, sensitiveValues) as AiOperationResult;
+            for (const key of ['diagnostics', 'memory', 'dependencies', 'artifacts'] as const) {
+                redacted[key].status = result[key].status;
+            }
+            redacted.diagnostics.items.forEach((item, index) => { item.severity = result.diagnostics.items[index].severity; });
+            return { ...redacted, ...compilePreview(redacted), operationId: result.operationId, status: result.status };
         } finally {
             compilePending = false;
         }

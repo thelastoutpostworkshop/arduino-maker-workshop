@@ -1,7 +1,10 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, SerialMonitorResult, UploadRequest, UploadResult, ProfileMutationResult, ProfileSelectionResult } from '../contracts';
 import { AiOperationDependencies, createAiOperationHandler } from '../operations';
+import { CompileLogStore } from '../compileLog';
 import { collectSensitiveValues, redactForAssistant, redactText } from '../redaction';
 import type { BacktraceDecodeResult } from '../backtrace';
 import type { LibraryInstallationResult } from '../libraryInstallation';
@@ -27,6 +30,7 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
         artifacts: { status: 'available', files: [{ path: '/sketch/build/sketch.ino.elf', relativePath: 'sketch.ino.elf', kind: 'elf', sizeBytes: 42 }], notes: [] },
     });
     const dependencies: AiOperationDependencies = {
+        compileLogs: new CompileLogStore(),
         isTrusted: () => true, activeSketchPath: () => '/sketch', isReady: () => true,
         inspect: () => target, cliInfo: () => ({ executable: '/tools/arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
@@ -644,6 +648,48 @@ test('normal and clean compilation start automatically and return redacted compl
         assert.equal(result.dependencies.libraries[0].path, '/libraries/<redacted>');
         assert.ok(!JSON.stringify(result).includes('private password'));
     }
+});
+
+test('short credentials cannot expand the preview past its limit or corrupt compile identifiers and statuses', async () => {
+    const f = fixture();
+    const operationId = '9eb432b3-d5d8-401d-80b6-d3382cfdbbff';
+    f.target.compileArgs.push('--build-property', 'build.extra_flags=-DAPI_KEY=e');
+    const compile = f.dependencies.compile;
+    f.dependencies.compile = async (...args) => ({ ...await compile(...args), operationId, stdout: 'e'.repeat(1000) });
+    const result = await call(f) as AiOperationResult;
+    assert.equal(result.operationId, operationId);
+    assert.equal(result.status, 'success');
+    assert.equal(result.diagnostics.status, 'available');
+    assert.equal(result.memory.status, 'available');
+    assert.equal(result.truncated, true);
+    assert.ok(Buffer.byteLength(result.stdout) <= 2048);
+});
+
+test('compile log pages require the same trusted sketch and bypass CLI and source inspection', async () => {
+    const sketchPath = fs.realpathSync.native(process.cwd());
+    const operationId = '9eb432b3-d5d8-401d-80b6-d3382cfdbbff';
+    let active = sketchPath;
+    let trusted = true;
+    const f = fixture({
+        isTrusted: () => trusted, activeSketchPath: () => active, isReady: () => false,
+        inspect: () => assert.fail('No reinspection needed for saved output.'),
+        cliInfo: () => assert.fail('No CLI lookup needed.'),
+    });
+    const writer = f.dependencies.compileLogs.begin(sketchPath, operationId);
+    writer.append('verbose\n'.repeat(4000) + 'src/main.cpp:3: error: missing header\n');
+    writer.finish();
+    const read = () => f.handler('get_compile_log', { sketchPath, operationId, filter: 'errors' }, new AbortController().signal, () => {});
+    assert.equal((await read() as { output: string }).output, 'src/main.cpp:3: error: missing header\n');
+    const revoked = read();
+    trusted = false;
+    await assert.rejects(revoked, code('WORKSPACE_UNTRUSTED'));
+    await assert.rejects(read(), code('WORKSPACE_UNTRUSTED'));
+    trusted = true;
+    const changed = read();
+    active = path.dirname(sketchPath);
+    await assert.rejects(changed, code('STALE_TARGET'));
+    await assert.rejects(read(), code('OUT_OF_SCOPE'));
+    assert.equal(f.compiles(), 0);
 });
 
 test('dirty and invalid targets never execute', async () => {
@@ -1510,6 +1556,14 @@ test('credential redaction handles quoted flags, nested fields and known values'
     assert.deepEqual(redactForAssistant({ nested: { access_token: 'hidden', flags } }, values), {
         nested: { access_token: '<redacted>', flags: ['--upload-field', 'password=<redacted>', 'build.extra_flags=-DAPI_KEY="<redacted>"', '--auth=<redacted>'] },
     });
+});
+
+test('verbose compiler definitions redact escaped string values before the log is retained', () => {
+    for (const delimiter of ['\\"', '\\\\\\"']) {
+        const command = 'avr-g++ -c "-DWIFI_PASSWORD=' + delimiter + 'secret phrase' + delimiter + '" main.cpp';
+        assert.deepEqual(collectSensitiveValues([command]), ['secret phrase']);
+        assert.equal(redactText(command), command.replace('secret phrase', '<redacted>'));
+    }
 });
 
 test('generic token URL redaction preserves surrounding JSON delimiters and escapes', () => {

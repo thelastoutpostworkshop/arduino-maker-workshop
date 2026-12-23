@@ -1,13 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { redactText } from './redaction';
+import { exceedsRedactionBudget, redactText } from './redaction';
 
 export interface ProcessOptions {
     cwd?: string;
     signal?: AbortSignal;
     /** Maximum retained UTF-8 bytes per stream (and for the combined transcript). */
     maxOutputBytes?: number;
+    /** Independent bound for complete lines delivered to redacted live consumers. */
+    maxLineBytes?: number;
     sensitiveValues?: readonly string[];
     onStdout?: (text: string) => void;
     onStderr?: (text: string) => void;
@@ -20,6 +22,8 @@ export interface ProcessResult {
     stderr: string;
     output: string;
     truncated: boolean;
+    /** True only when complete lines were lost before the live callbacks. */
+    linesOmitted?: boolean;
     canceled: boolean;
     durationMs: number;
     error?: { code: string; message: string };
@@ -30,7 +34,7 @@ const MIN_PENDING_LINE_BYTES = 8 * 1024;
 const MAX_PENDING_LINE_BYTES = 8 * 1024 * 1024;
 const OMITTED_LINE = '[Arduino output line omitted: exceeds bounded line limit]\n';
 
-class BoundedText {
+export class BoundedText {
     private bytes: Buffer = Buffer.alloc(0);
     private start = 0;
     private length = 0;
@@ -74,12 +78,17 @@ class BoundedText {
         this.start = 0;
     }
 
-    public text(): string {
-        if (!this.length) { return ''; }
+    /** A view of the retained bytes. Only use after the last append. */
+    public retainedBytes(): Buffer {
+        if (!this.length) { return Buffer.alloc(0); }
         const end = this.start + this.length;
-        const retained = end <= this.bytes.length
+        return end <= this.bytes.length
             ? this.bytes.subarray(this.start, end)
             : Buffer.concat([this.bytes.subarray(this.start), this.bytes.subarray(0, end - this.bytes.length)], this.length);
+    }
+
+    public text(): string {
+        const retained = this.retainedBytes();
         // Keep a valid UTF-8 tail when the byte budget splits its first character.
         let start = 0;
         while (start < retained.length && (retained[start] & 0xc0) === 0x80) {
@@ -164,7 +173,8 @@ export function runProcess(executable: string, args: readonly string[], options:
     const startedAt = Date.now();
     const requestedLimit = options.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
     const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.floor(requestedLimit)) : DEFAULT_OUTPUT_BYTES;
-    const pendingLineLimit = Math.min(MAX_PENDING_LINE_BYTES, Math.max(MIN_PENDING_LINE_BYTES, limit));
+    const lineLimit = options.maxLineBytes ?? limit;
+    const pendingLineLimit = Math.min(MAX_PENDING_LINE_BYTES, Math.max(MIN_PENDING_LINE_BYTES, Number.isFinite(lineLimit) ? lineLimit : limit));
     const stdout = new BoundedText(limit);
     const stderr = new BoundedText(limit);
     const output = new BoundedText(limit);
@@ -175,6 +185,7 @@ export function runProcess(executable: string, args: readonly string[], options:
     const result = (exitCode: number | null, signal: NodeJS.Signals | null): ProcessResult => ({
         exitCode, signal, stdout: stdout.text(), stderr: stderr.text(), output: output.text(),
         truncated: lineTruncated || stdout.truncated || stderr.truncated || output.truncated,
+        ...(lineTruncated ? { linesOmitted: true } : {}),
         canceled, durationMs: Date.now() - startedAt,
         ...(processError ? { error: { ...processError, message: redactProcessText(processError.message, options.sensitiveValues) } } : {})
     });
@@ -213,6 +224,7 @@ export function runProcess(executable: string, args: readonly string[], options:
             }
         };
         const secrets = [...new Set(options.sensitiveValues?.filter(Boolean) ?? [])].sort((left, right) => right.length - left.length);
+        lineTruncated = exceedsRedactionBudget(secrets);
         const onTruncated = () => { lineTruncated = true; };
         const outStream = new RedactedStream(secrets, emit(stdout, options.onStdout), onTruncated, pendingLineLimit);
         const errStream = new RedactedStream(secrets, emit(stderr, options.onStderr), onTruncated, pendingLineLimit);

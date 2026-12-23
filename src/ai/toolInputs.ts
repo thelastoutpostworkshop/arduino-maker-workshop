@@ -1,9 +1,9 @@
 import * as path from 'node:path';
-import { AiBridgeError, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type SelectBuildProfileRequest } from './contracts';
+import { AiBridgeError, COMPILE_LOG_FILTERS, MAX_COMPILE_LOG_BYTES, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type SelectBuildProfileRequest } from './contracts';
 
 export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'get_project_context', 'list_dependencies', 'list_boards', 'list_ports',
-    'get_board_details', 'search_libraries', 'list_examples', 'compile_sketch',
+    'get_board_details', 'search_libraries', 'list_examples', 'compile_sketch', 'get_compile_log',
     'decode_esp32_backtrace',
     'install_library',
     'search_platforms',
@@ -122,8 +122,21 @@ function record(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function validText(value: unknown): value is string {
-    return typeof value === 'string' && value.length <= 256 && value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value);
+function validText(value: unknown, maxLength = 256): value is string {
+    return typeof value === 'string' && value.length <= maxLength && value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value);
+}
+
+export const COMPILE_OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const MAX_COMPILE_LOG_FILE_LENGTH = 4096;
+
+function validCompileLogQuery({ operationId, filter, file, offset }: Record<string, unknown>): boolean {
+    if (typeof operationId !== 'string' || !COMPILE_OPERATION_ID.test(operationId) ||
+        !COMPILE_LOG_FILTERS.some(value => value === filter)) { return false; }
+    if (offset !== undefined && (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > MAX_COMPILE_LOG_BYTES)) {
+        return false;
+    }
+    if (file === undefined) { return filter !== 'invocation'; }
+    return filter !== 'tail' && validText(file, MAX_COMPILE_LOG_FILE_LENGTH) && !/[\x80-\x9f]/.test(file);
 }
 
 function validBacktraceLog(value: unknown): value is string {
@@ -143,6 +156,7 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     }
     const serialCapture = name === 'capture_serial_output' || name === 'reset_and_capture_serial';
     const allowed = serialCapture ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
+        name === 'get_compile_log' ? ['sketchPath', 'operationId', 'filter', 'file', 'limit', 'offset'] :
         name === 'create_build_profile' ? ['sketchPath', 'name', 'profile'] :
         name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile'] :
         name === 'search_platforms' ? ['sketchPath', 'query', 'limit'] :
@@ -157,6 +171,7 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     if (Object.keys(input).some(key => !allowed.includes(key)) ||
         (input.profile !== undefined && (typeof input.profile !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(input.profile))) ||
         (input.clean !== undefined && typeof input.clean !== 'boolean') ||
+        (name === 'get_compile_log' && !validCompileLogQuery(input)) ||
         ((name === 'search_libraries' || name === 'search_platforms') && !validText(input.query)) ||
         (name === 'decode_esp32_backtrace' && !validBacktraceLog(input.log)) ||
         (input.library !== undefined && !validText(input.library)) ||

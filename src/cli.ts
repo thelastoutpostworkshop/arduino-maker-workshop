@@ -15,6 +15,7 @@ import { runProcess, type ProcessResult } from './ai/processRunner';
 import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from './ai/contracts';
 import { collectSensitiveValues, redactText, redactForAssistant } from './ai/redaction';
 import { CompileOutputCollector, unavailableCompileOutput } from './ai/compileOutput';
+import { COMPILE_LINE_BYTES, type CompileLogStore } from './ai/compileLog';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts, type CompileArtifactSnapshot } from './ai/compileArtifacts';
 import { createBacktraceBuildRecord, decodeEsp32Backtrace, type BacktraceBuildRecord, type BacktraceDecodeResult } from './ai/backtrace';
 import { installLibraryForTarget, type LibraryInstallationResult } from './ai/libraryInstallation';
@@ -1397,7 +1398,7 @@ export class ArduinoCLI {
 
 	/** The bridge passes an inspected plan, never client-provided executable/argv. */
 	public async compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
-		checkCurrent: () => string | undefined): Promise<AiOperationResult> {
+		checkCurrent: () => string | undefined, compileLogs: CompileLogStore): Promise<AiOperationResult> {
 		const operationId = randomUUID();
 		const startedAt = Date.now();
 		const cliVersion = this.cliStatus.VersionString || null;
@@ -1429,6 +1430,7 @@ export class ArduinoCLI {
 		const sensitiveValues = collectSensitiveValues(target.compileArgs);
 		const title = redactText(`Compiling ${target.sketchName}${target.resolvedProfile ? ` (profile ${target.resolvedProfile})` : ` (${target.fqbn})`} - Requested by AI assistant`, sensitiveValues);
 		const output = new CompileOutputCollector(target.sketchPath);
+		let compileLog: AiOperationResult['compileLog'];
 		let artifactSnapshot: CompileArtifactSnapshot | undefined;
 		let uploadSourceHash: string | undefined;
 		let processResult: Awaited<ReturnType<typeof runProcess>> | undefined;
@@ -1449,21 +1451,26 @@ export class ArduinoCLI {
 						artifactSnapshot = await snapshotCompileArtifacts(target);
 						uploadSourceHash = await snapshotUploadSourceHash(target, controller.signal);
 						if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed before compilation.'); }
-						const append = (text: string) => {
-							this.arduinoCLIChannel.append(text);
-							compileOutputView?.append(text);
-						};
 						const change = checkCurrent();
 						if (change) {
 							throw new AiBridgeError('STALE_TARGET', `Compilation stopped before Arduino CLI launched. ${change} Request fresh context and compile again.`);
 						}
 						compileOutputView?.setStatus('info', 'Starting assistant compilation...');
 						compileOutputView?.showCommand(this.arduinoCLIPath, target.compileArgs.map((arg) => redactText(arg, sensitiveValues)));
-						return await runProcess(this.arduinoCLIPath, target.compileArgs, {
+						const log = compileLogs.begin(target.sketchPath, operationId);
+						const append = (text: string) => {
+							log.append(text);
+							this.arduinoCLIChannel.append(text);
+							compileOutputView?.append(text);
+						};
+						const execution = await runProcess(this.arduinoCLIPath, target.compileArgs, {
 							cwd: target.sketchPath, signal: controller.signal, sensitiveValues, maxOutputBytes: 64 * 1024,
+							maxLineBytes: COMPILE_LINE_BYTES,
 							onStdout: text => { output.stdout(text); append(text); },
 							onStderr: text => { output.stderr(text); append(text); }
 						});
+						compileLog = log.finish(execution.linesOmitted);
+						return execution;
 					} finally { cancellation.dispose(); }
 				}
 			);
@@ -1497,7 +1504,7 @@ export class ArduinoCLI {
 					arduinoExtensionChannel.appendLine(`Assistant compile: IntelliSense update failed: ${redactText(error instanceof Error ? error.message : String(error), sensitiveValues)}`);
 				}
 			}
-			const report = output.finish({ status, truncated: result.truncated });
+			const report = output.finish({ status, linesOmitted: result.linesOmitted });
 			if (staleMessage) {
 				const { memory, dependencies } = unavailableCompileOutput(staleMessage);
 				report.memory = memory;
@@ -1505,7 +1512,7 @@ export class ArduinoCLI {
 			}
 			return {
 				schemaVersion: 1, operationId, status, target, exitCode: result.exitCode, signal: result.signal,
-				stdout: result.stdout, stderr: result.stderr, truncated: result.truncated, durationMs: Date.now() - startedAt, cliVersion,
+				stdout: result.stdout, stderr: result.stderr, truncated: result.truncated, compileLog, durationMs: Date.now() - startedAt, cliVersion,
 				...report, artifacts: staleMessage ? unavailableCompileArtifacts(staleMessage) : artifacts,
 				...(staleMessage ? { error: { code: 'STALE_INPUT', message } }
 					: status === 'canceled' ? { error: { code: 'CANCELED', message } } : result.error ? { error: result.error }
@@ -1522,8 +1529,8 @@ export class ArduinoCLI {
 			}
 			const failure = empty(code === 'CANCELED' ? 'canceled' : code === 'STALE_TARGET' ? 'invalid' : 'failed', code, message);
 			return processResult ? { ...failure, exitCode: processResult.exitCode, signal: processResult.signal,
-				stdout: processResult.stdout, stderr: processResult.stderr, truncated: processResult.truncated,
-				...output.finish({ status: failure.status, truncated: processResult.truncated }) } : failure;
+				stdout: processResult.stdout, stderr: processResult.stderr, truncated: processResult.truncated, compileLog,
+				...output.finish({ status: failure.status, linesOmitted: processResult.linesOmitted }) } : failure;
 		} finally {
 			signal.removeEventListener('abort', abort);
 			compileStatusBarItem.text = compileStatusBarNotExecuting;

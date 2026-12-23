@@ -5,6 +5,7 @@
 .readme/**
 src/**
 .gitignore
+MCP_TODO.md
 .yarnrc
 vsc-extension-quickstart.md
 **/tsconfig.json

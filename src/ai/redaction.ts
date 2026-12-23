@@ -24,9 +24,22 @@ function sensitiveSpans(text: string): SensitiveSpan[] {
         if (text[cursor] !== '=' && text[cursor] !== ':') { continue; }
         cursor++;
         while (cursor < text.length && /\s/.test(text[cursor])) { cursor++; }
+        // Verbose GCC commands can escape the quotes around a macro value,
+        // including another layer of escaping when the CLI quotes the argument.
+        const delimiter = cursor;
+        while (text[cursor] === '\\') { cursor++; }
+        const escapes = cursor - delimiter;
         const quote = text[cursor] === '"' || text[cursor] === "'" ? text[cursor++] : undefined;
+        if (!quote) { cursor = delimiter; }
         const start = cursor;
-        if (quote) {
+        if (quote && escapes) {
+            while (cursor < text.length && text[cursor] !== '\r' && text[cursor] !== '\n') {
+                const slashStart = cursor;
+                while (text[cursor] === '\\') { cursor++; }
+                if (cursor - slashStart === escapes && text[cursor] === quote) { cursor = slashStart; break; }
+                if (cursor === slashStart) { cursor++; }
+            }
+        } else if (quote) {
             while (cursor < text.length && text[cursor] !== quote && text[cursor] !== '\r' && text[cursor] !== '\n') {
                 cursor += text[cursor] === '\\' && cursor + 1 < text.length ? 2 : 1;
             }
@@ -51,10 +64,14 @@ export function collectSensitiveValues(args: readonly string[]): string[] {
     return [...values].sort((left, right) => right.length - left.length);
 }
 
+export function exceedsRedactionBudget(values: readonly string[]): boolean {
+    return values.length > 32 || values.reduce((total, value) => total + value.length, 0) > 4096;
+}
+
 export function redactText(text: string, sensitiveValues: readonly string[] = []): string {
     const values = [...new Set(sensitiveValues.filter(Boolean))].sort((left, right) => right.length - left.length);
     // Unusual credential lists fail closed instead of expanding or monopolizing logs.
-    if (values.length > 32 || values.reduce((total, value) => total + value.length, 0) > 4096) {
+    if (exceedsRedactionBudget(values)) {
         return '[Output omitted: sensitive arguments exceed the redaction budget.]';
     }
     const literalPattern = values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
