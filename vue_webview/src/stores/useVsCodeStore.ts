@@ -385,7 +385,7 @@ export const useVsCodeStore = defineStore('vsCode', {
                 case ARDUINO_MESSAGES.ARDUINO_PROJECT_INFO:
                     const previousBoard = this.projectInfo?.board ?? "";
                     const previousCompileProfile = this.projectInfo?.compile_profile ?? "";
-                    this.projectInfo = message.payload;
+                    this.projectInfo = message.errorMessage ? null : message.payload;
                     const nextBoard = this.projectInfo?.board ?? "";
                     const nextCompileProfile = this.projectInfo?.compile_profile ?? "";
                     if (previousBoard !== nextBoard) {
@@ -433,6 +433,8 @@ export const useVsCodeStore = defineStore('vsCode', {
                     }
                     break;
                 case ARDUINO_MESSAGES.CLI_BOARD_OPTIONS:
+                    // A board lookup can finish after the main sketch was removed.
+                    if (!this.projectInfo?.board) { break; }
                     if (message.errorMessage) {
                         this.boardOptions = null;
                         console.log(message.errorMessage);
@@ -458,8 +460,10 @@ export const useVsCodeStore = defineStore('vsCode', {
                                 })
                                 .filter((optionString) => optionString !== null) // Remove any null values from the array
                                 .join(",");
-                            this.sendMessage({ command: ARDUINO_MESSAGES.SET_BOARD_OPTIONS, errorMessage: "", payload: configuration });
-                        } else {
+                            if (!this.projectInfo.configurationRequired || this.projectInfo.configuration !== configuration) {
+                                this.sendMessage({ command: ARDUINO_MESSAGES.SET_BOARD_OPTIONS, errorMessage: "", payload: configuration });
+                            }
+                        } else if (this.projectInfo.configurationRequired) {
                             this.sendMessage({ command: ARDUINO_MESSAGES.SET_CONFIGURATION_REQUIRED, errorMessage: "", payload: false });
                         }
                     } catch (error) {

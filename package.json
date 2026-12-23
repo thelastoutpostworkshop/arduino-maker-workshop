@@ -38,6 +38,7 @@
     }
   },
   "activationEvents": [
+    "onStartupFinished",
     "workspaceContains:*.ino",
     "workspaceContains:*.pde",
     "workspaceContains:sketch.yaml",
@@ -264,10 +265,8 @@
       }
     ]
   },
-  "extensionDependencies": [
-    "ms-vscode.cpptools"
-  ],
   "extensionPack": [
+    "ms-vscode.cpptools",
     "ms-vscode.vscode-serial-monitor"
   ],
   "scripts": {

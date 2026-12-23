@@ -258,10 +258,12 @@ export class ArduinoProject {
             const filePath = path.join(this.getProjectPath(), file);
 
             try {
-                if (fs.statSync(filePath).isFile() && path.extname(file).toLowerCase() === ARDUINO_SKETCH_EXTENSION) {
+                if (path.extname(file).toLowerCase() === ARDUINO_SKETCH_EXTENSION && fs.statSync(filePath).isFile()) {
                     const sketchBase = path.basename(file, ARDUINO_SKETCH_EXTENSION);
 
                     if (sketchBase === folderName) {
+                        delete this.projectStatus.sketchName;
+                        delete this.projectStatus.folderName;
                         return ARDUINO_ERRORS.NO_ERRORS;
                     } else {
                         this.projectStatus.sketchName = sketchBase;

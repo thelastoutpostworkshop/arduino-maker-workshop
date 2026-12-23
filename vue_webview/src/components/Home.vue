@@ -156,27 +156,30 @@ const profileStatusInformation = computed(() => {
   }
 });
 
-watch(() => store.projectStatus?.status, (newStatus) => {
-  if (newStatus == ARDUINO_ERRORS.NO_ERRORS) {
+watch(() => store.projectStatus?.status, (newStatus, previousStatus) => {
+  // Only the initial status request needs a follow-up. Live refreshes include project info.
+  if (previousStatus === undefined && newStatus == ARDUINO_ERRORS.NO_ERRORS) {
     store.sendMessage({ command: ARDUINO_MESSAGES.ARDUINO_PROJECT_INFO, errorMessage: "", payload: "" });
   }
-}, { deep: true });
+});
 
 watch(() => store.boardOptions?.programmers, (list) => {
   if (list && list.length > 0) {
     const savedId = store.projectInfo?.programmer;
     const match = savedId ? list.find((p: any) => p.id === savedId) : null;
     programmer.value = match ?? list[0];
+  } else {
+    programmer.value = null;
   }
 }, { deep: true });
 
 watch(programmer, (newStatus) => {
-  if (newStatus && (newStatus as ProgrammerOption).id) {
-    store.sendMessage({ command: ARDUINO_MESSAGES.SET_PROGRAMMER, errorMessage: "", payload: (newStatus as ProgrammerOption).id });
+  if (newStatus?.id && newStatus.id !== store.projectInfo?.programmer) {
+    store.sendMessage({ command: ARDUINO_MESSAGES.SET_PROGRAMMER, errorMessage: "", payload: newStatus.id });
   }
 });
 watch(useProgrammer, (newStatus) => {
-  if (newStatus != undefined) {
+  if (store.projectInfo && newStatus !== store.projectInfo.useProgrammer) {
     store.sendMessage({ command: ARDUINO_MESSAGES.SET_USE_PROGRAMMER, errorMessage: "", payload: newStatus });
   }
 });
@@ -190,7 +193,8 @@ watch(() => store.projectInfo?.programmer, (newId) => {
   }
 });
 watch(optimize_for_debug, (newStatus) => {
-  if (newStatus != undefined) {
+  if (store.projectInfo && newStatus !== store.projectInfo.optimize_for_debug) {
+    store.projectInfo.optimize_for_debug = newStatus;
     store.sendMessage({ command: ARDUINO_MESSAGES.SET_OPTIMIZE_FOR_DEBUG, errorMessage: "", payload: newStatus });
   }
 });

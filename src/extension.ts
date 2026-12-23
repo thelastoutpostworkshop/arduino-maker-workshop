@@ -1,5 +1,5 @@
-import { window, ExtensionContext, commands, Disposable, workspace, Uri, StatusBarAlignment, ColorThemeKind, ConfigurationTarget, extensions } from "vscode";
-import { ArduinoProject, UPLOAD_READY_STATUS } from './ArduinoProject';
+import { window, ExtensionContext, commands, Disposable, workspace, Uri, StatusBarAlignment, ColorThemeKind, ConfigurationTarget, extensions, RelativePattern, FileSystemWatcher, FileType } from "vscode";
+import { ArduinoProject, UPLOAD_READY_STATUS, ARDUINO_SKETCH_EXTENSION } from './ArduinoProject';
 import { sendBuildProfiles, VueWebviewPanel } from './VueWebviewPanel';
 import { primaryCompileCleanTitle, primaryCompileTitle, QuickAccessProvider, primaryUploadTitle } from './quickAccessProvider';
 import { ARDUINO_ERRORS, ARDUINO_MESSAGES, ArduinoExtensionChannelName, PROFILES_STATUS, THEME_COLOR, YAML_FILENAME, YAML_FILENAME_INACTIVE } from "./shared/messages";
@@ -15,8 +15,8 @@ import type { ProfileSelectionResult } from './ai/contracts';
 const os = require('os');
 const path = require('path');
 
-const watchedExtensions = ['.cpp', '.h', '.ino']; // List of extensions to watch for invalidating the build
-const watchedGlob = `**/*.{${watchedExtensions.map((ext) => ext.slice(1)).join(',')}}`;
+const watchedExtensions = ['.cpp', '.h', ARDUINO_SKETCH_EXTENSION];
+const watchedGlob = `**/*.{${watchedExtensions.map(ext => ext.slice(1)).join(',')},pde}`;
 export const compileCommandName: string = 'quickAccessView.compile';
 export const uploadCommandName: string = 'quickAccessView.upload';
 export const profileCommandName: string = 'quickAccessView.profile';
@@ -38,8 +38,8 @@ export const arduinoExtensionChannel = window.createOutputChannel(ArduinoExtensi
 arduinoExtensionChannel.appendLine(`Arduino Extension started on ${os.platform}`);
 const quickAccessProvider = new QuickAccessProvider();
 
-export const arduinoProject: ArduinoProject = new ArduinoProject();
-export const arduinoYaml: SketchProfileManager = new SketchProfileManager();
+export let arduinoProject: ArduinoProject;
+export let arduinoYaml: SketchProfileManager;
 export let arduinoCLI: ArduinoCLI;
 export let compileOutputView: CliOutputView;
 export let aiSerialCaptureView: AiSerialCaptureView;
@@ -103,6 +103,11 @@ async function ensureSerialMonitorAvailable(): Promise<void> {
 	}
 }
 
+function isWithin(root: string, candidate: string) {
+	const relative = path.relative(root, candidate);
+	return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
+}
+
 export async function activate(context: ExtensionContext) {
 	let aiReady = false;
 	let aiRevision = 0;
@@ -110,10 +115,6 @@ export async function activate(context: ExtensionContext) {
 	let aiCompileOutput: string | undefined;
 	const activeSketchPath = () => workspace.workspaceFolders?.[0]?.uri.scheme === 'file'
 		? workspace.workspaceFolders[0].uri.fsPath : undefined;
-	const isWithin = (root: string, candidate: string) => {
-		const relative = path.relative(root, candidate);
-		return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
-	};
 	const aiHandler = createAiOperationHandler({
 		isTrusted: () => workspace.isTrusted,
 		activeSketchPath,
@@ -192,12 +193,13 @@ export async function activate(context: ExtensionContext) {
 		handler: aiHandler,
 		ready: () => aiReady,
 		activeSketchPath,
-		onStateChanged: (state) => VueWebviewPanel.sendMessage({
-			command: ARDUINO_MESSAGES.AI_GET_STATE, payload: state, errorMessage: '',
-		}),
+		onStateChanged: (state) => {
+			if (VueWebviewPanel.currentPanel) {
+				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.AI_GET_STATE, payload: state, errorMessage: '' });
+			}
+		},
 	});
 	context.subscriptions.push(aiConnection);
-	const aiInputWatcher = workspace.createFileSystemWatcher(AI_INPUT_GLOB);
 	const onAiInputChanged = (uri: Uri, contentChanged = true) => {
 		const root = activeSketchPath();
 		if (uri.scheme !== 'file' || !root || !isWithin(root, uri.fsPath) || (aiCompileOutput && isWithin(aiCompileOutput, uri.fsPath))) {
@@ -218,17 +220,29 @@ export async function activate(context: ExtensionContext) {
 			aiCompileRevision = { revision: aiCompileRevision.revision + 1, relativePath };
 		}
 	};
-	context.subscriptions.push(aiInputWatcher, aiInputWatcher.onDidChange(onAiInputChanged), aiInputWatcher.onDidCreate(onAiInputChanged), aiInputWatcher.onDidDelete(onAiInputChanged));
-	context.subscriptions.push(workspace.onDidChangeTextDocument((event) => onAiInputChanged(event.document.uri, event.contentChanges.length > 0)));
-	let resolveExtensionReady!: (ready: boolean) => void;
-	const extensionReady = new Promise<boolean>((resolve) => {
-		resolveExtensionReady = resolve;
+
+	// VS Code only checks workspaceContains when opening a folder. Keep CLI setup,
+	// Serial Monitor and build invalidation dormant in unrelated workspaces.
+	let startup: Promise<boolean> | undefined;
+	const ensureReady = () => startup ??= initializeArduino(context).then(async ready => {
+		if (!ready) { return false; }
+		const aiInputWatcher = workspace.createFileSystemWatcher(AI_INPUT_GLOB);
+		context.subscriptions.push(aiInputWatcher, aiInputWatcher.onDidChange(onAiInputChanged), aiInputWatcher.onDidCreate(onAiInputChanged), aiInputWatcher.onDidDelete(onAiInputChanged));
+		context.subscriptions.push(workspace.onDidChangeTextDocument((event) => onAiInputChanged(event.document.uri, event.contentChanges.length > 0)));
+		files.watchSources();
+		aiReady = true;
+		await aiConnection.refresh();
+		return true;
 	});
+	const files = watchProjectFiles(context, ensureReady, () => aiConnection.refresh());
+	registerArduinoCommands(context, ensureReady);
+	disableProjectActions();
+	context.subscriptions.push(window.registerTreeDataProvider('quickAccessView', quickAccessProvider));
 
 	context.subscriptions.push(
 		window.registerWebviewPanelSerializer('vueWebview', {
 			async deserializeWebviewPanel(webviewPanel) {
-				if (await extensionReady) {
+				if (await ensureReady()) {
 					VueWebviewPanel.restore(webviewPanel, context);
 				} else {
 					webviewPanel.dispose();
@@ -239,8 +253,6 @@ export async function activate(context: ExtensionContext) {
 
 	context.subscriptions.push(vsCommandAddSubfolderToWorkspace());
 
-	ensureSerialMonitorAvailable();
-
 	compileOutputView = new CliOutputView(context);
 	compileOutputProvider = window.registerWebviewViewProvider(CliOutputView.viewType, compileOutputView);
 	context.subscriptions.push(compileOutputView, compileOutputProvider);
@@ -249,187 +261,179 @@ export async function activate(context: ExtensionContext) {
 		window.registerWebviewViewProvider(AiSerialCaptureView.viewType, aiSerialCaptureView),
 		commands.registerCommand('arduinoMakerWorkshop.showAiSerialCapture', () => aiSerialCaptureView.show()));
 
-	arduinoCLI = new ArduinoCLI(context);
-	if (await arduinoCLI.isCLIReady()) {
-		arduinoExtensionChannel.appendLine(`Arduino CLI is ready, path: ${arduinoCLI.arduinoCLIPath}`);
-		if (await arduinoCLI.isConfigReady()) {
-			arduinoExtensionChannel.appendLine(`Arduino Config file is good`);
-			await verifyUserDirectorySetting();
-			checkYamlStatus();
+	await files.watchFolder();
+}
 
-			context.subscriptions.push(
-				workspace.onDidChangeConfiguration((e) => {
-				})
-			);
-			context.subscriptions.push(
-				workspace.onDidChangeConfiguration((e) => {
-				})
-			);
+function watchProjectFiles(context: ExtensionContext, ensureReady: () => Promise<boolean>, refreshAi: () => Promise<void>) {
+	let watcher: FileSystemWatcher | undefined;
+	let watchingSources = false;
+	let lastSketch: ARDUINO_ERRORS | string | undefined;
+	const inProject = (uri: Uri) => {
+		const root = workspace.workspaceFolders?.[0]?.uri;
+		return root && root.scheme === uri.scheme && root.authority === uri.authority && isWithin(root.fsPath, uri.fsPath);
+	};
 
-			context.subscriptions.push(vsCommandCompile());
-			context.subscriptions.push(vsCommandCompileClean());
-			context.subscriptions.push(vsCommandUpload());
-			context.subscriptions.push(vsCommandProfile());
-			context.subscriptions.push(vsCommandActivateBuildProfiles());
-			context.subscriptions.push(vsCommandDeactivateBuildProfiles());
-			context.subscriptions.push(vsCommandDecodeBacktrace(context));
-			context.subscriptions.push(vsCommandClearCache());
-			context.subscriptions.push(
-				workspace.onDidChangeWorkspaceFolders(() => {
-					arduinoProject.readConfiguration();
-					arduinoYaml.refreshProjectState();
-					arduinoCLI.setBuildResult(false);
+	// VS Code can report the same rename through both Explorer and the filesystem.
+	// A rapid delete/recreate can also arrive as one change event. Compare the
+	// resulting state, including the name displayed for a mismatched sketch.
+	const sketchState = () => {
+		const { status, sketchName } = arduinoProject.getStatus();
+		return status === ARDUINO_ERRORS.WRONG_FOLDER_NAME ? sketchName : status;
+	};
 
-					checkYamlStatus();
-					updateStateCompileUpload();
-					VueWebviewPanel.refreshActiveProject();
-				})
-			);
+	const invalidateBuild = () => {
+		arduinoCLI.setBuildResult(false);
+		updateStateCompileUpload();
+	};
+	const onFilesChanged = async (uris: readonly Uri[]) => {
+		const folder = workspace.workspaceFolders?.[0];
+		if (!folder) { return; }
+		const files = uris.filter(inProject);
+		const rootSketch = files.some(uri => [ARDUINO_SKETCH_EXTENSION, '.pde'].includes(path.extname(uri.fsPath).toLowerCase())
+			&& path.relative(folder.uri.fsPath, path.dirname(uri.fsPath)) === '');
+		if (!watchingSources && (!rootSketch || !await ensureReady())) { return; }
+		if (folder.uri.toString() !== workspace.workspaceFolders?.[0]?.uri.toString()) { return; }
+		if (files.some(uri => isWatchedExtension(uri.fsPath))) { invalidateBuild(); }
+		if (!rootSketch) { return; }
 
-			compileStatusBarItem.text = compileStatusBarNotExecuting;
-			compileStatusBarItem.command = compileCommandName;
-			context.subscriptions.push(compileStatusBarItem);
+		const current = sketchState();
+		if (current !== lastSketch) {
+			lastSketch = current;
+			void refreshAi();
+			if (VueWebviewPanel.currentPanel) { VueWebviewPanel.refreshActiveProject(); }
+		} else if (files.some(uri => uri.fsPath.endsWith('.pde'))) {
+			// The AI connection also accepts legacy .pde sketches.
+			void refreshAi();
+		}
+	};
 
-			uploadStatusBarItem.text = uploadStatusBarNotExecuting;
-			uploadStatusBarItem.command = uploadCommandName;
-			context.subscriptions.push(uploadStatusBarItem);
+	const watchFolder = async () => {
+		watcher?.dispose();
+		const folder = workspace.workspaceFolders?.[0];
+		if (!folder) { return; }
+		watcher = workspace.createFileSystemWatcher(new RelativePattern(folder, watchingSources ? watchedGlob : '*.{ino,pde}'));
+		watcher.onDidCreate(uri => onFilesChanged([uri]));
+		watcher.onDidDelete(uri => onFilesChanged([uri]));
+		watcher.onDidChange(uri => onFilesChanged([uri]));
+		if (watchingSources) { return; }
 
-			profileStatusBarItem.text = "$(symbol-array) Profiles";
-			profileStatusBarItem.tooltip = "Select a profile"
-			profileStatusBarItem.command = profileCommandName;
-			context.subscriptions.push(profileStatusBarItem);
-
-			context.subscriptions.push(
-				commands.registerCommand('extension.openVueWebview', () => {
-					VueWebviewPanel.render(context);
-				})
-			);
-
-			window.registerTreeDataProvider('quickAccessView', quickAccessProvider);
-			updateStateCompileUpload();
-
-			// Listen to file modifications
-			workspace.onDidChangeTextDocument((event) => {
-				if (event.contentChanges.length > 0 && isWatchedExtension(event.document.uri.fsPath)) {
-					// A source file has changed, recompile is necessary
-					arduinoCLI.setBuildResult(false);
-					updateStateCompileUpload();
-
-				}
-			});
-
-			// Listen for new files being created
-			context.subscriptions.push(
-				workspace.onDidCreateFiles((event) => {
-					event.files.forEach((file) => {
-						if (isWatchedExtension(file.fsPath)) {
-							// A new file has been created, recompile is necessary
-							arduinoCLI.setBuildResult(false);
-							updateStateCompileUpload();
-						}
-					});
-				})
-			);
-
-			// Listen for files being deleted
-			context.subscriptions.push(
-				workspace.onDidDeleteFiles((event) => {
-					event.files.forEach((file) => {
-						if (isWatchedExtension(file.fsPath)) {
-							// A file has been deleted, recompile is necessary
-							arduinoCLI.setBuildResult(false);
-							updateStateCompileUpload();
-						}
-					});
-				})
-			);
-
-			// Listen for files being renamed
-			context.subscriptions.push(
-				workspace.onDidRenameFiles((event) => {
-					event.files.forEach(({ oldUri, newUri }) => {
-						if (isWatchedExtension(oldUri.fsPath) || isWatchedExtension(newUri.fsPath)) {
-							// A file has been renamed, recompile is necessary
-							arduinoCLI.setBuildResult(false);
-							updateStateCompileUpload();
-						}
-					});
-				})
-			);
-
-			watchSketchYamlFile(context);
-
-			// Listening to theme change events
-			window.onDidChangeActiveColorTheme((colorTheme) => {
-				changeTheme(colorTheme.kind);
-			});
-
-			workspace.onDidChangeConfiguration((event) => {
-				// Check if the `arduinoMakerWorkshop.arduinoCLI.executable` setting has changed
-				if (debounceTimeout) {
-					clearTimeout(debounceTimeout);
-				}
-
-				debounceTimeout = setTimeout(async () => {
-					if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.executable')) {
-						if (await arduinoCLI.isCLIReady()) {
-							arduinoExtensionChannel.appendLine(`Arduino CLI is ready, path: ${arduinoCLI.arduinoCLIPath}`);
-							window.showInformationMessage(`Arduino CLI executable changed to: ${arduinoCLI.arduinoCLIPath}`);
-						}
-					} else {
-						arduinoExtensionChannel.appendLine(`${arduinoCLI.lastCLIError()}`);
-					}
-
-					if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.installPath')) {
-						if (await arduinoCLI.isCLIReady()) {
-							arduinoExtensionChannel.appendLine(`Arduino CLI is ready, path: ${arduinoCLI.arduinoCLIPath}`);
-							window.showInformationMessage(`Arduino CLI executable changed to: ${arduinoCLI.arduinoCLIPath}`);
-						} else {
-							arduinoExtensionChannel.appendLine(`${arduinoCLI.lastCLIError()}`);
-						}
-					}
-					if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.userDirectory')) {
-						changeUserDirectory();
-					}
-					if (
-						event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.networkConnectionTimeoutEnabled') ||
-						event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.networkConnectionTimeoutValue')
-					) {
-						await arduinoCLI.syncNetworkConnectionTimeoutSetting();
-					}
-				}, 500); // Debounce delay (500ms here)
-			});
-
-			const sourceWatcher = workspace.createFileSystemWatcher(watchedGlob);
-			const invalidateBuild = (filePath: string) => {
-				if (isWatchedExtension(filePath)) {
-					arduinoCLI.setBuildResult(false);
-					updateStateCompileUpload();
-				}
-			};
-			sourceWatcher.onDidChange((uri) => invalidateBuild(uri.fsPath));
-			sourceWatcher.onDidCreate((uri) => invalidateBuild(uri.fsPath));
-			sourceWatcher.onDidDelete((uri) => invalidateBuild(uri.fsPath));
-			context.subscriptions.push(sourceWatcher);
-
-			aiReady = true;
-			await aiConnection.refresh();
-			resolveExtensionReady(true);
-		} else {
-			arduinoProject.setStatus(ARDUINO_ERRORS.CONFIG_FILE_PROBLEM);
-			const configError = arduinoCLI.lastCLIError() || 'Arduino CLI configuration is not valid';
-			arduinoExtensionChannel.appendLine(`${configError}`);
-			resolveExtensionReady(false);
+		// Scan only the root, after subscribing so a file created during startup isn't missed.
+		try {
+			const entries = await workspace.fs.readDirectory(folder.uri);
+			const hasProject = entries.some(([name, type]) => (type & FileType.Directory) === 0
+				&& (name === YAML_FILENAME || /\.(ino|pde)$/.test(name)));
+			if (!hasProject) {
+				if (!entries.some(([name]) => name === '.vscode')) { return; }
+				const config = await workspace.fs.stat(Uri.joinPath(folder.uri, '.vscode', 'arduino.json'));
+				if (!(config.type & FileType.File)) { return; }
+			}
+		} catch {
+			// The folder or its optional .vscode/arduino.json file may not exist.
 			return;
 		}
-	} else {
-		arduinoProject.setStatus(ARDUINO_ERRORS.CLI_NOT_WORKING);
-		const cliError = arduinoCLI.lastCLIError() || 'Arduino CLI is not available';
-		arduinoExtensionChannel.appendLine(`${cliError}`);
-		resolveExtensionReady(false);
-		return;
-	}
+		if (folder.uri.toString() === workspace.workspaceFolders?.[0]?.uri.toString()) { await ensureReady(); }
+	};
+	context.subscriptions.push(
+		new Disposable(() => watcher?.dispose()),
+		workspace.onDidCreateFiles(event => onFilesChanged(event.files)),
+		workspace.onDidDeleteFiles(event => onFilesChanged(event.files)),
+		workspace.onDidRenameFiles(event => onFilesChanged(event.files.flatMap(file => [file.oldUri, file.newUri]))),
+		workspace.onDidChangeWorkspaceFolders(() => {
+			void watchFolder();
+			if (!watchingSources) { return; }
+			arduinoProject.readConfiguration();
+			arduinoYaml.refreshProjectState();
+			arduinoCLI.setBuildResult(false);
+			checkYamlStatus();
+			lastSketch = sketchState();
+			VueWebviewPanel.refreshActiveProject();
+		})
+	);
+	const watchSources = () => {
+		watchingSources = true;
+		lastSketch = sketchState();
+		void watchFolder();
+		context.subscriptions.push(workspace.onDidChangeTextDocument(event => {
+			if (event.contentChanges.length && inProject(event.document.uri)
+				&& isWatchedExtension(event.document.uri.fsPath)) { invalidateBuild(); }
+		}));
+	};
+	return { watchFolder, watchSources };
+}
 
+async function initializeArduino(context: ExtensionContext): Promise<boolean> {
+	arduinoProject = new ArduinoProject();
+	arduinoYaml = new SketchProfileManager();
+	void ensureSerialMonitorAvailable();
+	arduinoCLI = new ArduinoCLI(context);
+	if (!await arduinoCLI.isCLIReady()) {
+		arduinoProject.setStatus(ARDUINO_ERRORS.CLI_NOT_WORKING);
+		arduinoExtensionChannel.appendLine(arduinoCLI.lastCLIError() || 'Arduino CLI is not available');
+		return false;
+	}
+	if (!await arduinoCLI.isConfigReady()) {
+		arduinoProject.setStatus(ARDUINO_ERRORS.CONFIG_FILE_PROBLEM);
+		arduinoExtensionChannel.appendLine(arduinoCLI.lastCLIError() || 'Arduino CLI configuration is not valid');
+		return false;
+	}
+	await verifyUserDirectorySetting();
+	checkYamlStatus();
+
+	compileStatusBarItem.text = compileStatusBarNotExecuting;
+	compileStatusBarItem.command = compileCommandName;
+	context.subscriptions.push(compileStatusBarItem);
+
+	uploadStatusBarItem.text = uploadStatusBarNotExecuting;
+	uploadStatusBarItem.command = uploadCommandName;
+	context.subscriptions.push(uploadStatusBarItem);
+
+	profileStatusBarItem.text = "$(symbol-array) Profiles";
+	profileStatusBarItem.tooltip = "Select a profile";
+	profileStatusBarItem.command = profileCommandName;
+	context.subscriptions.push(profileStatusBarItem);
+
+	updateStateCompileUpload();
+	watchSketchYamlFile(context);
+	// Listening to theme change events
+	context.subscriptions.push(window.onDidChangeActiveColorTheme(colorTheme => changeTheme(colorTheme.kind)));
+
+	context.subscriptions.push(workspace.onDidChangeConfiguration((event) => {
+		// Check if the `arduinoMakerWorkshop.arduinoCLI.executable` setting has changed
+		if (debounceTimeout) {
+			clearTimeout(debounceTimeout);
+		}
+
+		debounceTimeout = setTimeout(async () => {
+			if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.executable')) {
+				if (await arduinoCLI.isCLIReady()) {
+					arduinoExtensionChannel.appendLine(`Arduino CLI is ready, path: ${arduinoCLI.arduinoCLIPath}`);
+					window.showInformationMessage(`Arduino CLI executable changed to: ${arduinoCLI.arduinoCLIPath}`);
+				}
+			} else {
+				arduinoExtensionChannel.appendLine(`${arduinoCLI.lastCLIError()}`);
+			}
+
+			if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.installPath')) {
+				if (await arduinoCLI.isCLIReady()) {
+					arduinoExtensionChannel.appendLine(`Arduino CLI is ready, path: ${arduinoCLI.arduinoCLIPath}`);
+					window.showInformationMessage(`Arduino CLI executable changed to: ${arduinoCLI.arduinoCLIPath}`);
+				} else {
+					arduinoExtensionChannel.appendLine(`${arduinoCLI.lastCLIError()}`);
+				}
+			}
+			if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.userDirectory')) {
+				changeUserDirectory();
+			}
+			if (
+				event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.networkConnectionTimeoutEnabled') ||
+				event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.networkConnectionTimeoutValue')
+			) {
+				await arduinoCLI.syncNetworkConnectionTimeoutSetting();
+			}
+		}, 500);
+	}));
+
+	return true;
 }
 
 function checkYamlStatus() {
@@ -630,15 +634,19 @@ export function updateStateCompileUpload() {
 			profileStatusBarItem.hide();
 		}
 	} else {
-		uploadStatusBarItem.hide();
-		compileStatusBarItem.hide();
-		profileStatusBarItem.hide();
-		quickAccessProvider.disableItem(primaryCompileTitle);
-		quickAccessProvider.disableItem(primaryCompileCleanTitle);
-		quickAccessProvider.disableItem(primaryUploadTitle);
-		quickAccessProvider.hideItem(profileDeactivateCommandName)
-		quickAccessProvider.hideItem(profileActivateCommandName)
+		disableProjectActions();
 	}
+}
+
+function disableProjectActions() {
+	uploadStatusBarItem.hide();
+	compileStatusBarItem.hide();
+	profileStatusBarItem.hide();
+	quickAccessProvider.disableItem(primaryCompileTitle);
+	quickAccessProvider.disableItem(primaryCompileCleanTitle);
+	quickAccessProvider.disableItem(primaryUploadTitle);
+	quickAccessProvider.hideItem(profileDeactivateCommandName)
+	quickAccessProvider.hideItem(profileActivateCommandName)
 }
 
 export function openExample(examplePath: string) {
@@ -714,26 +722,42 @@ export function compile(
 }
 
 
-function vsCommandUpload(): Disposable {
-	return commands.registerCommand('quickAccessView.upload', async () => {
-		switch (arduinoProject.isUploadReady()) {
-			case UPLOAD_READY_STATUS.READY:
+function registerArduinoCommands(context: ExtensionContext, ensureReady: () => Promise<boolean>) {
+	const register = (name: string, run: () => unknown) => {
+		context.subscriptions.push(commands.registerCommand(name, async () => {
+			if (await ensureReady()) { return run(); }
+			window.showErrorMessage(arduinoCLI.lastCLIError() || 'Arduino CLI setup failed.');
+		}));
+	};
+	register('extension.openVueWebview', () => VueWebviewPanel.render(context));
+	register(compileCommandName, () => compile(false));
+	register('compile.clean', () => compile(true));
+	register(uploadCommandName, vsCommandUpload);
+	register(profileCommandName, vsCommandProfile);
+	register(profileActivateCommandName, vsCommandActivateBuildProfiles);
+	register(profileDeactivateCommandName, vsCommandDeactivateBuildProfiles);
+	register(decodeBacktraceCommandName, () => vsCommandDecodeBacktrace(context));
+	register(clearCacheCommandName, vsCommandClearCache);
+}
+
+async function vsCommandUpload() {
+	switch (arduinoProject.isUploadReady()) {
+		case UPLOAD_READY_STATUS.READY:
+			await arduinoCLI.upload();
+			break;
+		case UPLOAD_READY_STATUS.NO_PORT:
+			window.showErrorMessage("No port is selected for upload");
+			break;
+		case UPLOAD_READY_STATUS.LAST_COMPILE_FAILED:
+			await compile();
+			if (arduinoProject.isUploadReady() == UPLOAD_READY_STATUS.READY) {
 				await arduinoCLI.upload();
-				break;
-			case UPLOAD_READY_STATUS.NO_PORT:
-				window.showErrorMessage("No port is selected for upload");
-				break;
-			case UPLOAD_READY_STATUS.LAST_COMPILE_FAILED:
-				await compile();
-				if (arduinoProject.isUploadReady() == UPLOAD_READY_STATUS.READY) {
-					await arduinoCLI.upload();
-				}
-				break;
-			default:
-				window.showErrorMessage("Cannot assess upload readiness, please recompile clean");
-				break;
-		}
-	});
+			}
+			break;
+		default:
+			window.showErrorMessage("Cannot assess upload readiness, please recompile clean");
+			break;
+	}
 }
 
 function refreshSelectedBuildProfile(result: ProfileSelectionResult): void {
@@ -759,52 +783,38 @@ function updateProfileStatusBarText() {
 	const profile = selected && (selected === 'default_profile' || profiles.includes(selected)) ? selected : '<none>';
 	profileStatusBarItem.text = `$(symbol-array) ${profile}`;
 }
-function vsCommandProfile(): Disposable {
-	return commands.registerCommand('quickAccessView.profile', async () => {
-		const profiles = arduinoYaml.listProfiles(); // assuming this returns string[] or an array of profile names
+async function vsCommandProfile() {
+	const profiles = arduinoYaml.listProfiles(); // assuming this returns string[] or an array of profile names
 
-		if (!profiles || profiles.length === 0) {
-			window.showWarningMessage('No compile profiles available.');
-			return;
-		}
+	if (!profiles || profiles.length === 0) {
+		window.showWarningMessage('No compile profiles available.');
+		return;
+	}
 
-		const selected = await window.showQuickPick(profiles, {
-			title: 'Select a Compile Profile',
-			placeHolder: 'Choose a build profile to use for compilation',
-		});
-
-		if (!selected) {
-			return; // user cancelled
-		}
-
-		arduinoYaml.setProfileStatus(PROFILES_STATUS.ACTIVE);
-		arduinoProject.setCompileProfile(selected); // Assuming this sets it internally
-		VueWebviewPanel.sendMessage({
-			command: ARDUINO_MESSAGES.SET_COMPILE_PROFILE,
-			errorMessage: '',
-			payload: selected,
-		});
-
-		updateStateCompileUpload();
-		window.showInformationMessage(`Profile set to ${selected}`);
+	const selected = await window.showQuickPick(profiles, {
+		title: 'Select a Compile Profile',
+		placeHolder: 'Choose a build profile to use for compilation',
 	});
+
+	if (!selected) {
+		return; // user cancelled
+	}
+
+	arduinoYaml.setProfileStatus(PROFILES_STATUS.ACTIVE);
+	arduinoProject.setCompileProfile(selected); // Assuming this sets it internally
+	VueWebviewPanel.sendMessage({
+		command: ARDUINO_MESSAGES.SET_COMPILE_PROFILE,
+		errorMessage: '',
+		payload: selected,
+	});
+
+	updateStateCompileUpload();
+	window.showInformationMessage(`Profile set to ${selected}`);
 }
 
-function vsCommandCompileClean(): Disposable {
-	return commands.registerCommand('compile.clean', async () => {
-		return compile(true);
-	});
-}
-function vsCommandCompile(clean: boolean = false): Disposable {
-	return commands.registerCommand('quickAccessView.compile', async () => {
-		return compile(false);
-	});
-}
-function vsCommandActivateBuildProfiles(): Disposable {
-	return commands.registerCommand(profileActivateCommandName, async () => {
-		activateBuildProfiles();
-		window.showInformationMessage("Build Profiles activated");
-	});
+async function vsCommandActivateBuildProfiles() {
+	activateBuildProfiles();
+	window.showInformationMessage("Build Profiles activated");
 }
 export function activateBuildProfiles(): void {
 	arduinoYaml.setProfileStatus(PROFILES_STATUS.ACTIVE);
@@ -818,43 +828,37 @@ export function activateBuildProfiles(): void {
 	}
 	updateStateCompileUpload();
 }
-function vsCommandDeactivateBuildProfiles(): Disposable {
-	return commands.registerCommand(profileDeactivateCommandName, async () => {
-		arduinoYaml.setProfileStatus(PROFILES_STATUS.INACTIVE);
-		window.showInformationMessage("Build Profiles dactivated");
-	});
+async function vsCommandDeactivateBuildProfiles() {
+	arduinoYaml.setProfileStatus(PROFILES_STATUS.INACTIVE);
+	window.showInformationMessage("Build Profiles dactivated");
 }
 
-function vsCommandDecodeBacktrace(context: ExtensionContext): Disposable {
-	return commands.registerCommand(decodeBacktraceCommandName, async () => {
-		VueWebviewPanel.render(context);
-		window.showInformationMessage("Paste the ESP32 crash log in the Backtrace Decoder.");
-	});
+async function vsCommandDecodeBacktrace(context: ExtensionContext) {
+	VueWebviewPanel.render(context);
+	window.showInformationMessage("Paste the ESP32 crash log in the Backtrace Decoder.");
 }
 
-function vsCommandClearCache(): Disposable {
-	return commands.registerCommand(clearCacheCommandName, async () => {
-		arduinoCLI.clearCache();
-		arduinoExtensionChannel.appendLine("Arduino CLI cache cleared.");
-		window.showInformationMessage("Arduino CLI cache cleared.");
+async function vsCommandClearCache() {
+	arduinoCLI.clearCache();
+	arduinoExtensionChannel.appendLine("Arduino CLI cache cleared.");
+	window.showInformationMessage("Arduino CLI cache cleared.");
 
-		if (VueWebviewPanel.currentPanel) {
-			try {
-				const [boards, cores, libraries, installed] = await Promise.all([
-					arduinoCLI.getBoardsListAll(),
-					arduinoCLI.searchCore(),
-					arduinoCLI.searchLibrary(),
-					arduinoCLI.searchLibraryInstalled()
-				]);
-				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_BOARD_SEARCH, errorMessage: "", payload: boards });
-				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_CORE_SEARCH, errorMessage: "", payload: cores });
-				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_LIBRARY_SEARCH, errorMessage: "", payload: libraries });
-				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_LIBRARY_INSTALLED, errorMessage: "", payload: installed });
-			} catch (error) {
-				arduinoExtensionChannel.appendLine("Failed to refresh cached data after clearing the cache.");
-			}
+	if (VueWebviewPanel.currentPanel) {
+		try {
+			const [boards, cores, libraries, installed] = await Promise.all([
+				arduinoCLI.getBoardsListAll(),
+				arduinoCLI.searchCore(),
+				arduinoCLI.searchLibrary(),
+				arduinoCLI.searchLibraryInstalled()
+			]);
+			VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_BOARD_SEARCH, errorMessage: "", payload: boards });
+			VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_CORE_SEARCH, errorMessage: "", payload: cores });
+			VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_LIBRARY_SEARCH, errorMessage: "", payload: libraries });
+			VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.CLI_LIBRARY_INSTALLED, errorMessage: "", payload: installed });
+		} catch (error) {
+			arduinoExtensionChannel.appendLine("Failed to refresh cached data after clearing the cache.");
 		}
-	});
+	}
 }
 
 function vsCommandAddSubfolderToWorkspace(): Disposable {

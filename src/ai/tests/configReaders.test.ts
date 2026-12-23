@@ -6,8 +6,10 @@ import * as vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
+import { ARDUINO_ERRORS, type ArduinoProjectStatus } from '../../shared/messages';
 
 interface ProjectReader {
+    getStatus(): ArduinoProjectStatus;
     readConfiguration(): boolean;
     setPort(port: string): void;
     setBoard(board: string): void;
@@ -37,11 +39,11 @@ function fixture(t: TestContext) {
     const extension: {
         arduinoProject?: ProjectReader;
         arduinoExtensionChannel: { appendLine(): void };
-        arduinoCLI: { setBuildResult(value: boolean): void };
+        arduinoCLI: { setBuildResult(value: boolean): void; getCLIStatus(): object };
         updateStateCompileUpload(): void;
     } = {
         arduinoExtensionChannel: { appendLine() {} },
-        arduinoCLI: { setBuildResult(value) { assert.equal(value, false); invalidations++; } },
+        arduinoCLI: { getCLIStatus: () => ({}), setBuildResult(value) { assert.equal(value, false); invalidations++; } },
         updateStateCompileUpload() {},
     };
     const webview = { VueWebviewPanel: { sendMessage() {} }, sendBuildProfiles() {} };
@@ -189,4 +191,80 @@ test('profile inspection invalidates changed targets and malformed active profil
     assert.equal(f.invalidations(), baseline + 2);
     assert.equal(f.profiles.getYaml(), undefined);
     assert.equal(f.invalidations(), baseline + 2);
+});
+
+test('a sketch added after opening a folder refreshes Home and AI once per change in status', async t => {
+    const f = fixture(t);
+    // Exercise the extension's real event handlers with an isolated workspace and project reader.
+    const filename = path.join(process.cwd(), 'src', 'extension.ts');
+    const source = ts.createSourceFile(filename, fs.readFileSync(filename, 'utf8'), ts.ScriptTarget.ES2022, true);
+    const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
+        && ['watchProjectFiles', 'isWithin'].includes(node.name?.text ?? ''));
+    const script = ts.transpileModule(functions.map(fn => fn.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
+    const uri = (name: string) => ({ fsPath: path.join(f.sketch, name) });
+    const folder = { uri: uri(''), index: 0 };
+    type FileUri = ReturnType<typeof uri>;
+    let created!: (event: { files: FileUri[] }) => Promise<void>;
+    let renamed!: (event: { files: { oldUri: FileUri; newUri: FileUri }[] }) => Promise<void>;
+    let changed!: (file: FileUri) => Promise<void>;
+    let deleted!: (file: FileUri) => Promise<void>;
+    const workspace = {
+        workspaceFolders: [folder],
+        fs: { readDirectory: async () => fs.readdirSync(f.sketch).map(name => [name, 1]) },
+        createFileSystemWatcher: () => ({
+            onDidCreate() {}, onDidChange(handler: typeof changed) { changed = handler; },
+            onDidDelete(handler: typeof deleted) { deleted = handler; }, dispose() {},
+        }),
+        onDidCreateFiles(handler: typeof created) { created = handler; },
+        onDidRenameFiles(handler: typeof renamed) { renamed = handler; },
+        onDidDeleteFiles() {}, onDidChangeWorkspaceFolders() {}, onDidChangeTextDocument() {},
+    };
+    const home: ArduinoProjectStatus[] = [];
+    let starts = 0, connections = 0, builds = 0;
+    const context = vm.createContext({
+        workspace, path, RelativePattern: class {}, Disposable: class {}, FileType: { Directory: 2 },
+        ARDUINO_ERRORS, ARDUINO_SKETCH_EXTENSION: '.ino', YAML_FILENAME: 'sketch.yaml', watchedGlob: '**/*.ino',
+        arduinoProject: f.project, arduinoCLI: { setBuildResult: () => { builds++; } },
+        isWatchedExtension: (name: string) => name.endsWith('.ino'), updateStateCompileUpload() {},
+        VueWebviewPanel: { currentPanel: {}, refreshActiveProject: () => home.push({ ...f.project.getStatus() }) },
+    });
+    vm.runInContext(script.outputText, context);
+    const files = context.watchProjectFiles({ subscriptions: [] }, async () => {
+        starts++;
+        files.watchSources();
+        return true;
+    }, () => { connections++; });
+    await files.watchFolder();
+    await created({ files: [uri('nested/nested.ino'), uri('../sketch-b/sketch-b.ino'), uri('main.cpp')] });
+    assert.equal(starts, 0);
+    const main = uri('sketch-a.ino'), wrong = uri('other.ino'), second = uri('second.ino');
+    fs.writeFileSync(main.fsPath, '');
+    await created({ files: [main] });
+    assert.equal(starts, 1);
+    fs.unlinkSync(main.fsPath);
+    await deleted(main);
+    assert.equal(home[0]?.status, ARDUINO_ERRORS.NO_INO_FILES);
+    fs.writeFileSync(main.fsPath, '');
+    await created({ files: [main] });
+    await changed(main);
+    fs.writeFileSync(second.fsPath, '');
+    await created({ files: [second] });
+    fs.unlinkSync(second.fsPath);
+    await deleted(second);
+    assert.equal(home.length, 2, 'duplicate events, edits and secondary files should not reset Home');
+    for (const [oldUri, newUri] of [[main, wrong], [wrong, second], [second, main]]) {
+        fs.renameSync(oldUri.fsPath, newUri.fsPath);
+        await renamed({ files: [{ oldUri, newUri }] });
+    }
+    fs.unlinkSync(main.fsPath);
+    await deleted(main);
+    fs.writeFileSync(main.fsPath, '');
+    await changed(main);
+    assert.deepEqual(home.map(state => state.sketchName ?? state.status), [
+        ARDUINO_ERRORS.NO_INO_FILES, ARDUINO_ERRORS.NO_ERRORS, 'other', 'second', ARDUINO_ERRORS.NO_ERRORS,
+        ARDUINO_ERRORS.NO_INO_FILES, ARDUINO_ERRORS.NO_ERRORS,
+    ]);
+    assert.equal(connections, home.length);
+    assert.ok(builds > home.length, 'edits still invalidate builds');
+    assert.equal(starts, 1);
 });

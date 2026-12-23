@@ -1,7 +1,67 @@
 import { test, expect } from '@playwright/test';
+import { ARDUINO_ERRORS, ARDUINO_MESSAGES } from '../../src/shared/messages';
+import configuration from '../public/mock/arduino_configuration.json';
 import projectStatus from '../public/mock/project_status.json';
 
 test.describe('webview dev server', () => {
+  test('refreshes an open Home when the main sketch appears, is renamed and returns', async ({ page }) => {
+    await page.route('**/mock/project_status.json', route => route.fulfill({
+      json: { ...projectStatus, status: ARDUINO_ERRORS.NO_INO_FILES },
+    }));
+    await page.goto('/');
+    await expect(page.getByText('No sketch folder found')).toBeVisible();
+
+    // Simulate the status and configuration pushed by refreshActiveProject.
+    const project = {
+      ...configuration, board: 'arduino:avr:uno', configuration: '', configurationRequired: false,
+      port: 'COM5', programmer: 'arduinoasisp',
+    };
+    const refresh = (status: ARDUINO_ERRORS, info = project) => page.evaluate(async ({ status, commands, info, valid }) => {
+      const storeUrl = '/src/stores/useVsCodeStore.ts';
+      const { useVsCodeStore } = await import(storeUrl);
+      const store = useVsCodeStore();
+      store.handleMessage({ command: commands.ARDUINO_PROJECT_STATUS, payload: { status }, errorMessage: '' });
+      store.handleMessage({
+        command: commands.ARDUINO_PROJECT_INFO,
+        payload: valid ? info : '', errorMessage: valid ? '' : 'Not an Arduino Project',
+      });
+    }, { status, commands: ARDUINO_MESSAGES, info, valid: status === ARDUINO_ERRORS.NO_ERRORS });
+
+    type TestWindow = typeof window & { projectCommands: string[] };
+    await page.evaluate(() => {
+      const sent: string[] = [];
+      (window as TestWindow).projectCommands = sent;
+      window.addEventListener('message', event => {
+        if (event.source === window && event.data?.command) {
+          sent.push(event.data.command);
+        }
+      });
+    });
+    const board = page.getByTestId('board-name').locator('input').first();
+    await refresh(ARDUINO_ERRORS.NO_ERRORS, { ...project, board: '', port: '', programmer: '' });
+    await expect(page.getByRole('button', { name: 'Select your board' })).toBeVisible();
+    await expect(page.getByText('No sketch folder found')).toBeHidden();
+    await refresh(ARDUINO_ERRORS.NO_ERRORS);
+    await expect(board).toHaveValue('Arduino Uno');
+    await refresh(ARDUINO_ERRORS.WRONG_FOLDER_NAME);
+    await expect(page.getByText('Sketch name and folder name do not match')).toBeVisible();
+    await expect(board).toBeHidden();
+    const cleared = await page.evaluate(async command => {
+      const storeUrl = '/src/stores/useVsCodeStore.ts';
+      const { useVsCodeStore } = await import(storeUrl);
+      const store = useVsCodeStore();
+      store.handleMessage({ command, errorMessage: '', payload: '{"name":"Stale board"}' });
+      return { project: store.projectInfo, board: store.boardOptions };
+    }, ARDUINO_MESSAGES.CLI_BOARD_OPTIONS);
+    expect(cleared).toEqual({ project: null, board: null });
+    await refresh(ARDUINO_ERRORS.NO_ERRORS);
+    await expect(board).toHaveValue('Arduino Uno');
+    await expect(page.getByTestId('upload-port').locator('input').first()).toHaveValue('COM5');
+    await expect(page.getByLabel('Use programmer')).toBeChecked();
+    const sent = await page.evaluate(() => (window as TestWindow).projectCommands);
+    expect(sent.filter(command => command === ARDUINO_MESSAGES.ARDUINO_PROJECT_INFO || /^set/i.test(command))).toEqual([]);
+  });
+
   test('loads the home view with mock data', async ({ page }) => {
     await page.goto('/');
 
