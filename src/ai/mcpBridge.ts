@@ -4,6 +4,7 @@ import { receiveLines, validateToolCall } from './ipcServer';
 import { AiSessionResolver } from './sessionDiscovery';
 import { BUILD_PROFILE_NAME_PATTERN, INDEXED_VERSION_PATTERN, LIBRARY_INSTALL_NAME_PATTERN, MAX_BACKTRACE_LOG_BYTES, PLATFORM_ID_PATTERN,
     COMPILE_OPERATION_ID, MAX_COMPILE_LOG_FILE_LENGTH,
+    FIRMWARE_ID_PATTERN, FIRMWARE_TEST_DEFAULT_TIMEOUT_MS, SERIAL_EVENT_DEFAULT_BYTES, SERIAL_EVENT_MAX_TIMEOUT_MS, isFirmwareTestTool,
     SERIAL_CAPTURE_PORT_PATTERN, SERIAL_CAPTURE_MIN_BAUD_RATE, SERIAL_CAPTURE_MAX_BAUD_RATE,
     SERIAL_CAPTURE_MIN_DURATION_MS, SERIAL_CAPTURE_MAX_DURATION_MS,
     SERIAL_CAPTURE_MIN_OUTPUT_BYTES, SERIAL_CAPTURE_MAX_OUTPUT_BYTES } from './toolInputs';
@@ -21,9 +22,9 @@ const SERVER_INSTRUCTIONS = [
     'If no sketches are listed, ask the user to open a trusted local sketch and enable AI integration in VS Code.',
     'AI operations run without extension approval dialogs. Interrupted operations are never replayed.',
     'Firmware upload requires an explicit discovered local serial port and a successful current AI build matching the sketch/profile; it replaces the board firmware and may reset the board.',
-    'Serial capture requires an explicit discovered port, baud rate, duration and output limit; opening a port can reset some boards.',
+    'Use the exact discovered local port and firmware baud rate. Opening a serial port may reset the board. For fixed capture pass durationMs and maxOutputBytes. To wait for a literal message use until and timeoutMs instead, optionally setting the rolling output size.',
     'Ordinary and reset/startup capture automatically open the AI Serial Capture panel with a redacted preview.',
-    'The user can press Stop capture to return collected text early for analysis with success and stopReason user_stop; existing 1-60 second and 1-64 KiB limits still apply.',
+    'Stop capture returns collected text with stopReason user_stop. A timeout is not a match. Only stopReason matched confirms the requested event.',
     'The assistant receives text only at completion, never through progress. Cancel/client disconnect remains canceled and may prevent delivery.',
     'Closing the panel does not stop capture; its latest result stays in memory until the next capture or VS Code reload, with Copy/Save available for finished output only.',
     'Reset and capture intentionally resets once after confirming capture is listening; it supports selected ESP32 boards on native Espressif USB Serial/JTAG ports and reports possible startup gaps.',
@@ -34,7 +35,8 @@ const SERVER_INSTRUCTIONS = [
     'Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling.',
     'Creating and duplicating preserve the current Home/default selections and never overwrite another profile.',
     'When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles.',
-    'Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and serial-write tools are unavailable.'
+    'Use list_firmware_tests first. Only run explicitly requested tests against the announced firmware and build. Named developer tests require separate user opt-in and may affect physical hardware. Never retry interrupted tests automatically.',
+    'Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and arbitrary serial writes are unavailable.'
 ].join(' ');
 
 type RequestId = string | number | null;
@@ -49,8 +51,12 @@ function validId(value: unknown): value is RequestId {
 }
 
 const descriptions: Record<AiToolName, string> = {
+    analyze_firmware: 'Analyze the matching ESP32 ELF from a successful current assistant compilation without running the firmware. Reports largest functions and static variables, section and memory usage, exact symbol checks, embedded path indicators, and available library attribution. Compare with the previous distinct analysis of the same sketch, board and profile in this window. Analyze before rebuilding to establish a baseline.',
+    list_firmware_tests: 'Listen for the developer firmware AMW v1 ready announcement on an explicit detected serial port. Returns the self-reported firmware ID, build ID and available tests. Sends no commands. Opening the port may reset the board. Stops VS Code Serial Monitor on that port and leaves it stopped.',
+    run_firmware_test: 'Run one named developer test on an explicit serial port. Use firmware, build and name from list_firmware_tests. Requires user-enabled firmware test writes. Checks the announcement again before sending a JSON request. May affect attached hardware. Reports the outcome and metrics. Do not retry automatically. Opening the port may reset the board and stops its VS Code Serial Monitor.',
+    run_firmware_test_suite: 'Run 1-16 requested developer tests in order over one connection. Use firmware, build and names from list_firmware_tests. Requires user-enabled firmware test writes. Checks all names before sending. May affect attached hardware. Returns outcomes, metrics and comparable previous results when available. Never retry interrupted tests automatically. Opening the port may reset the board and stops its VS Code Serial Monitor.',
     select_build_profile: 'Select one exact existing named build profile as the active Arduino Home profile for the connected sketch. Requires active sketch.yaml, saved documents and a valid profile configuration; enable disabled build profiles in Home first. Updates only the saved compile-profile selection and refreshes Home/status display; preserves sketch.yaml, default_profile, port and board settings. Returns the selected and previous profile names, configuration paths and whether the selection changed. Does not invoke Arduino CLI, compile, install dependencies, upload, open hardware ports, create profiles or activate disabled profiles. Use this tool instead of editing configuration or computer use when the user asks to make a profile active. Creating or duplicating a profile does not select it; call this tool afterward only when selection was requested.',
-    get_project_context: 'Inspect the connected Arduino sketch, available profiles and declared dependencies, resolved profile, FQBN, build arguments, toolchain and issues without changing settings or opening hardware ports.',
+    get_project_context: 'Inspect the connected Arduino sketch, available profiles and declared dependencies, resolved profile, FQBN, build arguments, toolchain, firmware test permission and issues without changing settings or opening hardware ports.',
     list_dependencies: 'List standard Arduino CLI core/library installations and compare with the selected profile declarations. Does not inspect isolated profile caches or resolve build dependencies. CLI initialization may download indexes and built-in tools; does not explicitly install declared cores/libraries, compile or change project settings.',
     list_boards: 'List available Arduino boards using the connected VS Code toolchain. Does not select a board or install packages.',
     list_ports: 'Discover connected Arduino ports without opening a serial monitor, uploading, resetting or changing the selected port.',
@@ -64,8 +70,8 @@ const descriptions: Record<AiToolName, string> = {
     upload_sketch: 'Upload the connected Arduino sketch to an explicit local serial port returned by list_ports, using the specified or selected profile. Requires a successful current AI compilation matching this sketch, target and toolchain, with unchanged verified build artifacts. Replaces firmware on the selected board and may reset it. Stops the VS Code Serial Monitor on that port and leaves it stopped. Returns progress, bounded logs, the upload outcome and build/artifact identity; success does not prove which firmware is currently running. Does not compile, change Home selections, use network/OTA ports or programmers, erase separately, burn bootloaders, accept arbitrary binaries/CLI arguments, or retry interrupted uploads automatically.',
     decode_esp32_backtrace: 'Decode a pasted ESP32 crash log against the selected sketch/profile\'s matching ELF from a successful current AI compilation. Returns addresses, functions, source files and line numbers when resolvable, and reports unresolved frames. The user must ensure that the ELF matches the firmware that produced the crash; do not rebuild an earlier crash and assume it matches. Uses the installed addr2line tool. Does not compile, download tools, upload firmware or open a serial port. Accepts no caller-supplied executable or ELF path.',
     install_library: 'Install one Arduino library at an exact indexed version in the connected toolchain\'s shared user libraries. Search libraries first to obtain the exact name and available version. Downloads dependencies and may replace an installed version used by other sketches. For a selected or requested profile, the library must be an indexed declaration and the version must match any pin; incomplete or conflicting declarations are rejected. Does not edit sketch.yaml or populate isolated profile caches. Does not accept URLs, Git repositories, ZIP files, paths, arbitrary CLI options, version ranges or latest. Does not install board platforms, compile, upload firmware or open a serial port.',
-    capture_serial_output: 'Capture bounded UTF-8 serial text from an explicit local serial port returned by list_ports, with the firmware\'s baud rate, duration and output limit. Automatically opens the AI Serial Capture panel in VS Code with a redacted preview of complete lines, settings and status, then the final bounded transcript. The panel uses the existing capture connection; serial data is not streamed through MCP progress. The assistant receives the transcript when capture finishes. The panel Stop capture button finishes collection early with success and stopReason user_stop so the assistant can analyze collected text; time and output limits still apply. Cancel or client disconnect remains cancellation, and partial-result delivery is not guaranteed. Closing the panel does not stop capture. Only the latest capture is retained in memory until the next capture or VS Code reload; Copy and Save are available for finished output, with the user choosing the save path. Uses 8-N-1; firmware should print newline-terminated text. Returns captured output, timing, stop reason and truncation information; an unfinished final line may be omitted. The duration includes CLI startup and output may include CLI startup messages. Empty output does not establish that the port opened successfully. Stops the existing VS Code Serial Monitor on that port first and leaves it stopped. Opening a serial port can reset some boards. Other programs may keep the port busy. Does not send serial commands, intentionally reset a board, upload firmware, or verify that the running firmware matches this sketch. No profile argument is accepted.',
-    reset_and_capture_serial: 'Restart the firmware once and capture bounded UTF-8 startup output from an explicit local serial port returned by list_ports. Automatically opens the AI Serial Capture panel in VS Code with a redacted preview of complete lines, settings and status, then the final bounded transcript. The panel uses the existing capture connection; serial data is not streamed through MCP progress. The assistant receives the transcript when capture finishes. The panel Stop capture button finishes collection early with success and stopReason user_stop so the assistant can analyze collected text; time and output limits still apply. Cancel or client disconnect remains cancellation, and partial-result delivery is not guaranteed. Closing the panel does not stop capture. Only the latest capture is retained in memory until the next capture or VS Code reload; Copy and Save are available for finished output, with the user choosing the save path. Requires a selected esp32:esp32 board and its native Espressif USB Serial/JTAG port (VID 303A, PID 1001); other USB serial adapters are unsupported. Confirms the serial reader is ready before one ESP32 RTS reset pulse lasting 200 ms. Uses the firmware\'s baud rate and 8-N-1. Capture duration starts with the reset and includes reconnection; port preparation is limited to 30 seconds, monitor setup to a further 10 seconds, and reconnection to 5 seconds within the capture duration. Returns reset-signal outcome, connection timing, captured text, stop reason, truncation, and possible startup gaps. USB disconnection can lose early output; successful reset signaling does not prove firmware initialization or identity. Reconnects only at the original port with matching available identity, never replays the reset. Stops VS Code Serial Monitor on that port and leaves it stopped. After successful capture finishes, call start_serial_monitor if the user asked to keep watching in VS Code. Does not compile, upload, erase, send firmware commands, or accept profile, executable, or reset-sequence arguments.',
+    capture_serial_output: 'Capture 8-N-1 UTF-8 text on a detected local serial port. Opening a serial port can reset some boards. For fixed capture set durationMs and maxOutputBytes. To wait up to 10 minutes set until and timeoutMs. Event capture keeps recent complete redacted lines within maxOutputBytes. Only stopReason matched confirms an event. The AI Serial Capture panel previews output and Stop capture returns user_stop. MCP receives the transcript at completion. Stops VS Code Serial Monitor on the port and leaves it stopped. Time includes CLI startup. Empty output does not confirm the port opened. Sends no commands and cannot verify the running sketch.',
+    reset_and_capture_serial: 'Restart once and capture 8-N-1 UTF-8 startup text. Requires selected esp32:esp32 board and native Espressif USB Serial/JTAG (VID 303A, PID 1001). Confirms reader is ready before one ESP32 RTS reset of 200 ms. Time starts at reset and includes reconnection. Reconnects only on the original port with matching available identity, never replays the reset. Reports possible startup gaps. For fixed capture set durationMs and maxOutputBytes. To wait up to 10 minutes set until and timeoutMs. Event capture keeps recent complete redacted lines within maxOutputBytes. Only stopReason matched confirms an event. The AI Serial Capture panel previews output and Stop capture returns user_stop. MCP receives the transcript at completion. Stops VS Code Serial Monitor on the port and leaves it stopped. Start persistent monitoring separately after successful capture if requested.',
     start_serial_monitor: 'Open and start the visible VS Code Serial Monitor on an explicit detected local serial port at the firmware baud rate, using 8-N-1 and no line ending. Uses the installed Serial Monitor extension API directly; no computer use or UI automation is needed. Stops any existing monitor on that same port before applying the requested settings. Returns the observed monitoring state, not serial text; use capture_serial_output or reset_and_capture_serial when the assistant needs to analyze output. Successful monitoring persists after this request or the AI client disconnects, until the user or stop_serial_monitor stops it, or upload/capture takes the port. May reset some boards when opening/closing the port; does not intentionally reset, compile, upload, send serial commands, install extensions, or change project selections. Requires the Serial Monitor extension to be available. A pending result means an uncancelable monitor operation or cleanup is still settling; do not retry or start another port operation.',
     stop_serial_monitor: 'Stop the visible VS Code Serial Monitor on one explicit local serial port, including after the device is unplugged. Does not invoke Arduino CLI or require current port discovery; the connected-sketch prerequisites still apply. Returns stopped or not_running when confirmed, or uncertainty if the API has not settled. Uses the installed Serial Monitor extension API directly; no computer use or UI automation is needed. Does not close other ports, terminate external terminal programs, send serial commands, change project selections, or read the monitor transcript. A pending result means the stop operation is still settling; do not retry automatically.',
     create_build_profile: 'Compile the current sketch using its selected target or an explicit existing source profile, then save a new named build profile from the successful Arduino CLI dump-profile output and resolved dependency evidence. Requires saved, unchanged sketch/configuration inputs and a valid build target; downloads required build dependencies when Arduino CLI needs them. Rejects existing destination names, unsupported or incomplete build evidence, malformed YAML, and concurrent changes. Preserves existing YAML, default profile, and Arduino Home selections; does not import Home port or programmer settings. Returns the profile name, configuration path, dependency summary, compilation outcome, and limitations. Does not upload firmware, open a serial port, accept raw YAML/paths/CLI options, overwrite a profile, or automatically retry an interrupted operation. Use duplicate_build_profile when the goal is to copy an existing configuration without compiling.',
@@ -73,6 +79,10 @@ const descriptions: Record<AiToolName, string> = {
 };
 
 const titles: Record<AiToolName, string> = {
+    analyze_firmware: 'Analyze ESP32 Firmware',
+    list_firmware_tests: 'List Firmware Tests',
+    run_firmware_test: 'Run Firmware Test',
+    run_firmware_test_suite: 'Run Firmware Test Suite',
     get_project_context: 'Inspect Arduino Project', list_dependencies: 'List Arduino Dependencies',
     list_boards: 'List Arduino Boards', list_ports: 'List Arduino Ports', compile_sketch: 'Compile Arduino Sketch',
     get_compile_log: 'Read Arduino Compile Log',
@@ -91,7 +101,19 @@ const titles: Record<AiToolName, string> = {
     select_build_profile: 'Select Arduino Build Profile',
 };
 
-const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'];
+const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile', 'list_firmware_tests', 'run_firmware_test', 'run_firmware_test_suite'];
+
+const firmwareId = { type: 'string', pattern: FIRMWARE_ID_PATTERN, minLength: 1, maxLength: 64 };
+const testProperties = {
+    name: { ...firmwareId, description: 'Exact test name announced by the board.' },
+    params: {
+        type: 'object', description: 'Test-specific scalar arguments, up to 1024 UTF-8 bytes as JSON. Do not include secrets.',
+        maxProperties: 16, propertyNames: firmwareId,
+        additionalProperties: { anyOf: [{ type: 'string', maxLength: 128 }, { type: 'boolean' }, { type: 'number' }] },
+    },
+};
+const eventText = { type: 'string', minLength: 1, maxLength: 256 };
+const isSerialCapture = (name: AiToolName) => name === 'capture_serial_output' || name === 'reset_and_capture_serial';
 
 /** The complete intentionally small MCP surface. No generic command execution is exposed. */
 export function getMcpTools(): unknown[] {
@@ -102,7 +124,12 @@ export function getMcpTools(): unknown[] {
             type: 'object',
             properties: {
                 sketchPath: { type: 'string', description: 'Absolute path of the sketch connected by the user in VS Code.', minLength: 1, maxLength: 32768 },
-                ...(!['capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'duplicate_build_profile', 'search_platforms', 'get_compile_log'].includes(name) ? { profile: { type: 'string', description: 'Optional existing sketch.yaml profile name.', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' } } : {}),
+                ...(!isFirmwareTestTool(name) && !isSerialCapture(name) && !['start_serial_monitor', 'stop_serial_monitor', 'duplicate_build_profile', 'search_platforms', 'get_compile_log'].includes(name) ? { profile: { type: 'string', description: 'Optional existing sketch.yaml profile name.', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' } } : {}),
+                ...(name === 'analyze_firmware' ? {
+                    symbols: { type: 'array', maxItems: 64, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 512 },
+                        description: 'Exact raw ELF symbol names to check, including C++ mangling where applicable. Maximum 16 KiB combined.' },
+                    limit: { type: 'integer', minimum: 1, maximum: 100, default: 20, description: 'Maximum entries per ranking.' },
+                } : {}),
                 ...(name === 'select_build_profile' ? { profile: { type: 'string', description: 'Exact existing named profile to make active in Arduino Home. The default_profile selector and reserved object names are not accepted.', minLength: 1, maxLength: 64, pattern: BUILD_PROFILE_NAME_PATTERN } } : {}),
                 ...(['create_build_profile', 'duplicate_build_profile'].includes(name) ? {
                     name: { type: 'string', description: 'New destination profile name. Must not already exist or use default_profile or a reserved object name.', minLength: 1, maxLength: 64, pattern: BUILD_PROFILE_NAME_PATTERN },
@@ -120,13 +147,29 @@ export function getMcpTools(): unknown[] {
                         baudRate: { type: 'integer', description: 'Baud rate configured by the running firmware.', minimum: SERIAL_CAPTURE_MIN_BAUD_RATE, maximum: SERIAL_CAPTURE_MAX_BAUD_RATE },
                     } : {}),
                 } : {}),
-                ...(['capture_serial_output', 'reset_and_capture_serial'].includes(name) ? {
+                ...(isSerialCapture(name) || isFirmwareTestTool(name) ? {
                     port: { type: 'string', description: 'Exact local serial port returned by list_ports, such as COM5, /dev/ttyUSB0 or /dev/cu.usbmodem1101.', minLength: 1, maxLength: 256, pattern: SERIAL_CAPTURE_PORT_PATTERN },
                     baudRate: { type: 'integer', description: 'Baud rate configured by the running firmware; the installed serial monitor must support this value.', minimum: SERIAL_CAPTURE_MIN_BAUD_RATE, maximum: SERIAL_CAPTURE_MAX_BAUD_RATE },
+                } : {}),
+                ...(isFirmwareTestTool(name) ? {
+                    timeoutMs: { type: 'integer', minimum: 1000, maximum: SERIAL_EVENT_MAX_TIMEOUT_MS, default: FIRMWARE_TEST_DEFAULT_TIMEOUT_MS,
+                        description: 'Total time for the firmware handshake and all requested tests, in milliseconds.' },
+                    ...(name === 'list_firmware_tests' ? {} : {
+                        firmware: { ...firmwareId, description: 'Expected firmware ID from discovery.' },
+                        build: { ...firmwareId, description: 'Expected build ID from discovery.' },
+                        ...(name === 'run_firmware_test' ? testProperties : {
+                            tests: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'object', properties: testProperties, required: ['name'], additionalProperties: false } },
+                        }),
+                    }),
+                } : {}),
+                ...(isSerialCapture(name) ? {
+                    until: { description: 'Stop on the first case-sensitive literal substring found in a complete redacted line. Use with timeoutMs, omit durationMs.',
+                        anyOf: [eventText, { type: 'array', items: eventText, minItems: 1, maxItems: 8, uniqueItems: true }] },
+                    timeoutMs: { type: 'integer', minimum: 1000, maximum: SERIAL_EVENT_MAX_TIMEOUT_MS, description: 'Event wait timeout in milliseconds. Requires until.' },
                     durationMs: { type: 'integer', description: name === 'reset_and_capture_serial'
                         ? 'Maximum capture duration in milliseconds from reset initiation, including reconnection. Capture may stop earlier at the output limit.'
                         : 'Maximum capture duration in milliseconds, including CLI startup. Capture may stop earlier at the output limit.', minimum: SERIAL_CAPTURE_MIN_DURATION_MS, maximum: SERIAL_CAPTURE_MAX_DURATION_MS },
-                    maxOutputBytes: { type: 'integer', description: 'Maximum captured UTF-8 output bytes. Reaching this limit stops capture.', minimum: SERIAL_CAPTURE_MIN_OUTPUT_BYTES, maximum: SERIAL_CAPTURE_MAX_OUTPUT_BYTES },
+                    maxOutputBytes: { type: 'integer', description: 'Fixed capture stops at this byte limit. Event capture keeps recent lines and continues waiting. Event default is ' + SERIAL_EVENT_DEFAULT_BYTES + ' bytes.', minimum: SERIAL_CAPTURE_MIN_OUTPUT_BYTES, maximum: SERIAL_CAPTURE_MAX_OUTPUT_BYTES },
                 } : {}),
                 ...(name === 'compile_sketch' ? { clean: { type: 'boolean', description: 'Clean this sketch/profile build output before compiling.', default: false } } : {}),
                 ...(name === 'get_compile_log' ? {
@@ -163,7 +206,9 @@ export function getMcpTools(): unknown[] {
                 : name === 'upload_sketch' ? ['sketchPath', 'port']
                 : name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate']
                 : name === 'stop_serial_monitor' ? ['sketchPath', 'port']
-                : ['capture_serial_output', 'reset_and_capture_serial'].includes(name) ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']
+                : name === 'run_firmware_test' ? ['sketchPath', 'port', 'baudRate', 'firmware', 'build', 'name']
+                : name === 'run_firmware_test_suite' ? ['sketchPath', 'port', 'baudRate', 'firmware', 'build', 'tests']
+                : isSerialCapture(name) || name === 'list_firmware_tests' ? ['sketchPath', 'port', 'baudRate']
                 : name === 'install_library' ? ['sketchPath', 'library', 'version']
                 : name === 'install_platform' ? ['sketchPath', 'platform', 'version']
                 : name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath'],
@@ -173,7 +218,7 @@ export function getMcpTools(): unknown[] {
             title: titles[name],
             // Inventory queries may initialize CLI indexes and built-in tools.
             readOnlyHint: !initializingTools.includes(name) && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(name),
-            destructiveHint: ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(name),
+            destructiveHint: isFirmwareTestTool(name) || ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(name),
             idempotentHint: !initializingTools.includes(name) && name !== 'duplicate_build_profile',
             openWorldHint: initializingTools.includes(name)
         }

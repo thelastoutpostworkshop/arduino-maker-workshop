@@ -17,7 +17,7 @@ function deferred<T>() {
 
 function configuration(enabled = false) {
     return {
-        enabled, workspaceEnabled: false,
+        enabled, workspaceEnabled: false, allowFirmwareTests: false,
         listeners: new Set<(key?: string) => void>(), write: async (_enabled: boolean) => {},
     };
 }
@@ -65,6 +65,7 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
             isTrusted: initial.trusted ?? true,
             getConfiguration: () => ({
                 inspect: (key: string) => {
+                    if (key === 'ai.allowFirmwareTests') { return { globalValue: settings.allowFirmwareTests, workspaceValue: true }; }
                     assert.equal(key, 'ai.enabled');
                     return { globalValue: settings.enabled, workspaceValue: settings.workspaceEnabled };
                 },
@@ -135,6 +136,17 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
         ready: (value: boolean) => { ready = value; }, validSketch: (value: boolean) => { validSketch = value; }, flush: () => registration.refresh(),
     };
 }
+
+test('only user settings can enable firmware test requests and update the webview', async () => {
+    const f = fixture();
+    await f.connect();
+    assert.equal(f.registration.getState().firmwareTestsEnabled, false);
+    f.settings.allowFirmwareTests = true;
+    for (const notify of f.settings.listeners) { notify('arduinoMakerWorkshop.ai.allowFirmwareTests'); }
+    assert.equal(f.states.at(-1)?.firmwareTestsEnabled, true);
+    assert.equal(f.registration.getState().status, 'ready');
+    f.registration.dispose();
+});
 
 async function waitUntil(predicate: () => boolean) {
     for (let attempt = 0; attempt < 30 && !predicate(); attempt++) { await Promise.resolve(); }
@@ -437,7 +449,8 @@ test('ready state and setup guide explain automatic compilation without an appro
     assert.match(f.setups[0], /Your AI client controls its own tool permissions/);
     assert.match(f.setups[0], /Firmware upload requires an explicit discovered local serial port and a successful current AI compilation/);
     assert.match(f.setups[0], /interrupted uploads are never automatically retried/);
-    assert.doesNotMatch(f.setups[0], /Firmware upload and serial-write tools are unavailable/);
+    assert.match(f.setups[0], /arduinoMakerWorkshop\.ai\.allowFirmwareTests, disabled by default/);
+    assert.match(f.setups[0], /arbitrary serial writes are unavailable/);
     assert.doesNotMatch(f.setups[0], /Ask before AI compilation|ai\.confirmCompile|time for approval/);
     assert.equal(f.counts().warnings, 0);
     assert.equal(f.preferences.length, 0);

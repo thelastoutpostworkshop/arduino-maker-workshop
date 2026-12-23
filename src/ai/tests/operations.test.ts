@@ -4,6 +4,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolInput, AiToolName, ProjectInspection, SerialCaptureRequest, SerialMonitorResult, UploadRequest, UploadResult, ProfileMutationResult, ProfileSelectionResult } from '../contracts';
 import { AiOperationDependencies, createAiOperationHandler } from '../operations';
+import type { FirmwareTestResult } from '../firmwareTests';
+import { FirmwareTestHistory } from '../firmwareTestHistory';
+import { FirmwareAnalyzer } from '../firmwareAnalysis';
 import { CompileLogStore } from '../compileLog';
 import { collectSensitiveValues, redactForAssistant, redactText } from '../redaction';
 import type { BacktraceDecodeResult } from '../backtrace';
@@ -31,6 +34,9 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
     });
     const dependencies: AiOperationDependencies = {
         compileLogs: new CompileLogStore(),
+        firmwareAnalyzer: new FirmwareAnalyzer(), firmwareHistory: new FirmwareTestHistory(),
+        firmwareWritesEnabled: () => false,
+        firmwareTests: async () => { throw new Error('Unexpected hardware test.'); },
         isTrusted: () => true, activeSketchPath: () => '/sketch', isReady: () => true,
         inspect: () => target, cliInfo: () => ({ executable: '/tools/arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
@@ -63,6 +69,101 @@ function fixture(overrides: Partial<AiOperationDependencies> = {}) {
 function call(f: ReturnType<typeof fixture>, tool: Parameters<typeof f.handler>[0] = 'compile_sketch', signal = new AbortController().signal) {
     return f.handler(tool, { sketchPath: '/sketch' }, signal, () => {});
 }
+
+const testPort = { sketchPath: '/sketch', port: 'COM7', baudRate: 115200 };
+const testInput = { ...testPort, firmware: 'demo', build: 'one', name: 'touch', params: { x: 12, y: 34 } };
+function runHardware(f: ReturnType<typeof fixture>, args: AiToolInput = testInput) {
+    return f.handler('run_firmware_test', args, new AbortController().signal, () => {});
+}
+
+test('test requests require explicit global consent and the guard checks it again before every write', async () => {
+    let allowed = false, started = 0;
+    const f = fixture({
+        firmwareWritesEnabled: () => allowed,
+        firmwareTests: async (_target, _request, _signal, _progress, guard) => {
+            started++;
+            guard();
+            await assert.rejects(call(f), code('BUSY'));
+            allowed = false;
+            guard();
+            throw new Error('Lost permission before writing');
+        },
+    });
+    await assert.rejects(runHardware(f), code('FIRMWARE_TESTS_DISABLED'));
+    assert.equal(started, 0);
+    allowed = true;
+    await assert.rejects(runHardware(f), code('FIRMWARE_TESTS_DISABLED'));
+    assert.equal(started, 1);
+    await call(f);
+    assert.equal(f.compiles(), 1);
+    await assert.rejects(runHardware(fixture({ isTrusted: () => false })), code('WORKSPACE_UNTRUSTED'));
+});
+
+test('a board change during a suite invalidates the next write', async () => {
+    let revision = 0;
+    const f = fixture({ revision: () => revision, firmwareWritesEnabled: () => true,
+        firmwareTests: async (_target, _request, _signal, _progress, guard) => {
+            revision++;
+            guard();
+            throw new Error('Changed board should stop the suite');
+        } });
+    f.dependencies.inspect = () => ({ ...f.target, fqbn: revision ? 'esp32:esp32:esp32' : f.target.fqbn });
+    await assert.rejects(runHardware(f), code('STALE_INPUT'));
+});
+
+test('passive discovery needs no write permission and firmware results redact sensitive fields', async () => {
+    const f = fixture({ firmwareTests: async (_target, request, _signal, _progress, guard) => {
+        guard();
+        assert.deepEqual(request, { port: 'COM7', baudRate: 115200, timeoutMs: 30000, tests: [] });
+        return { schemaVersion: 1, status: 'success', port: request.port, baudRate: request.baudRate,
+            firmware: 'demo', build: 'one', tests: ['touch'], results: [], counts: { passed: 0, failed: 0, skipped: 0 },
+            complete: true, startedAt: '', completedAt: '', durationMs: 1, notes: ['private password'] };
+    } });
+    const result = await f.handler('list_firmware_tests', testPort, new AbortController().signal, () => {}) as FirmwareTestResult;
+    assert.deepEqual(result.tests, ['touch']);
+    assert.doesNotMatch(JSON.stringify(result), /private password/);
+});
+
+test('only matching completed runs on distinct builds become hardware regression baselines', async () => {
+    let value = 12, complete = true;
+    const f = fixture({ firmwareWritesEnabled: () => true, firmwareTests: async (_target, request) => ({
+        schemaVersion: 1, status: 'success', port: request.port, baudRate: request.baudRate,
+        firmware: request.firmware, build: request.build, tests: ['touch'],
+        results: [{ name: 'touch', status: 'passed', metrics: { elapsed_us: value, label: 'value' }, durationMs: 1 }],
+        counts: { passed: 1, failed: 0, skipped: 0 }, complete, startedAt: '', completedAt: '', durationMs: 1, notes: [],
+    }) });
+    const run = async (build: string, params = testInput.params) => {
+        const result = await runHardware(f, { ...testInput, build, params }) as { comparison?: ReturnType<FirmwareTestHistory['compare']> };
+        return result.comparison;
+    };
+    assert.equal(await run('a'), undefined);
+    complete = false;
+    value = 111;
+    assert.equal(await run('interrupted'), undefined);
+    complete = true;
+    value = 9;
+    assert.equal(await run('b', { x: 13, y: 34 }), undefined);
+    const comparison = await run('b', { y: 34, x: 12 });
+    assert.equal(comparison?.previousBuild, 'a');
+    assert.deepEqual(comparison?.tests[0].changes, [{ metric: 'elapsed_us', previous: 12, current: 9, delta: -3 }]);
+    assert.deepEqual(await run('b'), comparison);
+    f.dependencies.firmwareHistory.clear();
+    assert.equal(await run('c'), undefined);
+});
+
+test('analysis blocks unsaved documents and rejects changes before returning results', async () => {
+    const f = fixture({ hasUnsavedSketchDocuments: () => true });
+    await assert.rejects(call(f, 'analyze_firmware'), code('UNSAVED_DOCUMENTS'));
+    let revision = 1;
+    const stale = fixture({ revision: () => revision, firmwareAnalyzer: { analyze: async options => {
+        assert.equal(options.limit, 20);
+        assert.deepEqual(options.symbols, []);
+        revision++;
+        options.assertCurrent();
+        throw new Error('A changed build should be rejected');
+    } } });
+    await assert.rejects(call(stale, 'analyze_firmware'), code('STALE_INPUT'));
+});
 
 function profileResult(action: 'create' | 'duplicate', name = 'release'): ProfileMutationResult {
     return { schemaVersion: 1, action, status: 'success', profileName: name, profilePath: '/sketch/sketch.yaml',
@@ -799,6 +900,23 @@ function captured(request: SerialCaptureRequest = serialRequest): SerialCaptureR
         durationMs: 1000, exitCode: null, signal: 'SIGTERM', notes: ['private password'],
     };
 }
+
+test('long event waits report elapsed time without disclosing serial messages and stop reporting on completion', async t => {
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1000 });
+    const updates: string[] = [];
+    const f = fixture({ capture: async (_target, request) => {
+        t.mock.timers.tick(15000);
+        return { ...captured(request), stopReason: 'timeout' };
+    } });
+    const result = await f.handler('capture_serial_output', { ...testPort, until: 'private event', timeoutMs: 180000 },
+        new AbortController().signal, value => updates.push(value.message)) as SerialCaptureResult;
+    assert.equal(result.stopReason, 'timeout');
+    assert.match(updates.at(-1)!, /15 seconds elapsed/);
+    assert.doesNotMatch(updates.join(' '), /private/);
+    const count = updates.length;
+    t.mock.timers.tick(30000);
+    assert.equal(updates.length, count);
+});
 
 function resetCaptured(request: SerialCaptureRequest = serialRequest): ResetSerialCaptureResult {
     return { ...captured(request),

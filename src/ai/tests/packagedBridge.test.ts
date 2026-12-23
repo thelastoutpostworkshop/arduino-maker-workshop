@@ -18,6 +18,8 @@ import { installPlatformForTarget } from '../platformInstallation';
 import type { SerialCaptureResult } from '../serialCapture';
 import type { ResetSerialCaptureResult } from '../resetSerialCapture';
 import { CompileOutputCollector } from '../compileOutput';
+import { FirmwareTestHistory } from '../firmwareTestHistory';
+import { FirmwareAnalyzer } from '../firmwareAnalysis';
 import { CompileLogStore } from '../compileLog';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts } from '../compileArtifacts';
 
@@ -83,7 +85,18 @@ async function fixture() {
     };
     const compileLogs = new CompileLogStore();
     const handler = createAiOperationHandler({
-        compileLogs,
+        compileLogs, firmwareAnalyzer: new FirmwareAnalyzer(), firmwareHistory: new FirmwareTestHistory(),
+        firmwareWritesEnabled: () => true,
+        firmwareTests: async (_target, request, _signal, _progress, assertCurrent) => {
+            assertCurrent();
+            return {
+                schemaVersion: 1, port: request.port, baudRate: request.baudRate, status: 'success',
+                firmware: 'dev', build: request.build ?? 'v1', tests: ['memory', 'benchmark'],
+                results: request.tests.map(({ name }) => ({ name, status: 'passed', metrics: { us: 5 }, durationMs: 7 })),
+                counts: { passed: request.tests.length, skipped: 0, failed: 0 }, complete: true, durationMs: 10,
+                startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), notes: [],
+            };
+        },
         isTrusted: () => true, activeSketchPath: () => sketchPath, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,
@@ -190,7 +203,8 @@ async function fixture() {
                     reject(new AiBridgeError('CANCELED', 'Capture canceled'));
                 }, { once: true }));
             }
-            return { schemaVersion: 1, request, status: 'success', stopReason: 'duration',
+            return { schemaVersion: 1, request, status: 'success', stopReason: request.until ? 'matched' : 'duration',
+                ...(request.until ? { matchedEvent: request.until[0] } : {}),
                 output: 'Sensor: 21\n', stderr: '', receivedBytes: 11, returnedBytes: 11,
                 truncated: false, stderrTruncated: false, startedAt: '2026-01-01T00:00:00.000Z',
                 completedAt: '2026-01-01T00:00:10.000Z', durationMs: 10000, exitCode: null, signal: null,
@@ -424,7 +438,7 @@ test('standalone packaged bridge reaches extension operations and reports compil
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 22);
+        assert.equal(tools.result.tools.length, 26);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });
@@ -689,6 +703,32 @@ test('packaged bridge forwards upload cancellation without retrying or compiling
         f.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
         assert.equal((await upload).error.code, -32800);
         assert.equal(f.uploads.length, 1);
+        assert.equal(f.compiles(), 0);
+    } finally { await f.close(); }
+});
+
+test('packaged bridge routes event capture, verified ELF checks and firmware discovery, tests and suites', async () => {
+    const f = await fixture();
+    try {
+        const port = { sketchPath: f.sketchPath, port: 'COM5', baudRate: 115200 };
+        const events = await f.request(2, 'tools/call', { name: 'capture_serial_output',
+            arguments: { ...port, until: 'Sensor:', timeoutMs: 180000 } });
+        assert.equal(events.result.structuredContent.matchedEvent, 'Sensor:');
+        assert.deepEqual(f.captures[0].request.until, ['Sensor:']);
+        assert.equal(f.captures[0].request.durationMs, 180000);
+        assert.equal(f.captures[0].request.maxOutputBytes, 8192);
+        const list = await f.request(3, 'tools/call', { name: 'list_firmware_tests', arguments: port });
+        assert.deepEqual(list.result.structuredContent.tests, ['memory', 'benchmark']);
+        const expected = { ...port, firmware: 'dev', build: 'v1' };
+        const testRun = await f.request(4, 'tools/call', { name: 'run_firmware_test', arguments: { ...expected, name: 'memory' } });
+        assert.equal(testRun.result.structuredContent.counts.passed, 1);
+        const suite = await f.request(5, 'tools/call', { name: 'run_firmware_test_suite',
+            arguments: { ...expected, tests: [{ name: 'benchmark', params: { iterations: 3 } }, { name: 'memory' }] } });
+        assert.equal(suite.result.structuredContent.counts.passed, 2);
+        const analysis = await f.request(6, 'tools/call', { name: 'analyze_firmware',
+            arguments: { sketchPath: f.sketchPath, symbols: ['testRoutine'] } });
+        assert.equal(analysis.result.isError, true);
+        assert.match(analysis.result.structuredContent.error.message, /ESP32/);
         assert.equal(f.compiles(), 0);
     } finally { await f.close(); }
 });

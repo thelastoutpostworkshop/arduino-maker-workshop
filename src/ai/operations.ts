@@ -1,9 +1,13 @@
 import { StringDecoder } from 'node:string_decoder';
 import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult, CreateBuildProfileRequest, DuplicateBuildProfileRequest, ProfileMutationResult, SelectBuildProfileRequest, ProfileSelectionResult } from './contracts';
-import { collectSensitiveValues, redactForAssistant, redactText } from './redaction';
+import { recentCompleteLines, collectSensitiveValues, redactForAssistant, redactText } from './redaction';
 import { buildDependencyReport } from './dependencies';
 import { buildBoardDetails, buildLibrarySearch, buildExamples } from './discovery';
-import { AI_TOOL_NAMES, validateToolCall } from './toolInputs';
+import { AI_TOOL_NAMES, firmwareTestRequest, isFirmwareTestTool, SERIAL_EVENT_DEFAULT_BYTES, validateSerialCapture, validateToolCall } from './toolInputs';
+import type { FirmwareTestRequest } from './contracts';
+import type { FirmwareTestResult } from './firmwareTests';
+import type { FirmwareAnalyzer } from './firmwareAnalysis';
+import type { FirmwareTestHistory } from './firmwareTestHistory';
 import { describeCompileInputChange, displayCompileInputPath, resolveActiveSketch } from './projectInspection';
 import { compilePreview, type CompileLogStore } from './compileLog';
 import type { BacktraceDecodeResult } from './backtrace';
@@ -15,6 +19,11 @@ import type { ResetSerialCaptureResult } from './resetSerialCapture';
 
 export interface AiOperationDependencies {
     compileLogs: CompileLogStore;
+    firmwareAnalyzer: Pick<FirmwareAnalyzer, 'analyze'>;
+    firmwareHistory: FirmwareTestHistory;
+    firmwareWritesEnabled(): boolean;
+    firmwareTests(target: ProjectInspection, request: FirmwareTestRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<FirmwareTestResult>;
     isTrusted(): boolean;
     activeSketchPath(): string | undefined;
     isReady(): boolean;
@@ -50,6 +59,17 @@ export interface AiOperationDependencies {
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<UploadResult>;
     discover(kind: 'boards' | 'ports' | 'cores' | 'libraries', signal: AbortSignal): Promise<unknown>;
     query(query: AiDiscoveryQuery, signal: AbortSignal): Promise<unknown>;
+}
+
+/** Let clients track long quiet waits without forwarding any device content. */
+async function withSerialProgress<T>(signal: AbortSignal, progress: (value: OperationProgress) => void, operation: () => Promise<T>): Promise<T> {
+    const started = Date.now();
+    const timer = setInterval(() => {
+        if (signal.aborted) { return; }
+        try { progress({ message: 'Serial operation in progress (' + Math.floor((Date.now() - started) / 1000) + ' seconds elapsed).' }); }
+        catch { /* A progress observer cannot affect hardware operations. */ }
+    }, 15000);
+    try { return await operation(); } finally { clearInterval(timer); }
 }
 
 /** Authorization is enforced here, independently of any client's tool annotations. */
@@ -92,7 +112,8 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
         const target = dependencies.inspect(inspectionInput, activePath);
         const sensitiveValues = collectSensitiveValues(target.compileArgs);
         if (name === 'get_project_context') {
-            return redactForAssistant({ ...target, cli: dependencies.cliInfo(), ready: dependencies.isReady() }, sensitiveValues);
+            return redactForAssistant({ ...target, cli: dependencies.cliInfo(), ready: dependencies.isReady(),
+                firmwareTestsEnabled: dependencies.firmwareWritesEnabled() }, sensitiveValues);
         }
         if (!['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(name) && !dependencies.isReady()) {
             throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready. Resolve its setup in Arduino Home and reconnect.');
@@ -204,6 +225,42 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                 return redactForAssistant(result, sensitiveValues);
             } finally { discoveryPending = false; }
         }
+        if (isFirmwareTestTool(name)) {
+            if (compilePending || discoveryPending) {
+                throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
+            }
+            const request = firmwareTestRequest(name, input);
+            let inspectedRevision = dependencies.revision();
+            const toolchain = JSON.stringify(dependencies.cliInfo());
+            const assertCurrent = () => {
+                assertAvailable();
+                if (request.tests.length && !dependencies.firmwareWritesEnabled()) {
+                    throw new AiBridgeError('FIRMWARE_TESTS_DISABLED', 'To send test requests, enable Allow Firmware Tests in Arduino Maker Workshop user settings.');
+                }
+                if (!dependencies.isReady() || dependencies.activeSketchPath() !== activePath || JSON.stringify(dependencies.cliInfo()) !== toolchain) {
+                    throw new AiBridgeError('STALE_INPUT', 'The sketch or Arduino CLI changed during firmware testing.');
+                }
+                if (inspectedRevision !== dependencies.revision()) {
+                    inspectedRevision = dependencies.revision();
+                    const current = dependencies.inspect(inspectionInput, activePath);
+                    if (current.fqbn !== target.fqbn || current.resolvedProfile !== target.resolvedProfile) {
+                        throw new AiBridgeError('STALE_INPUT', 'The board or profile changed during firmware testing.');
+                    }
+                }
+            };
+            discoveryPending = true;
+            try {
+                assertCurrent();
+                const run = await withSerialProgress(signal, progress, () =>
+                    dependencies.firmwareTests(target, request, signal, progress, assertCurrent));
+                if (run.complete) { assertCurrent(); }
+                const redacted = redactForAssistant(run, sensitiveValues) as FirmwareTestResult;
+                redacted.status = run.status;
+                redacted.results.forEach((test, index) => { test.status = run.results[index].status; });
+                const comparison = dependencies.firmwareHistory.compare(target, request, redacted);
+                return comparison ? { ...redacted, comparison: redactForAssistant(comparison, sensitiveValues) } : redacted;
+            } finally { discoveryPending = false; }
+        }
         if (name === 'capture_serial_output' || name === 'reset_and_capture_serial') {
             const resetting = name === 'reset_and_capture_serial';
             if (compilePending || discoveryPending) {
@@ -237,13 +294,13 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                         inspectedRevision = revision;
                     }
                 };
-                const request: SerialCaptureRequest = { port: input.port!, baudRate: input.baudRate!,
-                    durationMs: input.durationMs!, maxOutputBytes: input.maxOutputBytes! };
+                const request = validateSerialCapture(input.port, input.baudRate, input.timeoutMs ?? input.durationMs,
+                    input.maxOutputBytes ?? SERIAL_EVENT_DEFAULT_BYTES, input.until);
                 progress({ message: 'Checking the selected serial port...' });
                 assertCurrent();
-                const result = resetting
-                    ? await dependencies.resetCapture(target, request, signal, progress, assertCurrent)
-                    : await dependencies.capture(target, request, signal, progress, assertCurrent);
+                const result = await withSerialProgress<SerialCaptureResult | ResetSerialCaptureResult>(signal, progress, () => resetting
+                    ? dependencies.resetCapture(target, request, signal, progress, assertCurrent)
+                    : dependencies.capture(target, request, signal, progress, assertCurrent));
                 // Keep observations already received from the device if the context
                 // changes at the completion boundary; they are still useful partial logs.
                 if (result.status === 'success') {
@@ -251,15 +308,20 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                         const issue = error instanceof AiBridgeError ? error : new AiBridgeError('STALE_INPUT', 'The capture context changed. Request fresh context before capturing again.');
                         result.status = issue.code === 'CANCELED' ? 'canceled' : 'failed';
                         result.stopReason = issue.code === 'CANCELED' ? 'canceled' : 'context_changed';
+                        delete result.matchedEvent;
                         result.error = { code: issue.code, message: issue.message };
                         if ('startupOutputMayBeIncomplete' in result) { result.startupOutputMayBeIncomplete = true; }
                         result.notes.push('Captured output is retained from the explicitly requested port; it does not establish which sketch or firmware is running.');
                     }
                 }
                 const redacted = redactForAssistant(result, sensitiveValues) as SerialCaptureResult | ResetSerialCaptureResult;
+                redacted.status = result.status;
+                redacted.stopReason = result.stopReason;
                 const outputBytes = Buffer.from(redacted.output, 'utf8');
                 if (outputBytes.length > request.maxOutputBytes) {
-                    redacted.output = new StringDecoder('utf8').write(outputBytes.subarray(0, request.maxOutputBytes));
+                    redacted.output = request.until
+                        ? recentCompleteLines(outputBytes, request.maxOutputBytes)
+                        : new StringDecoder('utf8').write(outputBytes.subarray(0, request.maxOutputBytes));
                     redacted.truncated = true;
                     if ('startupOutputMayBeIncomplete' in redacted) { redacted.startupOutputMayBeIncomplete = true; }
                 }
@@ -371,12 +433,12 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                 return redactForAssistant(result, sensitiveValues);
             } finally { discoveryPending = false; }
         }
-        if (name === 'decode_esp32_backtrace') {
+        if (name === 'decode_esp32_backtrace' || name === 'analyze_firmware') {
             if (compilePending || discoveryPending) {
                 throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
             }
             if (!target.canCompile) {
-                throw new AiBridgeError('INVALID_TARGET', 'Resolve the sketch board/profile and configuration issues before decoding.');
+                throw new AiBridgeError('INVALID_TARGET', 'Resolve the sketch board/profile and configuration issues before inspecting the firmware.');
             }
             discoveryPending = true;
             try {
@@ -385,19 +447,22 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
                 const assertCurrent = () => {
                     assertAvailable();
                     if (dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
-                        throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch documents and use the matching build before decoding.');
+                        throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch documents and use the matching build before inspecting the firmware.');
                     }
                     const currentPath = dependencies.activeSketchPath();
                     let current: ProjectInspection | undefined;
                     try { current = currentPath ? dependencies.inspect(inspectionInput, currentPath) : undefined; } catch { /* Changed or removed inputs are stale. */ }
                     if (!current || current.fingerprint !== target.fingerprint || dependencies.revision() !== revision ||
                         JSON.stringify(dependencies.cliInfo()) !== toolchain) {
-                        throw new AiBridgeError('STALE_INPUT', 'The sketch or toolchain changed during decoding. Use the matching build and request decoding again.');
+                        throw new AiBridgeError('STALE_INPUT', 'The sketch or toolchain changed during firmware inspection. Request the matching build again.');
                     }
                 };
                 progress({ message: 'Checking the matching ESP32 build...' });
                 assertCurrent();
-                const result = await dependencies.decode(target, input.log!, signal, progress);
+                const result = name === 'analyze_firmware'
+                    ? await dependencies.firmwareAnalyzer.analyze({ target, signal, sensitiveValues, assertCurrent,
+                        limit: input.limit ?? 20, symbols: input.symbols ?? [] })
+                    : await dependencies.decode(target, input.log!, signal, progress);
                 assertCurrent();
                 return redactForAssistant(result, sensitiveValues);
             } finally { discoveryPending = false; }

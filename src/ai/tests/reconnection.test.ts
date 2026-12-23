@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { test, type TestContext } from 'node:test';
 import { createAiIpcServer, type AiIpcServer } from '../ipcServer';
 import type { AiToolName } from '../contracts';
+import { AI_TOOL_NAMES } from '../toolInputs';
 
 function deferred() {
     let resolve!: () => void;
@@ -126,10 +127,7 @@ function assertToolError(frame: any, code: string) {
 test('packaged bridge starts disconnected, reconnects on later calls, and never replays interrupted compilation', { timeout: 25000 }, async t => {
     const f = await fixture(t);
     const listed = await f.request('tools/list');
-    assert.deepEqual(listed.result.tools.map((tool: any) => tool.name).sort(), [
-        'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards', 'list_connected_sketches',
-        'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
-    ]);
+    assert.deepEqual(listed.result.tools.map((tool: any) => tool.name).sort(), ['list_connected_sketches', ...AI_TOOL_NAMES].sort());
     const unavailable = await f.call();
     assertToolError(unavailable, 'SESSION_UNAVAILABLE');
     assert.match(unavailable.result.structuredContent.error.message, /VS Code|connect/i);
@@ -150,7 +148,7 @@ test('packaged bridge starts disconnected, reconnects on later calls, and never 
     assert.deepEqual(replacement.calls, ['get_project_context']);
     await replacement.server.dispose();
     assertToolError(await f.call(), 'SESSION_UNAVAILABLE');
-    assert.equal((await f.request('tools/list')).result.tools.length, 22, 'Session loss does not terminate the MCP process');
+    assert.equal((await f.request('tools/list')).result.tools.length, listed.result.tools.length, 'Session loss does not terminate the MCP process');
 });
 
 test('packaged bridge does not send operations to a different sketch than requested', { timeout: 20000 }, async t => {

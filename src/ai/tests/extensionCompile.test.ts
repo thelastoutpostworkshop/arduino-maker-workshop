@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as vm from 'node:vm';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from '../contracts';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type FirmwareTestRequest, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from '../contracts';
 import { describeCompileInputChange, findUnsavedCompileInput, inspectProject } from '../projectInspection';
 import { runProcess, type ProcessOptions, type ProcessResult } from '../processRunner';
 import * as redaction from '../redaction';
@@ -16,6 +16,7 @@ import * as libraryInstallation from '../libraryInstallation';
 import * as platformDiscovery from '../platformDiscovery';
 import * as platformInstallation from '../platformInstallation';
 import * as serialCapture from '../serialCapture';
+import type * as firmwareTests from '../firmwareTests';
 import * as resetSerialCapture from '../resetSerialCapture';
 import * as serialResetTarget from '../serialResetTarget';
 import * as toolInputs from '../toolInputs';
@@ -48,6 +49,8 @@ interface TestedCli {
     getUploadFieldsForUpload(profile: boolean): Promise<Record<string, string>>;
     captureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<serialCapture.SerialCaptureResult>;
+    firmwareTestsForAssistant(target: ProjectInspection, request: FirmwareTestRequest, signal: AbortSignal,
+        progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<firmwareTests.FirmwareTestResult>;
     resetAndCaptureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<resetSerialCapture.ResetSerialCaptureResult>;
     publishCaptureResultForAssistant(original: serialCapture.SerialCaptureResult, result: serialCapture.SerialCaptureResult | resetSerialCapture.ResetSerialCaptureResult): void;
@@ -123,6 +126,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     let onDiscovery: (() => void) | undefined;
     let onDecode = backtrace.decodeEsp32Backtrace;
     let onCapture: typeof serialCapture.captureSerialOutput = async () => { throw new Error('Unexpected serial capture.'); };
+    let onFirmwareTests: typeof firmwareTests.runFirmwareTests = async () => { throw new Error('Unexpected firmware test session.'); };
     let onResetCapture: typeof resetSerialCapture.resetAndCaptureSerial = async () => { throw new Error('Unexpected reset and capture.'); };
     let onFindSerialMonitor: typeof serialResetTarget.findSerialMonitorExecutable = async () => path.join(temporary, 'serial-monitor');
     let onSourceHash = uploadArtifacts.snapshotUploadSourceHash;
@@ -191,7 +195,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
             window: {
                 createOutputChannel: () => outputChannel,
                 showErrorMessage: () => undefined,
-                withProgress: async (_options: unknown, work: (progress: unknown, token: unknown) => Promise<unknown>) => work({}, {
+                withProgress: async (_options: unknown, work: (progress: unknown, token: unknown) => Promise<unknown>) => work({ report() {} }, {
                     get isCancellationRequested() { return cancellationRequested; },
                     onCancellationRequested: (listener: () => void) => {
                         cancelListeners.add(listener);
@@ -230,6 +234,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/profileIndexes': { ...profileIndexes, findProfilePlatformIndexes: (...args: Parameters<typeof profileIndexes.findProfilePlatformIndexes>) => onProfileIndexes(...args) },
         './ai/toolInputs': toolInputs,
         './ai/serialCapture': { captureSerialOutput: (options: Parameters<typeof serialCapture.captureSerialOutput>[0]) => onCapture(options) },
+        './ai/firmwareTests': { runFirmwareTests: (options: firmwareTests.FirmwareTestOptions) => onFirmwareTests(options) },
         './ai/resetSerialCapture': { resetAndCaptureSerial: (options: Parameters<typeof resetSerialCapture.resetAndCaptureSerial>[0]) => onResetCapture(options) },
         './ai/serialResetTarget': { ...serialResetTarget, findSerialMonitorExecutable: (...args: Parameters<typeof serialResetTarget.findSerialMonitorExecutable>) => onFindSerialMonitor(...args) },
         './ai/processRunner': {
@@ -277,6 +282,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         onDiscovery: (callback: () => void) => { onDiscovery = callback; },
         onDecode: (callback: typeof backtrace.decodeEsp32Backtrace) => { onDecode = callback; },
         onCapture: (callback: typeof serialCapture.captureSerialOutput) => { onCapture = callback; },
+        onFirmwareTests: (callback: typeof firmwareTests.runFirmwareTests) => { onFirmwareTests = callback; },
         onResetCapture: (callback: typeof resetSerialCapture.resetAndCaptureSerial) => { onResetCapture = callback; },
         onFindSerialMonitor: (callback: typeof serialResetTarget.findSerialMonitorExecutable) => { onFindSerialMonitor = callback; },
         onSourceHash: (callback: typeof uploadArtifacts.snapshotUploadSourceHash) => { onSourceHash = callback; },
@@ -298,6 +304,8 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
             cli.stopSerialMonitorForAssistant(target(), request, signal, value => progress.push(value), guard),
         capture: (request: SerialCaptureRequest = serialRequest, signal = new AbortController().signal, guard = () => {}) =>
             cli.captureSerialForAssistant(target(), request, signal, value => progress.push(value), guard),
+        firmware: (request: FirmwareTestRequest = firmwareRequest, signal = new AbortController().signal, guard = () => {}, selected = target()) =>
+            cli.firmwareTestsForAssistant(selected, request, signal, value => progress.push(value), guard),
         resetCapture: (request: SerialCaptureRequest = serialRequest, signal = new AbortController().signal, guard = () => {}) =>
             cli.resetAndCaptureSerialForAssistant(target(), request, signal, value => progress.push(value), guard),
         assistantUpload: (request: UploadRequest = { port: 'COM7' }, signal = new AbortController().signal,
@@ -324,6 +332,12 @@ function serialResult(status: serialCapture.SerialCaptureResult['status'] = 'suc
         exitCode: null, signal: null, notes: [] };
 }
 const serialDiscovery = { detected_ports: [{ port: { address: serialRequest.port, protocol: 'serial' } }] };
+const firmwareRequest: FirmwareTestRequest = { port: 'COM7', baudRate: 115200, timeoutMs: 30000, tests: [] };
+function firmwareResult(): firmwareTests.FirmwareTestResult {
+    return { schemaVersion: 1, port: 'COM7', baudRate: 115200, status: 'success', firmware: 'dev', build: 'a1', tests: ['memory'],
+        results: [], counts: { passed: 0, failed: 0, skipped: 0 }, complete: true, notes: [],
+        startedAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-01T00:00:01.000Z', durationMs: 1000 };
+}
 
 const uploadCompiler = `
     const fs = require('node:fs'), path = require('node:path');
@@ -1116,6 +1130,125 @@ test('existing manual package operations block assistant upload until completion
     assert.equal((await f.assistantUpload()).status, 'success');
 });
 
+test('firmware tests share the serial lock, use the exact port and show only redacted activity', async t => {
+    const f = host(t);
+    const target = f.target();
+    target.compileArgs.push('--build-property', 'build.extra_flags=-DAPI_KEY="known-value"');
+    f.setDiscovery({ stdout: JSON.stringify(serialDiscovery) });
+    f.onStopMonitor(async () => true);
+    let allowed = true;
+    f.onFirmwareTests(async options => {
+        assert.equal(options.executable, process.execPath);
+        assert.deepEqual(options.request, firmwareRequest);
+        assert.deepEqual(options.sensitiveValues, ['known-value']);
+        assert.deepEqual(f.stoppedMonitorPorts, ['COM7']);
+        assert.equal(f.cli.compileOrUploadRunning, true);
+        assert.equal((await f.compile()).status, 'busy');
+        await assert.rejects(f.capture(), { code: 'BUSY' });
+        await assert.rejects(f.startMonitor(), { code: 'BUSY' });
+        await assert.rejects(f.install(), { code: 'BUSY' });
+        await assert.rejects(f.firmware(), { code: 'BUSY' });
+        await assert.rejects(f.cli.runArduinoCommand(() => ['core', 'install', 'arduino:avr'], 'install', { caching: 1, ttl: 0 }), { code: 'BUSY' });
+        await f.cli.upload();
+        options.progress({ message: 'Listening for a handshake.' });
+        options.onLine('RX known-value password=private-value');
+        options.assertCurrent();
+        allowed = false;
+        assert.throws(options.assertCurrent, { code: 'TESTS_DISABLED' });
+        allowed = true;
+        return firmwareResult();
+    });
+    const result = await f.firmware({ ...firmwareRequest, port: 'com7' }, new AbortController().signal, () => {
+        if (!allowed) { throw new AiBridgeError('TESTS_DISABLED', 'Permission changed.'); }
+    }, target);
+    assert.equal(result.status, 'success');
+    assert.match(result.notes.join(' '), /Serial Monitor was stopped/);
+    assert.ok(f.progress.some(item => item.message === 'Listening for a handshake.'));
+    assert.match(f.channel.join(''), /RX <redacted> password=<redacted>/);
+    assert.doesNotMatch(JSON.stringify([f.progress, f.channel]), /known-value|private-value/);
+    assert.deepEqual(f.calls.map(call => call.args), [['board', 'list', '--json']]);
+    assert.deepEqual(f.startedMonitorSettings, []);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+    assert.equal(f.invalidations(), 0);
+    assert.equal(f.saves(), 0);
+    assert.equal(fs.readFileSync(f.configurationPath, 'utf8'), f.configuration);
+});
+
+test('firmware test discovery rejects unsafe requests and ambiguous ports before taking serial ownership', async t => {
+    const f = host(t);
+    await assert.rejects(f.firmware({ ...firmwareRequest, tests: [{ name: 'memory' }] }), { code: 'INVALID_ARGUMENTS' });
+    await assert.rejects(f.firmware(firmwareRequest, AbortSignal.abort()), { code: 'CANCELED' });
+    await assert.rejects(f.firmware(firmwareRequest, new AbortController().signal, () => {
+        throw new AiBridgeError('TESTS_DISABLED', 'Permission denied.');
+    }), { code: 'TESTS_DISABLED' });
+    f.workspace.isTrusted = false;
+    await assert.rejects(f.firmware(), { code: 'WORKSPACE_UNTRUSTED' });
+    f.workspace.isTrusted = true;
+    f.cli.arduinoCLIPath = '';
+    await assert.rejects(f.firmware(), { code: 'CLI_NOT_READY' });
+    f.cli.arduinoCLIPath = process.execPath;
+    assert.equal(f.calls.length, 0);
+    for (const [ports, code] of [
+        [[{ port: { address: 'COM70', protocol: 'serial' } }], 'SERIAL_PORT_NOT_FOUND'],
+        [[{ port: { address: 'COM7', protocol: 'network' } }], 'SERIAL_PORT_NOT_FOUND'],
+        [[...serialDiscovery.detected_ports, { port: { address: 'com7', protocol: 'serial' } }], 'AMBIGUOUS_SERIAL_PORT'],
+    ] as const) {
+        f.setDiscovery({ stdout: JSON.stringify({ detected_ports: ports }) });
+        await assert.rejects(f.firmware(), { code });
+    }
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('firmware test preparation stops on monitor errors, stale permission, cancellation or the 30-second deadline', async t => {
+    const f = host(t);
+    f.setDiscovery({ stdout: JSON.stringify(serialDiscovery) });
+    f.onStopMonitor(async () => { throw new Error('token=monitor-secret'); });
+    await assert.rejects(f.firmware(), (error: AiBridgeError) => error.code === 'SERIAL_MONITOR_BUSY' && !error.message.includes('monitor-secret'));
+    let allowed = true;
+    f.onStopMonitor(async () => { allowed = false; return true; });
+    await assert.rejects(f.firmware(firmwareRequest, new AbortController().signal, () => {
+        if (!allowed) { throw new AiBridgeError('TESTS_DISABLED', 'Permission changed.'); }
+    }), { code: 'TESTS_DISABLED', message: /Serial Monitor was stopped/ });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let opened = false;
+    f.onFirmwareTests(async () => { opened = true; return firmwareResult(); });
+    for (const timeout of [false, true]) {
+        let release!: (stopped: boolean) => void;
+        f.onStopMonitor(() => new Promise(resolve => { release = resolve; }));
+        const controller = new AbortController();
+        const pending = f.firmware(firmwareRequest, controller.signal);
+        await new Promise(resolve => setImmediate(resolve));
+        if (timeout) { t.mock.timers.tick(30000); } else { controller.abort(); }
+        await assert.rejects(pending, { code: timeout ? 'SERIAL_PREPARATION_TIMEOUT' : 'CANCELED' });
+        assert.equal(f.cli.compileOrUploadRunning, false);
+        release(true);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(opened, false);
+    }
+});
+
+test('firmware test UI cancellation keeps exclusive access until the monitor process closes', async t => {
+    const f = host(t);
+    f.setDiscovery({ stdout: JSON.stringify(serialDiscovery) });
+    const request = { ...firmwareRequest, firmware: 'dev', build: 'a1', tests: [{ name: 'memory' }], timeoutMs: 600000 };
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    f.onFirmwareTests(async options => {
+        assert.deepEqual(options.request, request);
+        f.cancelUi();
+        assert.equal(options.signal.aborted, true);
+        await cleanup;
+        return { ...firmwareResult(), status: 'canceled', complete: false };
+    });
+    const pending = f.firmware(request);
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(f.capture(), { code: 'BUSY' });
+    release();
+    assert.equal((await pending).status, 'canceled');
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
 test('assistant capture verifies the physical port, waits for Serial Monitor, and leaves build and Home selections unchanged', async t => {
     const f = host(t);
     await f.compile();
@@ -1268,6 +1401,24 @@ test('capture panels receive redacted bounded previews and only the authoritativ
         assert.ok(!expanded.output || expanded.output.endsWith('\n'));
         assert.ok(!expanded.stderr || expanded.stderr.endsWith('\n'));
         assert.doesNotMatch(expanded.output + expanded.stderr, /\ufffd/);
+    }
+});
+
+test('event capture previews retain the newest complete lines when redaction expands the transcript', async t => {
+    for (const reset of [false, true]) {
+        const f = capturePanelHost(t, reset);
+        const output = 'oldest\n' + 'password=x\n'.repeat(350) + 'ready\n';
+        f.engine(async options => {
+            options.onUpdate?.({ output, stderr: '', receivedBytes: output.length, returnedBytes: output.length,
+                truncated: false, stderrTruncated: false, captureStartedAt: '2026-01-01T00:00:00.000Z' });
+            return f.result();
+        });
+        await f.run({ ...serialRequest, until: ['ready'] });
+        const preview = f.captureView.updates[0].snapshot;
+        assert.equal(preview.truncated, true);
+        assert.match(preview.output, /^(?:password=<redacted>\n)+ready\n$/);
+        assert.equal(preview.returnedBytes, Buffer.byteLength(preview.output));
+        assert.ok(preview.returnedBytes <= serialRequest.maxOutputBytes);
     }
 });
 

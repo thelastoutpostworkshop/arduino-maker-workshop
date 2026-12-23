@@ -203,8 +203,10 @@ test('MCP negotiates supported versions and offers discovery plus explicitly tar
                 bridge.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
                 const listed = await bridge.waitFor(message => message.id === 1);
                 assert.deepEqual(listed.result.tools.map((tool: Record<string, unknown>) => tool.name).sort(), [
-                    'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards',
-                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
+                    'analyze_firmware', 'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile',
+                    'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards',
+                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_firmware_tests', 'list_ports', 'reset_and_capture_serial',
+                    'run_firmware_test', 'run_firmware_test_suite', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
                 ]);
                 for (const tool of listed.result.tools) {
                     assert.deepEqual(tool.inputSchema.required, tool.name === 'list_connected_sketches' ? undefined
@@ -216,21 +218,23 @@ test('MCP negotiates supported versions and offers discovery plus explicitly tar
                         : tool.name === 'install_library' ? ['sketchPath', 'library', 'version']
                         : tool.name === 'install_platform' ? ['sketchPath', 'platform', 'version']
                         : tool.name === 'upload_sketch' ? ['sketchPath', 'port']
-                        : tool.name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate']
+                        : ['start_serial_monitor', 'capture_serial_output', 'reset_and_capture_serial', 'list_firmware_tests'].includes(tool.name) ? ['sketchPath', 'port', 'baudRate']
                         : tool.name === 'stop_serial_monitor' ? ['sketchPath', 'port']
-                        : ['capture_serial_output', 'reset_and_capture_serial'].includes(tool.name) ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']
+                        : tool.name === 'run_firmware_test' ? ['sketchPath', 'port', 'baudRate', 'firmware', 'build', 'name']
+                        : tool.name === 'run_firmware_test_suite' ? ['sketchPath', 'port', 'baudRate', 'firmware', 'build', 'tests']
                         : tool.name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath']);
                     assert.equal(tool.inputSchema.additionalProperties, false);
-                    const initializesCli = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'].includes(tool.name);
+                    const hardwareTest = ['list_firmware_tests', 'run_firmware_test', 'run_firmware_test_suite'].includes(tool.name);
+                    const initializesCli = hardwareTest || ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'].includes(tool.name);
                     assert.equal(tool.annotations.readOnlyHint, !initializesCli && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal(tool.annotations.idempotentHint, !initializesCli && tool.name !== 'duplicate_build_profile');
                     assert.equal(tool.annotations.openWorldHint, initializesCli);
-                    assert.equal(tool.annotations.destructiveHint, ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
+                    assert.equal(tool.annotations.destructiveHint, hardwareTest || ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal('clean' in tool.inputSchema.properties, tool.name === 'compile_sketch');
                 }
             } finally { await bridge.dispose(); }
         }
-        assert.equal(getMcpTools().length, 22);
+        assert.equal(getMcpTools().length, 26);
     } finally { await context.dispose(); }
 });
 
@@ -458,17 +462,133 @@ test('upload retains workspace and trust guards and aborts on client cancel, dis
     }
 });
 
-test('MCP serial capture requires explicit bounded settings without a profile or serial writes', () => {
-    const tool = (getMcpTools() as Record<string, any>[]).find(value => value.name === 'capture_serial_output');
+test('firmware analysis is read-only and accepts bounded rankings and exact symbols for a sketch or profile', () => {
+    const tool = (getMcpTools() as Record<string, any>[]).find(value => value.name === 'analyze_firmware');
     assert.ok(tool);
-    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['baudRate', 'durationMs', 'maxOutputBytes', 'port', 'sketchPath']);
-    assert.deepEqual(tool.inputSchema.required, ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']);
-    assert.equal(tool.inputSchema.properties.port.maxLength, 256);
-    for (const [field, minimum, maximum] of [['baudRate', 300, 2000000], ['durationMs', 1000, 60000], ['maxOutputBytes', 1024, 65536]] as const) {
-        assert.equal(tool.inputSchema.properties[field].type, 'integer');
-        assert.equal(tool.inputSchema.properties[field].minimum, minimum);
-        assert.equal(tool.inputSchema.properties[field].maximum, maximum);
+    assert.deepEqual(tool.annotations, { title: 'Analyze ESP32 Firmware', readOnlyHint: true,
+        destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    const { properties } = tool.inputSchema;
+    assert.deepEqual(Object.keys(properties).sort(), ['limit', 'profile', 'sketchPath', 'symbols']);
+    assert.equal(properties.limit.minimum, 1);
+    assert.equal(properties.limit.maximum, 100);
+    assert.equal(properties.limit.default, 20);
+    assert.equal(properties.symbols.maxItems, 64);
+    assert.equal(properties.symbols.uniqueItems, true);
+    assert.deepEqual(properties.symbols.items, { type: 'string', minLength: 1, maxLength: 512 });
+});
+
+test('firmware discovery takes only serial settings and test writes require a target and bounded named tests', () => {
+    const tools = getMcpTools() as Record<string, any>[];
+    const discovery = tools.find(value => value.name === 'list_firmware_tests');
+    const single = tools.find(value => value.name === 'run_firmware_test');
+    const suite = tools.find(value => value.name === 'run_firmware_test_suite');
+    assert.ok(discovery && single && suite);
+    const serial = ['baudRate', 'port', 'sketchPath', 'timeoutMs'];
+    assert.deepEqual(Object.keys(discovery.inputSchema.properties).sort(), serial);
+    assert.deepEqual(Object.keys(single.inputSchema.properties).sort(), [...serial, 'build', 'firmware', 'name', 'params'].sort());
+    assert.deepEqual(Object.keys(suite.inputSchema.properties).sort(), [...serial, 'build', 'firmware', 'tests'].sort());
+    for (const tool of [discovery, single, suite]) {
+        const { properties } = tool.inputSchema;
+        assert.equal(properties.timeoutMs.minimum, 1000);
+        assert.equal(properties.timeoutMs.maximum, 600000);
+        assert.equal(properties.timeoutMs.default, 30000);
+        assert.equal(properties.baudRate.minimum, 300);
+        assert.equal(properties.baudRate.maximum, 2000000);
+        if (tool !== discovery) {
+            assert.equal(properties.firmware.maxLength, 64);
+            assert.equal(properties.build.maxLength, 64);
+            assert.match(tool.description, /user-enabled firmware test writes/);
+        }
     }
+    assert.match(discovery.description, /Sends no commands/);
+    const { name, params } = single.inputSchema.properties;
+    assert.equal(name.maxLength, 64);
+    assert.equal(params.maxProperties, 16);
+    assert.deepEqual(params.additionalProperties.anyOf, [{ type: 'string', maxLength: 128 }, { type: 'boolean' }, { type: 'number' }]);
+    const { tests } = suite.inputSchema.properties;
+    assert.equal(tests.minItems, 1);
+    assert.equal(tests.maxItems, 16);
+    assert.deepEqual(tests.items, { type: 'object', properties: { name, params }, required: ['name'], additionalProperties: false });
+});
+
+test('MCP and authenticated IPC reject unbounded analysis, raw writes and invalid firmware tests before dispatch', async () => {
+    let calls = 0;
+    const context = await fixture(async () => { calls++; return {}; });
+    const bridge = await harness(context.sessionDirectory);
+    const client = await AiIpcClient.connect(context.server.sessionFile);
+    try {
+        await bridge.initialize();
+        let id = 0;
+        const reject = async (name: AiToolName, input: Record<string, unknown>) => {
+            const args = { sketchPath: context.sketchPath, ...input };
+            bridge.send({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } });
+            assert.equal((await bridge.waitFor(message => message.id === id)).error?.code, -32602, name + ' ' + JSON.stringify(input));
+            await assert.rejects(client.call(name, args, new AbortController().signal, () => {}), { code: 'INVALID_ARGUMENTS' });
+        };
+        for (const input of [
+            { path: 'other.elf' }, { executable: 'nm' }, { profile: '../release' }, { port: 'COM8' },
+            ...[0, 101, 1.5, '20'].map(limit => ({ limit })),
+            ...['foo', [false], [''], [' '], ['foo\nbar'], ['foo', 'foo'], ['x'.repeat(513)],
+                Array.from({ length: 65 }, (_, i) => 'sym' + i),
+                Array.from({ length: 17 }, (_, i) => '\u00e9'.repeat(500) + i)].map(symbols => ({ symbols })),
+        ]) { await reject('analyze_firmware', input); }
+
+        const target = { port: 'COM8', baudRate: 115200 };
+        const identity = { firmware: 'demo', build: 'v1.0' };
+        const one = { name: 'memory' };
+        for (const name of ['list_firmware_tests', 'run_firmware_test', 'run_firmware_test_suite'] as const) {
+            const request = name === 'list_firmware_tests' ? target : { ...target, ...identity,
+                ...(name === 'run_firmware_test' ? one : { tests: [one] }) };
+            for (const invalid of [
+                { port: 'tcp://localhost' }, { baudRate: 0 }, { profile: 'release' }, { data: 'RESET' }, { command: 'TEST' },
+                { timeoutMs: 999 }, { timeoutMs: 600001 }, { timeoutMs: 1000.5 }, { timeoutMs: '1000' },
+            ]) { await reject(name, { ...request, ...invalid }); }
+            if (name === 'list_firmware_tests') {
+                for (const extra of [one, identity, { tests: [one] }]) { await reject(name, { ...target, ...extra }); }
+                continue;
+            }
+            for (const invalid of [{ firmware: undefined }, { build: undefined }, { firmware: 'demo\n' }, { build: 'x'.repeat(65) }]) {
+                await reject(name, { ...request, ...invalid });
+            }
+            for (const invalid of [
+                {}, { name: 'bad test' }, { name: 'TEST\nRESET' }, { ...one, command: 'reset' },
+                ...[[], null, { count: {} }, { count: [1] }, { constructor: true }, { text: 'a\nb' }, { text: 'x'.repeat(129) },
+                    Object.fromEntries(Array.from({ length: 17 }, (_, i) => ['p' + i, i])),
+                    Object.fromEntries(Array.from({ length: 4 }, (_, i) => ['p' + i, '\u00e9'.repeat(128)]))
+                ].map(params => ({ ...one, params })),
+            ]) {
+                await reject(name, { ...target, ...identity, ...(name === 'run_firmware_test' ? invalid : { tests: [one, invalid] }) });
+            }
+        }
+        for (const tests of [undefined, [], one, Array(17).fill(one)]) {
+            await reject('run_firmware_test_suite', { ...target, ...identity, tests });
+        }
+        assert.equal(calls, 0, 'invalid requests must not reach the serial port or ELF reader');
+    } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
+});
+
+test('both capture tools describe fixed limits and bounded literal event waits without serial writes', () => {
+    const tools = getMcpTools() as Record<string, any>[];
+    for (const name of ['capture_serial_output', 'reset_and_capture_serial']) {
+        const tool = tools.find(value => value.name === name);
+        assert.ok(tool);
+        const properties = tool.inputSchema.properties;
+        assert.deepEqual(Object.keys(properties).sort(), ['baudRate', 'durationMs', 'maxOutputBytes', 'port', 'sketchPath', 'timeoutMs', 'until']);
+        assert.deepEqual(tool.inputSchema.required, ['sketchPath', 'port', 'baudRate']);
+        assert.equal(properties.port.maxLength, 256);
+        for (const [field, minimum, maximum] of [['baudRate', 300, 2000000], ['durationMs', 1000, 60000],
+            ['maxOutputBytes', 1024, 65536], ['timeoutMs', 1000, 600000]] as const) {
+            assert.equal(properties[field].type, 'integer');
+            assert.equal(properties[field].minimum, minimum);
+            assert.equal(properties[field].maximum, maximum);
+        }
+        const literal = { type: 'string', minLength: 1, maxLength: 256 };
+        assert.deepEqual(properties.until.anyOf, [literal, { type: 'array', items: literal, minItems: 1, maxItems: 8, uniqueItems: true }]);
+        assert.match(tool.description, /durationMs and maxOutputBytes.*until and timeoutMs/);
+        assert.match(tool.description, /stopReason matched/);
+    }
+    const tool = tools.find(value => value.name === 'capture_serial_output');
+    assert.ok(tool);
     assert.deepEqual(tool.annotations, { title: 'Capture Arduino Serial Output', readOnlyHint: false,
         destructiveHint: true, idempotentHint: false, openWorldHint: true });
     assert.match(tool.description, /Opening a serial port can reset some boards/);
@@ -478,12 +598,6 @@ test('MCP serial capture requires explicit bounded settings without a profile or
 test('MCP reset and capture explicitly describes a single supported reset with bounded startup capture', () => {
     const tool = (getMcpTools() as Record<string, any>[]).find(value => value.name === 'reset_and_capture_serial');
     assert.ok(tool);
-    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['baudRate', 'durationMs', 'maxOutputBytes', 'port', 'sketchPath']);
-    assert.deepEqual(tool.inputSchema.required, ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes']);
-    assert.equal(tool.inputSchema.additionalProperties, false);
-    assert.equal(tool.inputSchema.properties.durationMs.minimum, 1000);
-    assert.equal(tool.inputSchema.properties.durationMs.maximum, 60000);
-    assert.equal(tool.inputSchema.properties.maxOutputBytes.maximum, 65536);
     assert.deepEqual(tool.annotations, { title: 'Restart ESP32 and Capture Startup Output', readOnlyHint: false,
         destructiveHint: true, idempotentHint: false, openWorldHint: true });
     assert.match(tool.description, /VID 303A, PID 1001/);
@@ -558,6 +672,13 @@ test('MCP and authenticated IPC reject unsafe serial addresses, missing bounds a
             ...[undefined, null, '115200', true, 299, 2000001, 115200.5, 0, -1].map(baudRate => ({ baudRate })),
             ...[undefined, null, '10000', true, 999, 60001, 1000.5, 0, -1].map(durationMs => ({ durationMs })),
             ...[undefined, null, '8192', true, 1023, 65537, 1024.5, 0, -1].map(maxOutputBytes => ({ maxOutputBytes })),
+            { until: 'ready' }, { timeoutMs: 1000 }, { until: 'ready', timeoutMs: 1000 },
+            ...[undefined, null, false, '', ' ', 'line\nbreak', 'a\x85b', 'x'.repeat(257), [], ['ready', 'ready'],
+                ['ready', 5], Array.from({ length: 9 }, (_, i) => String(i)), { regex: '.*' }].map(until => ({
+                durationMs: undefined, timeoutMs: 10000, until
+            })),
+            ...[undefined, '30000', 999, 600001, 1500.5].map(timeoutMs => ({ durationMs: undefined, until: 'ready', timeoutMs })),
+            { durationMs: undefined, until: 'ready', timeoutMs: 1000, maxOutputBytes: 65537 },
             ...[{ profile: 'release' }, { clean: true }, { data: 'reset' }, { command: 'monitor' },
                 { executable: 'shell' }, { args: ['--raw'] }, { reset: true }, { resetMethod: 'esp32-rts' }, { dtr: false }, { rts: false }],
         ];

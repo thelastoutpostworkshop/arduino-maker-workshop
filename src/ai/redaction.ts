@@ -1,3 +1,10 @@
+/** Drop an incomplete leading line when a second redaction pass expands a rolling transcript. */
+export function recentCompleteLines(bytes: Buffer, limit: number): string {
+    if (bytes.length <= limit) { return bytes.toString('utf8'); }
+    const boundary = bytes.indexOf(10, bytes.length - limit - 1);
+    return boundary === -1 ? '' : bytes.subarray(boundary + 1).toString('utf8');
+}
+
 // Best-effort credential redaction. Raw configuration and notes are never exported.
 const credentialKey = /password|passwd|token|secret|api[_-]?key|auth/i;
 

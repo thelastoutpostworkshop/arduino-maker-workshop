@@ -6,7 +6,8 @@ import { AiBridgeError, type OperationProgress, type SerialCaptureRequest } from
 import { redactText } from './redaction';
 import { validateSerialCapture } from './toolInputs';
 import type { SerialCaptureResult, SerialCaptureSnapshot, SerialCaptureStopReason } from './serialCapture';
-import { serialCaptureUpdates, serialSnapshotText } from './serialCaptureUpdates';
+import { serialCaptureUpdates } from './serialCaptureUpdates';
+import { SerialCaptureBuffer } from './serialCaptureBuffer';
 
 export interface ResetSerialCaptureResult extends SerialCaptureResult {
     reset: { method: 'esp32-rts'; status: 'not_attempted' | 'signal_sent' | 'uncertain'; startedAt: string | null; completedAt: string | null };
@@ -43,31 +44,6 @@ interface PendingCommand {
     event: string;
     resolve: (message: Record<string, unknown>) => void;
     reject: (error: Error) => void;
-}
-
-class Prefix {
-    private readonly buffer: Buffer;
-    private length = 0;
-    private completeLength = 0;
-    received = 0;
-    omitted = false;
-    constructor(readonly limit: number) { this.buffer = Buffer.alloc(limit); }
-    append(bytes: Buffer): void {
-        this.received = Math.min(Number.MAX_SAFE_INTEGER, this.received + bytes.length);
-        const count = Math.min(bytes.length, this.limit - this.length);
-        bytes.copy(this.buffer, this.length, 0, count);
-        const newline = bytes.subarray(0, count).lastIndexOf(10);
-        if (newline >= 0) { this.completeLength = this.length + newline + 1; }
-        this.length += count;
-    }
-    discardIncomplete(): void {
-        if (this.length && this.buffer[this.length - 1] !== 10) {
-            this.length = this.completeLength;
-            this.omitted = true;
-        }
-    }
-    text(): string { return new StringDecoder('utf8').write(this.buffer.subarray(0, this.length)); }
-    completeText(): string { return new StringDecoder('utf8').write(this.buffer.subarray(0, this.completeLength)); }
 }
 
 /** The monitor writes concatenated, pretty-printed JSON objects, not JSON lines. */
@@ -115,18 +91,13 @@ function issue(error: unknown, code = 'SERIAL_MONITOR_FAILED'): { code: string; 
     return { code: error instanceof AiBridgeError ? error.code : code, message: error instanceof Error ? error.message : String(error) };
 }
 
-function boundedText(text: string, limit: number, secrets: readonly string[]): { text: string; shortened: boolean } {
-    const bytes = Buffer.from(redactText(text, secrets));
-    return { text: new StringDecoder('utf8').write(bytes.subarray(0, limit)), shortened: bytes.length > limit };
-}
-
 /** Opens the reader before one reset pulse. Only helper commands are written; the serial data socket is read-only. */
 export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, dependencies: Dependencies = {}): Promise<ResetSerialCaptureResult> {
-    const request = validateSerialCapture(options.request.port, options.request.baudRate, options.request.durationMs, options.request.maxOutputBytes);
+    const request = validateSerialCapture(options.request.port, options.request.baudRate, options.request.durationMs, options.request.maxOutputBytes, options.request.until);
     const started = Date.now();
     const secrets = options.sensitiveValues ?? [];
-    const output = new Prefix(request.maxOutputBytes);
-    const stderr = new Prefix(STDERR_LIMIT);
+    const output = new SerialCaptureBuffer(request.maxOutputBytes, secrets, request.until);
+    const stderr = new SerialCaptureBuffer(STDERR_LIMIT, secrets);
     const reset: ResetSerialCaptureResult['reset'] = { method: 'esp32-rts', status: 'not_attempted', startedAt: null, completedAt: null };
     const connection: ResetSerialCaptureResult['connection'] = { readyAt: null, initialPort: request.port, finalPort: request.port, reconnectCount: 0 };
     const controller = new AbortController();
@@ -136,8 +107,8 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
     let outputLimited = false;
     let stderrLimited = false;
     const updates = serialCaptureUpdates(options.onUpdate, () => {
-        const text = serialSnapshotText(output.completeText(), request.maxOutputBytes, secrets);
-        const diagnostic = serialSnapshotText(stderr.completeText(), STDERR_LIMIT, secrets);
+        const text = output.snapshot();
+        const diagnostic = stderr.snapshot();
         return { output: text.text, stderr: diagnostic.text, receivedBytes: output.received,
             returnedBytes: Buffer.byteLength(text.text), truncated: outputLimited || output.omitted || text.truncated,
             stderrTruncated: stderrLimited || stderr.omitted || diagnostic.truncated,
@@ -175,7 +146,10 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
         if (reason !== 'canceled' && reason !== 'user_stop' && reset.status === 'uncertain') {
             error ??= { code: 'RESET_UNCERTAIN', message: 'Capture ended before the complete reset control sequence could be confirmed. Reset may have occurred; it was not repeated.' };
         }
-        if (reason !== 'canceled' && reason !== 'user_stop' && reset.startedAt && disconnected) {
+        // The replacement socket can deliver bytes before the monitor confirms OPEN.
+        // The capture deadline still applies while that acknowledgment is pending.
+        const expiredDuringReconnect = (reason === 'duration' || reason === 'timeout') && reconnectTask !== undefined;
+        if (reason !== 'canceled' && reason !== 'user_stop' && reset.startedAt && (disconnected || expiredDuringReconnect)) {
             error ??= { code: 'SERIAL_RECONNECT_TIMEOUT', message: 'Capture ended while the serial connection was unavailable. Startup output is incomplete.' };
         }
         controller.abort();
@@ -259,7 +233,7 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
 
     const openPort = async (port: string, signal = controller.signal, timeout = dependencies.commandTimeoutMs ?? 3000) => {
         check();
-        validateSerialCapture(port, request.baudRate, request.durationMs, request.maxOutputBytes);
+        validateSerialCapture(port, request.baudRate, request.durationMs, request.maxOutputBytes, request.until);
         disconnected = false;
         const accepted = new Promise<net.Socket>((resolve, reject) => { accepting = { resolve, reject }; });
         const address = server?.address();
@@ -315,6 +289,7 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
                     mightBeAsserted = false;
                     connection.reconnectCount++;
                     options.progress?.({ message: 'Serial capture resumed; startup output may be incomplete.' });
+                    if (output.matchedEvent) { finish('matched'); }
                     return;
                 }
                 await delay(100, reconnectController.signal);
@@ -351,9 +326,12 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
             client.setNoDelay(true);
             client.on('data', (chunk: Buffer) => {
                 if (stopReason || !reset.startedAt || client !== socket) { return; }
-                output.append(chunk);
+                const reason = output.append(chunk);
                 updates.schedule();
-                if (output.received >= request.maxOutputBytes) { outputLimited = true; finish('output_limit'); }
+                if (reason === 'output_limit') { outputLimited = true; finish('output_limit'); }
+                // Data can beat the reset release or OPEN acknowledgement. Keep the
+                // first match, but let those control commands finish before cleanup.
+                if (reason === 'matched' && !resetting && !reconnectTask) { finish('matched'); }
             });
             client.on('error', () => { if (client === socket) { disconnectedPort(); } });
             client.on('close', () => { if (client === socket) { disconnectedPort(); } });
@@ -411,7 +389,7 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
         updates.schedule();
         reset.status = 'uncertain';
         captureEnd = Date.now() + request.durationMs;
-        captureTimer = setTimeout(() => finish('duration'), request.durationMs);
+        captureTimer = setTimeout(() => finish(request.until ? 'timeout' : 'duration'), request.durationMs);
         resetting = true;
         const beforeDisconnects = disconnects;
         try {
@@ -432,6 +410,7 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
             } else { throw failure; }
         } finally { resetting = false; }
         if (disconnected) { startReconnect(); }
+        else if (output.matchedEvent) { finish('matched'); }
         await stopped;
     } catch (failure) {
         if (!stopReason) { finish('process_exit', issue(failure, reset.startedAt ? 'RESET_FAILED' : 'SERIAL_MONITOR_FAILED')); }
@@ -506,16 +485,19 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
     output.discardIncomplete();
     stderr.discardIncomplete();
     updates.flush();
-    if (stopReason === 'user_stop' && options.signal.aborted) { stopReason = 'canceled'; }
-    const text = boundedText(output.text(), request.maxOutputBytes, secrets);
-    const diagnostic = boundedText(stderr.text(), STDERR_LIMIT, secrets);
-    const truncated = outputLimited || output.omitted || text.shortened;
+    if (options.signal.aborted && (stopReason === 'user_stop' || stopReason === 'matched' || stopReason === 'timeout')) {
+        stopReason = 'canceled';
+    }
+    const text = output.snapshot(true);
+    const diagnostic = stderr.snapshot(true);
+    const truncated = outputLimited || output.omitted || text.truncated;
     const notes = [
         'Capture duration starts before the reset pulse and includes reconnection; elapsed time also includes setup and cleanup.',
         'A signal_sent reset means the serial control commands were acknowledged, not that firmware boot or runtime behavior was verified.',
         'No serial data commands were sent. Opening or closing a serial port can itself affect some boards.',
         'A matching serial address and USB metadata do not prove physical board identity or identify the running firmware.'
     ];
+    output.addEventNotes(notes);
     if (gap) { notes.push('The serial connection was interrupted; startup messages may be missing. Reset was not repeated.'); }
     if (output.omitted || stderr.omitted) { notes.push('An unfinished line was omitted to avoid returning a partial credential.'); }
     if (!output.received) { notes.push('No serial text was captured. Silence does not establish successful firmware startup.'); }
@@ -523,7 +505,8 @@ export async function resetAndCaptureSerial(options: ResetSerialCaptureOptions, 
     return {
         schemaVersion: 1, request, status: stopReason === 'canceled' ? 'canceled' : error ? 'failed' : 'success',
         stopReason: stopReason!, output: text.text, stderr: diagnostic.text, receivedBytes: output.received,
-        returnedBytes: Buffer.byteLength(text.text), truncated, stderrTruncated: stderrLimited || stderr.omitted || diagnostic.shortened,
+        ...(stopReason === 'matched' ? { matchedEvent: output.matchedEvent } : {}),
+        returnedBytes: Buffer.byteLength(text.text), truncated, stderrTruncated: stderrLimited || stderr.omitted || diagnostic.truncated,
         startedAt: new Date(started).toISOString(), completedAt: new Date().toISOString(), durationMs: Date.now() - started,
         exitCode, signal: exitSignal, ...(error ? { error: { code: error.code, message: redactText(error.message, secrets) } } : {}), notes,
         reset, connection, startupOutputMayBeIncomplete: stopReason === 'canceled' || stopReason === 'user_stop' || gap || truncated || Boolean(error) || reset.status !== 'signal_sent'

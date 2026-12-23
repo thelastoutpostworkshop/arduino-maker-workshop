@@ -150,6 +150,58 @@ async function waitFor(predicate: () => boolean): Promise<void> {
     }
 }
 
+const eventRequest = { port: 'COM8', baudRate: 115200, durationMs: 180000, maxOutputBytes: 1024, until: ['boot ready'] };
+
+test('a matching line during reset waits for the release acknowledgments and never reasserts RTS', async t => {
+    const f = fixture(t, { outputDuringReset: true, output: 'old\n'.repeat(500) + 'boot ready\nlater\n' });
+    const result = await f.run({ request: eventRequest });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'matched');
+    assert.equal(result.matchedEvent, 'boot ready');
+    assert.equal(result.reset.status, 'signal_sent');
+    assert.equal(result.connection.reconnectCount, 0);
+    assert.equal(result.truncated, true);
+    assert.match(result.output, /^(old\n)+boot ready\n$/);
+    assert.equal(f.commands().filter(command => command === 'CONFIGURE rts on').length, 1);
+    assert.deepEqual(f.commands().slice(-4), ['CONFIGURE rts off', 'CONFIGURE dtr off', 'CLOSE', 'QUIT']);
+});
+
+test('reset event waits ignore pre-reset output and finish normally on timeout', async t => {
+    const f = fixture(t, { delayInitialOpenReply: true, silent: true });
+    const result = await f.run({ request: { ...eventRequest, durationMs: 1000, until: ['old buffered text'] } });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'timeout');
+    assert.ok(!('matchedEvent' in result));
+    assert.equal(result.output, '');
+    assert.equal(result.reset.status, 'signal_sent');
+});
+
+test('reset event waits resume on reconnect and omit the partial credential before the gap', async t => {
+    const f = fixture(t, { disconnect: 'after_reset' });
+    const result = await f.run({ request: { ...eventRequest, until: ['reconnected startup'] } });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'matched');
+    assert.equal(result.matchedEvent, 'reconnected startup');
+    assert.equal(result.connection.reconnectCount, 1);
+    assert.equal(result.startupOutputMayBeIncomplete, true);
+    assert.match(result.output, /before disconnect\nreconnected startup\n$/);
+    assert.doesNotMatch(result.output, /incomplete-secret|private-capture-secret/);
+    assert.equal(f.commands().filter(command => command === 'CONFIGURE rts on').length, 1);
+});
+
+test('an event wait expiring before reconnect acknowledgment fails even when data already matched', async t => {
+    const f = fixture(t, { disconnect: 'after_reset', lateOpenReply: true });
+    // OPEN replies 800 ms after reconnect. The capture ends sooner even with a
+    // longer reconnect allowance, while the socket has already delivered data.
+    const result = await f.run({ request: { ...eventRequest, durationMs: 1000, until: ['reconnected startup'] } },
+        { resetPulseMs: 400, reconnectTimeoutMs: 5000 });
+    assert.equal(result.status, 'failed');
+    assert.equal(result.error?.code, 'SERIAL_RECONNECT_TIMEOUT');
+    assert.equal(result.connection.reconnectCount, 0);
+    assert.match(result.output, /reconnected startup/);
+    assert.ok(!('matchedEvent' in result));
+});
+
 test('user stop before reset capture and during setup never asserts reset', async t => {
     const before = fixture(t);
     const stopped = new AbortController();

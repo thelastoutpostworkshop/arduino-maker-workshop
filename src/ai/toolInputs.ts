@@ -1,10 +1,15 @@
 import * as path from 'node:path';
+import type { FirmwareTestCase, FirmwareTestRequest } from './contracts';
 import { AiBridgeError, COMPILE_LOG_FILTERS, MAX_COMPILE_LOG_BYTES, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type SelectBuildProfileRequest } from './contracts';
 
 export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'get_project_context', 'list_dependencies', 'list_boards', 'list_ports',
     'get_board_details', 'search_libraries', 'list_examples', 'compile_sketch', 'get_compile_log',
     'decode_esp32_backtrace',
+    'analyze_firmware',
+    'list_firmware_tests',
+    'run_firmware_test',
+    'run_firmware_test_suite',
     'install_library',
     'search_platforms',
     'install_platform',
@@ -52,6 +57,10 @@ export const SERIAL_CAPTURE_MIN_BAUD_RATE = 300;
 export const SERIAL_CAPTURE_MAX_BAUD_RATE = 2000000;
 export const SERIAL_CAPTURE_MIN_DURATION_MS = 1000;
 export const SERIAL_CAPTURE_MAX_DURATION_MS = 60000;
+export const SERIAL_EVENT_MAX_TIMEOUT_MS = 600000;
+export const SERIAL_EVENT_DEFAULT_BYTES = 8192;
+export const FIRMWARE_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$(?![\\s\\S])';
+export const FIRMWARE_TEST_DEFAULT_TIMEOUT_MS = 30000;
 export const SERIAL_CAPTURE_MIN_OUTPUT_BYTES = 1024;
 export const SERIAL_CAPTURE_MAX_OUTPUT_BYTES = 65536;
 
@@ -79,16 +88,66 @@ export function validateUploadRequest(port: unknown): UploadRequest {
 }
 
 /** Restrict capture to an explicit local serial address and bounded numeric settings. */
-export function validateSerialCapture(port: unknown, baudRate: unknown, durationMs: unknown, maxOutputBytes: unknown): SerialCaptureRequest {
+export function validateSerialCapture(port: unknown, baudRate: unknown, durationMs: unknown, maxOutputBytes: unknown, until?: unknown): SerialCaptureRequest {
+    const events = typeof until === 'string' ? [until] : until;
+    if (events !== undefined && (!Array.isArray(events) || !events.length || events.length > 8 ||
+        !events.every(event => validText(event) && !/[\x80-\x9f]/.test(event)) || new Set(events).size !== events.length)) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Specify one to eight distinct literal serial messages, each up to 256 characters.');
+    }
+    const maxDuration = events ? SERIAL_EVENT_MAX_TIMEOUT_MS : SERIAL_CAPTURE_MAX_DURATION_MS;
     const boundedInteger = (value: unknown, min: number, max: number): value is number =>
         typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
     if (typeof port !== 'string' || port.length > 256 || !new RegExp(SERIAL_CAPTURE_PORT_PATTERN).test(port) ||
         !boundedInteger(baudRate, SERIAL_CAPTURE_MIN_BAUD_RATE, SERIAL_CAPTURE_MAX_BAUD_RATE) ||
-        !boundedInteger(durationMs, SERIAL_CAPTURE_MIN_DURATION_MS, SERIAL_CAPTURE_MAX_DURATION_MS) ||
+        !boundedInteger(durationMs, SERIAL_CAPTURE_MIN_DURATION_MS, maxDuration) ||
         !boundedInteger(maxOutputBytes, SERIAL_CAPTURE_MIN_OUTPUT_BYTES, SERIAL_CAPTURE_MAX_OUTPUT_BYTES)) {
-        throw new AiBridgeError('INVALID_ARGUMENTS', 'Serial capture requires a local serial port, an integer baud rate from 300 to 2000000, a duration from 1000 to 60000 ms, and an output limit from 1024 to 65536 bytes.');
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Serial capture requires a local port, 300 to 2000000 baud, 1000 to ' + maxDuration + ' ms and an output limit of 1024 to 65536 bytes.');
     }
-    return { port, baudRate, durationMs, maxOutputBytes };
+    return { port, baudRate, durationMs, maxOutputBytes, ...(events ? { until: [...events] } : {}) };
+}
+
+function firmwareId(value: unknown): value is string {
+    return typeof value === 'string' && new RegExp(FIRMWARE_ID_PATTERN).test(value);
+}
+
+function validTestCase(value: unknown): value is FirmwareTestCase {
+    if (!record(value) || !firmwareId(value.name) || Object.keys(value).some(key => key !== 'name' && key !== 'params')) { return false; }
+    if (value.params === undefined) { return true; }
+    if (!record(value.params) || Object.keys(value.params).length > 16) { return false; }
+    return Object.entries(value.params).every(([key, item]) =>
+        firmwareId(key) && !['constructor', 'prototype'].includes(key) &&
+        (typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item)) ||
+            (typeof item === 'string' && item.length <= 128 && !/[\x00-\x1f\x7f-\x9f]/.test(item)))) &&
+        Buffer.byteLength(JSON.stringify(value.params)) <= 1024;
+}
+
+/** An empty list is passive discovery. Writes require both expected identity fields. */
+export function validateFirmwareTestRequest(request: FirmwareTestRequest): FirmwareTestRequest {
+    const { port, baudRate } = validateSerialMonitorStart(request.port, request.baudRate);
+    const { timeoutMs, firmware, build, tests } = request;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > SERIAL_EVENT_MAX_TIMEOUT_MS ||
+        !Array.isArray(tests) || tests.length > 16 || !tests.every(validTestCase) ||
+        (tests.length ? !firmwareId(firmware) || !firmwareId(build) : firmware !== undefined || build !== undefined)) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Use the announced firmware and build IDs, up to 16 named tests with bounded scalar parameters, and a timeout from 1000 to 600000 ms.');
+    }
+    return { port, baudRate, timeoutMs, ...(tests.length ? { firmware, build } : {}),
+        tests: tests.map(test => ({ name: test.name, ...(test.params ? { params: { ...test.params } } : {}) })) };
+}
+
+export function isFirmwareTestTool(name: string): boolean {
+    return name === 'list_firmware_tests' || name === 'run_firmware_test' || name === 'run_firmware_test_suite';
+}
+
+export function firmwareTestRequest(name: string, input: AiToolInput): FirmwareTestRequest {
+    const tests = name === 'list_firmware_tests' ? [] : name === 'run_firmware_test'
+        ? [{ name: input.name!, params: input.params }] : input.tests;
+    if (!Array.isArray(tests) || (name !== 'list_firmware_tests' && !tests.length)) {
+        throw new AiBridgeError('INVALID_ARGUMENTS', 'Select one or more advertised firmware tests.');
+    }
+    return validateFirmwareTestRequest({
+        port: input.port!, baudRate: input.baudRate!, firmware: input.firmware, build: input.build, tests,
+        timeoutMs: input.timeoutMs === undefined ? FIRMWARE_TEST_DEFAULT_TIMEOUT_MS : input.timeoutMs,
+    });
 }
 
 export const MAX_BACKTRACE_LOG_BYTES = 8192;
@@ -155,7 +214,10 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
         throw new AiBridgeError('INVALID_ARGUMENTS', 'An absolute sketchPath is required.');
     }
     const serialCapture = name === 'capture_serial_output' || name === 'reset_and_capture_serial';
-    const allowed = serialCapture ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes'] :
+    const allowed = serialCapture ? ['sketchPath', 'port', 'baudRate', 'durationMs', 'maxOutputBytes', 'until', 'timeoutMs'] :
+        isFirmwareTestTool(name) ? ['sketchPath', 'port', 'baudRate', 'timeoutMs',
+            ...(name === 'list_firmware_tests' ? [] : ['firmware', 'build', ...(name === 'run_firmware_test' ? ['name', 'params'] : ['tests'])])] :
+        name === 'analyze_firmware' ? ['sketchPath', 'profile', 'limit', 'symbols'] :
         name === 'get_compile_log' ? ['sketchPath', 'operationId', 'filter', 'file', 'limit', 'offset'] :
         name === 'create_build_profile' ? ['sketchPath', 'name', 'profile'] :
         name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile'] :
@@ -172,6 +234,9 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
         (input.profile !== undefined && (typeof input.profile !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(input.profile))) ||
         (input.clean !== undefined && typeof input.clean !== 'boolean') ||
         (name === 'get_compile_log' && !validCompileLogQuery(input)) ||
+        (name === 'analyze_firmware' && input.symbols !== undefined && (!Array.isArray(input.symbols) || input.symbols.length > 64 ||
+            !input.symbols.every(item => validText(item, 512)) || new Set(input.symbols).size !== input.symbols.length ||
+            Buffer.byteLength(JSON.stringify(input.symbols)) > 16384)) ||
         ((name === 'search_libraries' || name === 'search_platforms') && !validText(input.query)) ||
         (name === 'decode_esp32_backtrace' && !validBacktraceLog(input.log)) ||
         (input.library !== undefined && !validText(input.library)) ||
@@ -181,7 +246,16 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     }
     const installation = name === 'install_library' ? validateLibraryInstall(input.library, input.version) :
         name === 'install_platform' ? validatePlatformInstall(input.platform, input.version) : {};
-    const capture = serialCapture ? validateSerialCapture(input.port, input.baudRate, input.durationMs, input.maxOutputBytes) : {};
+    // Keep the wire shape stable: both transports and the operation handler validate it.
+    if (serialCapture) {
+        const eventMode = input.until !== undefined;
+        if (eventMode ? input.durationMs !== undefined : input.timeoutMs !== undefined) {
+            throw new AiBridgeError('INVALID_ARGUMENTS', 'Use either durationMs for fixed capture or until and timeoutMs for event capture.');
+        }
+        validateSerialCapture(input.port, input.baudRate, eventMode ? input.timeoutMs : input.durationMs,
+            eventMode && input.maxOutputBytes === undefined ? SERIAL_EVENT_DEFAULT_BYTES : input.maxOutputBytes, input.until);
+    }
+    if (isFirmwareTestTool(name)) { firmwareTestRequest(name, input as unknown as AiToolInput); }
     const upload = name === 'upload_sketch' ? validateUploadRequest(input.port) : {};
     const monitor = name === 'start_serial_monitor' ? validateSerialMonitorStart(input.port, input.baudRate) :
         name === 'stop_serial_monitor' ? validateSerialMonitorStop(input.port) : {};
@@ -194,6 +268,6 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
     return {
         name: name as AiToolName,
         input: { ...input, ...(typeof input.query === 'string' ? { query: input.query.trim() } : {}),
-            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...capture, ...upload, ...monitor, ...profileMutation } as unknown as AiToolInput,
+            ...(typeof input.library === 'string' ? { library: input.library.trim() } : {}), ...installation, ...upload, ...monitor, ...profileMutation } as unknown as AiToolInput,
     };
 }

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { AiBridgeError, type ProjectInspection } from './contracts';
+import type { CompileArtifactReport } from './compileArtifacts';
 import {
     extractBacktraceAddresses, extractChipFromString, findAddr2LineBinary, isEsp32ProfileToolDirectory,
     MAX_BACKTRACE_LOG_BYTES, resolveEsp32Arch, runAddr2Line,
@@ -11,6 +12,7 @@ import type { BacktraceDecodeFrame } from '../shared/messages';
 
 const MAX_METADATA_BYTES = 64 * 1024;
 const MAX_ELF_BYTES = 128 * 1024 * 1024;
+const MAX_MAP_BYTES = 64 * 1024 * 1024;
 const MAX_PATH_BYTES = 4096;
 const MARKER_NAME = 'compile_result.json';
 
@@ -19,6 +21,11 @@ interface FileStamp {
     sizeBytes: number;
     mtimeNs: string;
     ctimeNs: string;
+}
+
+interface HashedArtifact extends FileStamp {
+    name: string;
+    sha256: string;
 }
 
 interface BuildScope {
@@ -34,11 +41,8 @@ export interface BacktraceBuildRecord extends BuildScope {
     fqbn: string;
     profile?: string;
     chipId?: string;
-    elf: FileStamp & {
-        name: string;
-        architecture: BacktraceArchitecture;
-        sha256: string;
-    };
+    elf: HashedArtifact & { architecture: BacktraceArchitecture };
+    map?: HashedArtifact;
 }
 
 export interface BacktraceDecodeResult {
@@ -57,7 +61,7 @@ export interface BacktraceDecodeResult {
 }
 
 function canceled(signal?: AbortSignal): void {
-    if (signal?.aborted) { throw new AiBridgeError('CANCELED', 'Backtrace decoding was canceled.'); }
+    if (signal?.aborted) { throw new AiBridgeError('CANCELED', 'ESP32 build inspection was canceled.'); }
 }
 
 function within(root: string, candidate: string): boolean {
@@ -152,7 +156,7 @@ async function readMetadata(filePath: string): Promise<{ data: Buffer; stamp: Fi
 
 function requireEsp32(target: ProjectInspection): void {
     if (target.fqbn?.split(':')[1] !== 'esp32') {
-        throw new AiBridgeError('UNSUPPORTED_TARGET', 'Backtrace decoding supports ESP32 targets only. Select the ESP32 sketch and profile that produced the crash.');
+        throw new AiBridgeError('UNSUPPORTED_TARGET', 'Select the ESP32 sketch and profile that produced the firmware.');
     }
 }
 
@@ -171,7 +175,7 @@ async function selectElf(target: ProjectInspection): Promise<string> {
     }
     if (candidates.length !== 1) {
         throw new AiBridgeError(candidates.length ? 'AMBIGUOUS_ELF' : 'ELF_NOT_FOUND', candidates.length
-            ? 'The selected output contains multiple matching ELFs. Clean compile this sketch and profile before decoding.'
+            ? 'The selected output contains multiple matching ELFs. Clean compile this sketch and profile first.'
             : 'No matching sketch ELF exists in the selected build output. Compile this sketch and profile through the assistant first.');
     }
     return candidates[0];
@@ -191,32 +195,38 @@ function elfArchitecture(header: Buffer): BacktraceArchitecture {
     throw new AiBridgeError('UNSUPPORTED_ARCHITECTURE', 'The ELF does not use a supported ESP32 Xtensa or RISC-V architecture.');
 }
 
-/** Hash the entire ELF with bounded memory and bytes; identity and timestamps alone are insufficient. */
-async function inspectElf(filePath: string, signal?: AbortSignal): Promise<BacktraceBuildRecord['elf']> {
+/** Only analysis needs to retain the bytes. Compile and backtrace checks stream the digest. */
+async function inspectArtifact(filePath: string, kind: 'elf' | 'map', signal?: AbortSignal, retain = false) {
     canceled(signal);
     const before = await ordinaryFile(filePath);
-    if (before.size < 52n || before.size > BigInt(MAX_ELF_BYTES)) {
+    if (before.nlink !== 1n) { throw new Error('Build artifact has additional links.'); }
+    if (kind === 'map' && (before.size < 1n || before.size > BigInt(MAX_MAP_BYTES))) {
+        throw new Error('Link map exceeds its size limit.');
+    }
+    if (kind === 'elf' && (before.size < 52n || before.size > BigInt(MAX_ELF_BYTES))) {
         throw new AiBridgeError('INVALID_ELF', 'The matching ELF must be between 52 bytes and 128 MiB.');
     }
     const handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
         const opened = await handle.stat({ bigint: true });
-        if (!opened.isFile() || !sameStamp(stamp(before), stamp(opened))) { throw new Error('ELF changed while opening.'); }
+        if (!opened.isFile() || !sameStamp(stamp(before), stamp(opened))) { throw new Error('Artifact changed while opening.'); }
         const buffer = Buffer.alloc(64 * 1024);
+        const data = retain ? Buffer.alloc(Number(opened.size)) : undefined;
         const hash = createHash('sha256');
         let offset = 0;
         let architecture: BacktraceArchitecture | undefined;
         while (offset < Number(opened.size)) {
             canceled(signal);
             const read = await handle.read(buffer, 0, Math.min(buffer.length, Number(opened.size) - offset), offset);
-            if (!read.bytesRead) { throw new Error('ELF ended unexpectedly.'); }
-            if (offset === 0) { architecture = elfArchitecture(buffer.subarray(0, read.bytesRead)); }
+            if (!read.bytesRead) { throw new Error('Artifact ended unexpectedly.'); }
+            if (kind === 'elf' && offset === 0) { architecture = elfArchitecture(buffer.subarray(0, read.bytesRead)); }
+            if (data) { buffer.copy(data, offset, 0, read.bytesRead); }
             hash.update(buffer.subarray(0, read.bytesRead));
             offset += read.bytesRead;
         }
         if (!sameStamp(stamp(before), stamp(await handle.stat({ bigint: true })))
-            || !sameStamp(stamp(before), stamp(await ordinaryFile(filePath)))) { throw new Error('ELF changed while reading.'); }
-        return { ...stamp(before), name: path.basename(filePath), architecture: architecture!, sha256: hash.digest('hex') };
+            || !sameStamp(stamp(before), stamp(await ordinaryFile(filePath)))) { throw new Error('Artifact changed while reading.'); }
+        return { file: { ...stamp(before), name: path.basename(filePath), sha256: hash.digest('hex') }, architecture, data };
     } finally { await handle.close(); }
 }
 
@@ -238,15 +248,28 @@ async function inspectChip(target: ProjectInspection, architecture: BacktraceArc
 }
 
 /** Capture only after a successful assistant build. Unsupported or missing debug output must not fail compilation. */
-export async function createBacktraceBuildRecord(target: ProjectInspection): Promise<BacktraceBuildRecord | undefined> {
+export async function createBacktraceBuildRecord(target: ProjectInspection, artifacts?: CompileArtifactReport): Promise<BacktraceBuildRecord | undefined> {
     try {
         requireEsp32(target);
         const scope = await inspectScope(target);
-        const elf = await inspectElf(await selectElf(target));
+        const elfPath = await selectElf(target);
+        const { file, architecture } = await inspectArtifact(elfPath, 'elf');
+        const elf = { ...file, architecture: architecture! };
         const chipId = await inspectChip(target, elf.architecture);
+        // A previous build may have left a map beside the new ELF. Bind only a
+        // sketch-named map that the pre/post compilation scan found to be fresh.
+        const mapPath = elfPath.slice(0, -4) + '.map';
+        let map: HashedArtifact | undefined;
+        const freshMap = artifacts?.files.find(item => item.kind === 'map' && samePath(item.path, mapPath));
+        if (freshMap) {
+            try {
+                const { file } = await inspectArtifact(mapPath, 'map');
+                if (file.sizeBytes === freshMap.sizeBytes) { map = file; }
+            } catch { /* Missing, linked or oversized maps do not prevent ELF analysis or decoding. */ }
+        }
         if (!sameScope(scope, await inspectScope(target))) { return undefined; }
         return { schemaVersion: 1, ...scope, buildFingerprint: target.buildFingerprint, fqbn: target.fqbn!,
-            ...(target.resolvedProfile ? { profile: target.resolvedProfile } : {}), ...(chipId ? { chipId } : {}), elf };
+            ...(target.resolvedProfile ? { profile: target.resolvedProfile } : {}), ...(chipId ? { chipId } : {}), elf, ...(map ? { map } : {}) };
     } catch { return undefined; }
 }
 
@@ -265,7 +288,7 @@ function isBuildRecord(value: unknown): value is BacktraceBuildRecord {
         && Number.isSafeInteger(elf.sizeBytes) && Number(elf.sizeBytes) >= 52 && Number(elf.sizeBytes) <= MAX_ELF_BYTES;
 }
 
-async function verifyBuild(target: ProjectInspection, signal: AbortSignal): Promise<{ record: BacktraceBuildRecord; markerHash: string; elfPath: string }> {
+async function verifyBuild(target: ProjectInspection, signal: AbortSignal, retain = false) {
     canceled(signal);
     const scope = await inspectScope(target);
     let raw: Buffer;
@@ -285,16 +308,44 @@ async function verifyBuild(target: ProjectInspection, signal: AbortSignal): Prom
         throw new AiBridgeError('STALE_BUILD', 'The saved build does not match the current sketch and profile. Compile the selected target through the assistant again.');
     }
     const elfPath = await selectElf(target);
-    let elf: BacktraceBuildRecord['elf'];
-    try { elf = await inspectElf(elfPath, signal); } catch (error) {
+    let artifact: Awaited<ReturnType<typeof inspectArtifact>>;
+    try { artifact = await inspectArtifact(elfPath, 'elf', signal, retain); } catch (error) {
         if (error instanceof AiBridgeError) { throw error; }
         throw new AiBridgeError('STALE_BUILD', 'The matching ELF changed or became unreadable during inspection. Compile the selected target again.');
     }
-    if (record.elf.name !== elf.name || record.elf.architecture !== elf.architecture || record.elf.sha256 !== elf.sha256
+    const elf = artifact.file;
+    if (record.elf.name !== elf.name || record.elf.architecture !== artifact.architecture || record.elf.sha256 !== elf.sha256
         || !sameStamp(record.elf, elf) || !sameScope(scope, await inspectScope(target))) {
         throw new AiBridgeError('STALE_BUILD', 'The matching ELF or build directory changed after compilation. Compile the selected target through the assistant again.');
     }
-    return { record, elfPath, markerHash: createHash('sha256').update(raw).digest('hex') };
+    return { record, elfPath, markerHash: createHash('sha256').update(raw).digest('hex'), data: artifact.data };
+}
+
+/** Scope both reads to the selected build. Never follow filenames from the marker or map. */
+export async function readFirmwareBuild(target: ProjectInspection, signal: AbortSignal) {
+    requireEsp32(target);
+    const before = await verifyBuild(target, signal, true);
+    const mapPath = before.elfPath.slice(0, -4) + '.map';
+    const checkedMap = async (retain: boolean) => {
+        const expected = before.record.map;
+        if (!expected || expected.name !== path.basename(mapPath)) { return; }
+        try {
+            const map = await inspectArtifact(mapPath, 'map', signal, retain);
+            if (map.file.sha256 === expected.sha256 && sameStamp(expected, map.file)) { return map; }
+        } catch { canceled(signal); }
+    };
+    const map = await checkedMap(true);
+    canceled(signal);
+    return {
+        record: before.record, elf: before.data!, map: map?.data,
+        async assertUnchanged() {
+            const after = await verifyBuild(target, signal);
+            if (after.markerHash !== before.markerHash || (map && !await checkedMap(false))) {
+                throw new AiBridgeError('STALE_BUILD', 'The firmware build changed during analysis. Compile the selected target again.');
+            }
+            canceled(signal);
+        },
+    };
 }
 
 async function inspectTool(dataDir: string, toolPath: string): Promise<FileStamp> {

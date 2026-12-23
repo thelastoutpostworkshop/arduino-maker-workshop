@@ -21,6 +21,19 @@ test.describe('AI integration setup', () => {
     await expect(page.getByTestId('ai-status')).toContainText('Disabled');
   });
 
+  test('shows the independent firmware permission and opens user settings without enabling writes', async ({ page }) => {
+    const state = page.getByTestId('ai-firmware-status');
+    await expect(state).toContainText('disabled');
+    await page.getByTestId('ai-firmware-settings').click();
+    await expect(page.getByTestId('ai-busy')).toBeHidden();
+    await expect(state).toContainText('disabled');
+    await publishBridgeState(page, {
+      enabled: true, status: 'ready', nativeMcpAvailable: true, firmwareTestsEnabled: true,
+      message: 'The local bridge is ready.',
+    });
+    await expect(state).toContainText('allowed');
+  });
+
   test('requires the local bridge for client setup and offers Copilot fallback', async ({ page }) => {
     const setupButtons = ['ai-setup-codex', 'ai-setup-claude', 'ai-setup-copilot'];
     for (const id of setupButtons) {

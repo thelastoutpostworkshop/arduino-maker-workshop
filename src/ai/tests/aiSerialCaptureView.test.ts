@@ -153,6 +153,22 @@ test('live capture renders exact plain text and separate diagnostics with bounde
     h.view.dispose();
 });
 
+test('event waits display rolling limits and distinguish a match from a timeout', () => {
+    const h = host();
+    const page = h.connect();
+    const options = { sketchName: 'Current sketch', request: { ...request, durationMs: 180000, until: ['online'] }, reset: false, onStop: () => {} };
+    const id = h.view.begin(options);
+    assert.match(page.page.get('limits').textContent, /Event timeout 180 s .*rolling transcript 16384 bytes/);
+    h.view.complete(id, result('online\n', { stopReason: 'matched', matchedEvent: 'online' }));
+    assert.match(page.page.get('status').textContent, /requested serial event/);
+    assert.match(page.page.get('capture-metadata').textContent, /Serial event matched/);
+    const next = h.view.begin(options);
+    h.view.complete(next, result('', { stopReason: 'timeout' }));
+    assert.match(page.page.get('status').textContent, /No requested event matched/);
+    assert.match(page.page.get('capture-metadata').textContent, /Event timed out/);
+    h.view.dispose();
+});
+
 test('closing and reopening retains latest capture and never requests stop', () => {
     const h = host();
     let stops = 0;

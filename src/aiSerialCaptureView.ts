@@ -36,6 +36,7 @@ export class AiSerialCaptureView implements vscode.WebviewViewProvider, vscode.D
             sessionId, sketchName: bounded(options.sketchName, 512), port: bounded(options.request.port, 512),
             baudRate: options.request.baudRate, durationLimitMs: options.request.durationMs,
             outputLimitBytes: Math.min(OUTPUT_LIMIT, Math.max(1, options.request.maxOutputBytes)), reset: options.reset,
+            waitingForEvent: Boolean(options.request.until),
             phase: 'preparing', startedAt: new Date().toISOString(), message: 'Preparing capture...',
             output: '', stderr: '', receivedBytes: 0, returnedBytes: 0, truncated: false, stderrTruncated: false,
             startupOutputMayBeIncomplete: false, reconnectCount: 0, notes: [], canStop: true, completed: false, actionMessage: '',
@@ -89,10 +90,12 @@ export class AiSerialCaptureView implements vscode.WebviewViewProvider, vscode.D
         state.phase = result.status === 'success' && result.stopReason === 'user_stop' ? 'stopped' : result.status;
         state.stopReason = result.stopReason;
         state.elapsedMs = count(result.durationMs);
+        const messages: Partial<Record<SerialCaptureResult['stopReason'], string>> = {
+            matched: 'Captured the requested serial event.', timeout: 'No requested event matched before the timeout.',
+            output_limit: 'Capture finished at the output limit.', user_stop: 'Capture stopped by you.',
+        };
         state.message = result.error?.message ?? (result.status === 'canceled' ? 'Capture canceled.'
-            : result.status === 'failed' ? 'Capture ended with an error.'
-                : result.stopReason === 'output_limit' ? 'Capture finished at the output limit.'
-                    : result.stopReason === 'user_stop' ? 'Capture stopped by you.' : 'Capture finished.');
+            : result.status === 'failed' ? 'Capture ended with an error.' : messages[result.stopReason] ?? 'Capture finished.');
         state.message = bounded(state.message, 2048);
         state.notes = result.notes.slice(0, 16).map(note => bounded(note, 2048));
         if ('startupOutputMayBeIncomplete' in result) {
@@ -232,7 +235,9 @@ function render(state) {
   el('target').textContent = state.sketchName + ' / ' + state.port + ' / ' + state.baudRate + ' baud';
   el('status').textContent = state.message; el('status').className = state.phase === 'failed' ? 'error' : '';
   el('stop').disabled = !state.canStop; el('copy').disabled = el('save').disabled = !state.completed;
-  el('limits').textContent = 'Capture limits: ' + (state.durationLimitMs / 1000) + ' s / ' + state.outputLimitBytes + ' bytes';
+  el('limits').textContent = state.waitingForEvent
+    ? 'Event timeout ' + (state.durationLimitMs / 1000) + ' s / rolling transcript ' + state.outputLimitBytes + ' bytes'
+    : 'Capture limits: ' + (state.durationLimitMs / 1000) + ' s / ' + state.outputLimitBytes + ' bytes';
   el('bytes').textContent = 'Received ' + state.receivedBytes + ' bytes / transcript ' + state.returnedBytes + ' bytes';
   el('output').textContent = state.output;
   el('empty').hidden = !!state.output;
@@ -243,7 +248,7 @@ function render(state) {
   if (state.stderrTruncated) notices.push('Some capture diagnostics were omitted.');
   el('notice').textContent = notices.join(' '); el('notice').hidden = !notices.length;
   el('diagnostics').textContent = state.stderr;
-  const reasons = { duration:'Capture duration reached.', output_limit:'Output limit reached.', user_stop:'Stopped by you.', canceled:'Capture canceled.', process_exit:'Serial connection ended.', context_changed:'Sketch or configuration changed.' };
+  const reasons = { matched:'Serial event matched.', timeout:'Event timed out.', duration:'Capture duration reached.', output_limit:'Output limit reached.', user_stop:'Stopped by you.', canceled:'Capture canceled.', process_exit:'Serial connection ended.', context_changed:'Sketch or configuration changed.' };
   const resets = { not_attempted:'Reset was not attempted.', signal_sent:'Reset signal sent. This does not verify firmware startup.', uncertain:'Reset may have occurred; its outcome is uncertain.' };
   const metadata = [];
   if (state.stopReason) metadata.push(reasons[state.stopReason] || 'Capture ended.');

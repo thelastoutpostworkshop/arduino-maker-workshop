@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import { AiBridgeError, type SerialCaptureRequest } from '../contracts';
 import { captureSerialOutput, type SerialCaptureOptions, type SerialCaptureSnapshot } from '../serialCapture';
+import { SerialCaptureBuffer } from '../serialCaptureBuffer';
 import { serialSnapshotText } from '../serialCaptureUpdates';
 
 const request: SerialCaptureRequest = { port: 'COM7', baudRate: 115200, durationMs: 1000, maxOutputBytes: 1024 };
@@ -90,6 +91,68 @@ function fixture(script: string, overrides: Partial<SerialCaptureOptions> = {}) 
         executable: process.execPath, request, signal: new AbortController().signal, assertCurrent: () => {}, ...overrides
     }, { spawn: (_executable, _args, options) => spawn(process.execPath, ['-e', script], options) });
 }
+
+test('event capture keeps a rolling redacted transcript and stops at the first literal on a complete line', async () => {
+    const snapshots: SerialCaptureSnapshot[] = [];
+    const result = await fixture(
+        'process.stdout.write("old\\n".repeat(1000) + "password=private\\nknown super-");' +
+        'setTimeout(() => {process.stdout.write("secret\\n[atc] caf");process.stdout.write(Buffer.from([0xc3]));}, 100);' +
+        'setTimeout(() => {process.stdout.write(Buffer.from([0xa9]));process.stdout.write(" online\\r\\nafter\\n");}, 250);' +
+        'setTimeout(()=>{}, 4000);', {
+            request: { ...request, durationMs: 600000, until: ['online', '[atc] caf\u00e9', 'after'] },
+            sensitiveValues: ['super-secret'], onUpdate: snapshot => snapshots.push(snapshot)
+        });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'matched');
+    assert.equal(result.matchedEvent, '[atc] caf\u00e9');
+    assert.equal(result.truncated, true);
+    assert.ok(result.receivedBytes > request.maxOutputBytes);
+    assert.ok(result.returnedBytes <= request.maxOutputBytes);
+    assert.equal(result.returnedBytes, Buffer.byteLength(result.output));
+    assert.match(result.output, /^(old\n)+password=<redacted>\nknown <redacted>\n\[atc\] caf\u00e9 online\r\n$/);
+    assert.equal(snapshots.at(-1)?.output, result.output);
+    for (const snapshot of snapshots) {
+        assert.ok(snapshot.returnedBytes <= request.maxOutputBytes);
+        assert.doesNotMatch(snapshot.output, /private|super-|after|\ufffd/);
+        assert.ok(!snapshot.output || snapshot.output.endsWith('\n'));
+    }
+});
+
+test('event timeout ignores stderr, redacted values, case variants, regex syntax and unfinished lines', async () => {
+    const result = await fixture('process.stderr.write("ready\\n"); process.stdout.write("Ready\\ntoken=ready\\nknown value\\nready"); setInterval(()=>{},1000);', {
+        request: { ...request, until: ['ready', 'R.*y', 'known value'] }, sensitiveValues: ['known value']
+    });
+    assert.equal(result.status, 'success');
+    assert.equal(result.stopReason, 'timeout');
+    assert.ok(!('matchedEvent' in result));
+    assert.equal(result.output, 'Ready\ntoken=<redacted>\n<redacted>\n');
+    assert.equal(result.stderr, 'ready\n');
+    assert.equal(result.truncated, true);
+    assert.ok(result.durationMs >= request.durationMs);
+});
+
+test('event scanner skips oversized lines, drops interrupted fragments and preserves whole lines at exact UTF-8 boundaries', () => {
+    const buffer = new SerialCaptureBuffer(8, [], ['ready']);
+    assert.equal(buffer.append(Buffer.from('ready' + 'x'.repeat(65536))), undefined);
+    assert.equal(buffer.append(Buffer.from('ready\nrea')), undefined);
+    buffer.discardIncomplete();
+    assert.equal(buffer.append(Buffer.from('dy\n\u00e9\n1234\n')), undefined);
+    assert.deepEqual(buffer.snapshot(), { text: '\u00e9\n1234\n', truncated: true });
+    assert.equal(buffer.append(Buffer.from('ready\nignored\n')), 'matched');
+    assert.deepEqual(buffer.snapshot(true), { text: 'ready\n', truncated: true });
+    const notes: string[] = [];
+    buffer.addEventNotes(notes);
+    assert.match(notes.join(' '), /64 KiB/);
+});
+
+test('event scanner protects multiline secrets and suppresses matching above the redaction budget', () => {
+    const buffer = new SerialCaptureBuffer(1024, ['first\nsecond'], ['first', 'second']);
+    assert.equal(buffer.append(Buffer.from('first\nsecond\n')), undefined);
+    assert.equal(buffer.snapshot().text, '<redacted>\n<redacted>\n');
+    const suppressed = new SerialCaptureBuffer(1024, ['x'.repeat(4097)], ['ready']);
+    assert.equal(suppressed.append(Buffer.from('ready\n')), undefined);
+    assert.deepEqual(suppressed.snapshot(), { text: '', truncated: true });
+});
 
 test('serial capture uses fixed literal argv, an empty cwd, and an unwritten open stdin pipe', { timeout: 10000 }, async () => {
     let captureCwd = '';

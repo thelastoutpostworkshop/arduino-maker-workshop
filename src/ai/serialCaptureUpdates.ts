@@ -1,10 +1,10 @@
 import { StringDecoder } from 'node:string_decoder';
-import { redactText } from './redaction';
+import { exceedsRedactionBudget, redactText } from './redaction';
 import type { SerialCaptureSnapshot } from './serialCapture';
 
 /** Only complete, redacted lines may leave the capture while it is running. */
 export function serialSnapshotText(text: string, limit: number, secrets: readonly string[]): { text: string; truncated: boolean } {
-    if (secrets.length > 32 || secrets.reduce((total, value) => total + value.length, 0) > 4096) {
+    if (exceedsRedactionBudget(secrets)) {
         return { text: '', truncated: true };
     }
     // A known secret can itself span lines. Hold an unfinished literal rather than

@@ -493,6 +493,7 @@ export interface BuildProfileUpdate {
 }
 
 export interface AiIntegrationState {
+  firmwareTestsEnabled?: boolean;
   enabled: boolean;
   status: 'disabled' | 'waiting' | 'connecting' | 'ready' | 'error';
   message: string;
@@ -521,6 +522,7 @@ export interface AiSerialCaptureViewState {
   baudRate: number;
   durationLimitMs: number;
   outputLimitBytes: number;
+  waitingForEvent?: boolean;
   reset: boolean;
   phase: 'preparing' | 'capturing' | 'stopping' | 'finishing' | 'success' | 'stopped' | 'failed' | 'canceled';
   startedAt: string;
@@ -535,7 +537,7 @@ export interface AiSerialCaptureViewState {
   stderrTruncated: boolean;
   startupOutputMayBeIncomplete: boolean;
   reconnectCount: number;
-  stopReason?: 'duration' | 'output_limit' | 'user_stop' | 'canceled' | 'process_exit' | 'context_changed';
+  stopReason?: 'duration' | 'output_limit' | 'user_stop' | 'canceled' | 'process_exit' | 'context_changed' | 'matched' | 'timeout';
   resetOutcome?: 'not_attempted' | 'signal_sent' | 'uncertain';
   notes: string[];
   canStop: boolean;
@@ -557,6 +559,7 @@ export interface AiSerialCaptureViewMessage {
 export const ARDUINO_MESSAGES = {
   // AI integration requests and state updates
   AI_GET_STATE: 'aiGetState',
+  AI_OPEN_FIRMWARE_TEST_SETTINGS: 'aiOpenFirmwareTestSettings',
   AI_SET_ENABLED: 'aiSetEnabled',
   AI_SETUP_CLIENT: 'aiSetupClient',
   AI_SHOW_SETUP: 'aiShowSetup',

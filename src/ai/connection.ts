@@ -20,7 +20,12 @@ export interface AiConnectionController extends vscode.Disposable {
     getState(): AiIntegrationState;
 }
 
-/** Remembered opt-in controls ephemeral, trusted-window sessions; credentials never persist. */
+/** Project files cannot grant permission to send serial test requests. */
+export function firmwareWritesEnabled(): boolean {
+    return vscode.workspace.getConfiguration('arduinoMakerWorkshop').inspect<boolean>('ai.allowFirmwareTests')?.globalValue === true;
+}
+
+/** Remembered opt-in controls ephemeral, trusted-window sessions. Credentials never persist. */
 export function registerAiConnection(context: vscode.ExtensionContext, options: AiConnectionOptions): AiConnectionController {
     let session: Awaited<ReturnType<typeof createAiIpcServer>> | undefined;
     let sessionSketch: string | undefined;
@@ -47,7 +52,7 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
     const subscriptions: vscode.Disposable[] = [changes];
     const readyMessage = 'The VS Code bridge is ready for this sketch. AI operations run without extension approval prompts.';
     let state: AiIntegrationState = { enabled: false, status: 'disabled', message: 'AI integration is disabled.', nativeMcpAvailable };
-    const getState = (): AiIntegrationState => ({ ...state, ...(state.clientSetup ? { clientSetup: { ...state.clientSetup } } : {}) });
+    const getState = (): AiIntegrationState => ({ ...state, firmwareTestsEnabled: firmwareWritesEnabled(), ...(state.clientSetup ? { clientSetup: { ...state.clientSetup } } : {}) });
     const publish = ({ enabled, status, message }: Pick<AiIntegrationState, 'enabled' | 'status' | 'message'>) => {
         if (disposed) { return; }
         if (!enabled && state.enabled) {
@@ -277,7 +282,9 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
             '', 'Once the assistant reports the connected sketch, ask it to compile. Compilation starts without an extension approval prompt.',
             '', '## Next time you open a sketch',
             '', 'Leave AI Integration enabled. A trusted local sketch window reconnects automatically after Arduino CLI is ready, including after a reload or restart. Your saved client settings remain valid; the next tool call finds the new session. An interrupted compile must be requested again.',
-            '', 'Disable AI Integration on the AI Integration page to disconnect enabled windows and stop automatic reconnection for this VS Code user profile on this computer. Closing a window still destroys its temporary session and credentials. Firmware upload requires an explicit discovered local serial port and a successful current AI compilation matching the sketch/profile. It replaces firmware and may reset the board; interrupted uploads are never automatically retried. Serial capture is available with explicit port, baud rate, duration, and output limits. Reset and capture supports selected ESP32 boards on their native USB Serial/JTAG interface; it resets once after opening capture and reports possible startup gaps. Start and stop Serial Monitor tools control the visible VS Code monitor directly without computer use; persistent monitoring does not return a transcript to the assistant. After successful reset and capture, the assistant can start that monitor when requested. Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling. Creating and duplicating preserve the current Home/default selections and never overwrite another profile. When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles. Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and serial-write tools are unavailable.',
+            '', 'Disable AI Integration on the AI Integration page to disconnect enabled windows and stop automatic reconnection for this VS Code user profile on this computer. Closing a window still destroys its temporary session and credentials. Firmware upload requires an explicit discovered local serial port and a successful current AI compilation matching the sketch/profile. It replaces firmware and may reset the board; interrupted uploads are never automatically retried. Analyze a current ESP32 build for memory use, linked symbols and size changes. Serial capture requires an explicit port and baud rate. Choose a fixed duration and output limit or wait up to ten minutes for a literal message. Reset and capture supports selected ESP32 boards on their native USB Serial/JTAG interface; it resets once after opening capture and reports possible startup gaps. Start and stop Serial Monitor tools control the visible VS Code monitor directly without computer use; persistent monitoring does not return a transcript to the assistant. After successful reset and capture, the assistant can start that monitor when requested. Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling. Creating and duplicating preserve the current Home/default selections and never overwrite another profile. When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles. Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and arbitrary serial writes are unavailable.',
+            '', '## Firmware tests',
+            '', 'Discovery listens for a compatible developer build. Opening the port can reset a board. Sending named tests requires the separate user setting arduinoMakerWorkshop.ai.allowFirmwareTests, disabled by default. Use AI integration > Open firmware test settings. Tests can affect physical hardware. Verify the advertised firmware, build and tests before requesting a run.',
             '', '## Using another sketch or computer',
             '', 'For another sketch, open its trusted local VS Code window and keep the same saved server entry. Multiple different sketches may be connected at once. Run setup again if you move to another computer or VS Code storage profile, or move or reinstall VS Code at a different location. Do not distribute this document as a configuration for other users.',
             '', 'If several sketches are listed, choose the intended sketch instead of guessing. If a sketch has sessionCount greater than one, close its extra window before requesting project operations. The native VS Code provider uses the same global tools and is advertised in this window only while its session is ready.',
@@ -395,6 +402,7 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
         return getState();
     });
     subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
+        if (event.affectsConfiguration('arduinoMakerWorkshop.ai.allowFirmwareTests')) { publish(state); }
         if (event.affectsConfiguration('arduinoMakerWorkshop.ai.enabled')) {
             if (!pendingPreference) { disabledLocally = false; }
             void refresh();

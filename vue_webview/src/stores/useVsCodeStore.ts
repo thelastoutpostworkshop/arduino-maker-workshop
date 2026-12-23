@@ -99,6 +99,7 @@ export const useVsCodeStore = defineStore('vsCode', {
                 await sleep(1000);  // Simulate delay
                 switch (message.command) {
                     case ARDUINO_MESSAGES.AI_GET_STATE:
+                    case ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS:
                     case ARDUINO_MESSAGES.AI_SET_ENABLED:
                     case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
                     case ARDUINO_MESSAGES.AI_SHOW_SETUP:
@@ -126,7 +127,7 @@ export const useVsCodeStore = defineStore('vsCode', {
                             command: message.command, errorMessage,
                             payload: {
                                 enabled, status: enabled ? 'ready' : 'disabled', message: description,
-                                nativeMcpAvailable: true, busy: false, clientSetup,
+                                nativeMcpAvailable: true, busy: false, firmwareTestsEnabled: false, clientSetup,
                             } satisfies AiIntegrationState
                         });
                         break;
@@ -290,6 +291,7 @@ export const useVsCodeStore = defineStore('vsCode', {
         },
         sendMessage(message: WebviewToExtensionMessage) {
             switch (message.command) {
+                case ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS:
                 case ARDUINO_MESSAGES.AI_SET_ENABLED:
                 case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
                 case ARDUINO_MESSAGES.AI_SHOW_SETUP:
@@ -373,6 +375,7 @@ export const useVsCodeStore = defineStore('vsCode', {
                     if (this.aiIntegration?.status !== 'ready') { this.aiTestPromptCopied = false; }
                     if (message.errorMessage) { this.aiIntegrationError = message.errorMessage; }
                     break;
+                case ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS:
                 case ARDUINO_MESSAGES.AI_SET_ENABLED:
                 case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
                 case ARDUINO_MESSAGES.AI_SHOW_SETUP:

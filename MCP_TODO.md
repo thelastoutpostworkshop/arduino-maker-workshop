@@ -1,5 +1,74 @@
 # MCP verification
 
+## Event-based serial capture
+
+### Automated checks
+
+- [x] Validate both capture modes over MCP and IPC. Cover ordinary and ESP32
+  reset capture with simulated monitors, split input, redaction, output
+  rollover, multiple events, timeout, cancellation and reconnect races.
+- [x] Check the capture panel's event limits, final status and bounded output.
+
+### Manual checks with an AI client and hardware
+
+- [ ] Try [waiting for messages](AI_PROMPTS.md#wait-for-a-startup-or-end-of-run-message)
+  on a real board. Match an event after three minutes of output and confirm
+  earlier lines roll out of the buffer. Check a missing message and user stop.
+- [ ] On a supported ESP32 native USB port, confirm one reset, the matched
+  startup line, any gaps, and the final panel transcript.
+
+## ESP32 firmware analysis
+
+### Automated checks
+
+- [x] Exercise raw symbols, assembly labels, missing symbols, rankings, path
+  indicators, linker maps, unavailable details and size comparisons on
+  synthetic Xtensa and RISC-V builds.
+- [x] Reject stale or mismatched builds and unsafe artifact paths. Verify
+  cancellation, bounded output and history isolation.
+
+### Local Arduino CLI checks
+
+- [x] Compile a temporary ESP32 Xtensa sketch with Wire and inspect the real
+  ELF and linker map. Check two linked symbols, an absent symbol, a 1024-byte
+  static array, path indicators, library attribution and memory estimates.
+
+### Manual checks with an AI client
+
+- [ ] Try [analyzing a build](AI_PROMPTS.md#find-what-is-using-space-in-my-esp32-build)
+  with real release and developer profiles. Compare the exact assembly and
+  benchmark symbols against the matching toolchain's symbol table.
+- [ ] Analyze before and after a change to the same profile. Verify memory
+  deltas and ensure inspecting a different profile starts a separate baseline.
+
+## Developer firmware tests
+
+### Automated checks
+
+- [x] Exercise discovery, single tests and suites across the packaged bridge,
+  including permissions, exact port selection, mutual exclusion, redaction,
+  malformed input, changed firmware, cancellation and no command replay.
+- [x] Check complete and interrupted runs, numeric comparisons, matching
+  parameters and changed builds with simulated devices.
+- [x] Check user-only permission handling and the AI integration settings
+  control with the extension harness and Playwright.
+
+### Local Arduino CLI checks
+
+- [x] Compile [the example](examples/FirmwareTests/FirmwareTests.ino) for
+  esp32:esp32:esp32 using ArduinoJson 7 without uploading.
+
+### Manual checks with an AI client and hardware
+
+- [ ] On a development board approved for testing, try the
+  [firmware prompts](AI_PROMPTS.md#run-tests-on-my-development-board).
+  Confirm passive discovery with writes off and rejection of a test request.
+- [ ] Enable requests in user settings, run the example's memory check and
+  benchmark suite, and verify redacted traffic and results.
+- [ ] With an explicitly authorized upload, test a second build and check
+  the comparison. Interrupt a run, verify no automatic retry, then turn off
+  firmware tests and confirm further writes are blocked.
+
 ## Compiler diagnostics and log retrieval
 
 ### Automated checks

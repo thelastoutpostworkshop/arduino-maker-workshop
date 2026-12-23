@@ -24,7 +24,7 @@ export interface SerialMonitorControl {
     settled: Promise<void>;
 }
 
-function detectedPort(value: unknown, requested: string): string {
+export function detectedPort(value: unknown, requested: string): string {
     const discovery = value as { error?: unknown; success?: unknown; detected_ports?: { port?: { address?: unknown; protocol?: unknown } }[] } | null;
     const ports = discovery?.detected_ports;
     if (!discovery || discovery.error || discovery.success === false || !Array.isArray(ports) || ports.length > 256) {
@@ -45,7 +45,7 @@ function detectedPort(value: unknown, requested: string): string {
         }
     }
     if (matching.length > 1) { throw new AiBridgeError('AMBIGUOUS_SERIAL_PORT', 'Port discovery returned the requested serial address more than once.'); }
-    if (!matching.length) { throw new AiBridgeError('SERIAL_PORT_NOT_FOUND', 'The requested serial port is not connected. List ports again before starting Serial Monitor.'); }
+    if (!matching.length) { throw new AiBridgeError('SERIAL_PORT_NOT_FOUND', 'The requested serial port is not connected. List ports again before continuing.'); }
     return matching[0];
 }
 

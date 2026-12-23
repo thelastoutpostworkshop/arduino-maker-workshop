@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { getStaticTOMLValue, parseTOML } from 'toml-eslint-parser';
 import { setupAiClient } from '../clientSetup';
 import { createAiIpcServer, type AiIpcServer } from '../ipcServer';
+import { AI_TOOL_NAMES } from '../toolInputs';
 
 interface LaunchDefinition {
     command: string;
@@ -157,10 +158,7 @@ for (const client of ['codex', 'claude'] as const) {
         });
         running.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
         const tools = await request('tools/list');
-        assert.deepEqual(tools.result?.tools?.map(tool => tool.name).sort(), [
-            'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards', 'list_connected_sketches',
-            'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch',
-        ]);
+        assert.deepEqual(tools.result?.tools?.map(tool => tool.name).sort(), ['list_connected_sketches', ...AI_TOOL_NAMES].sort());
         const discovery = await request('tools/call', { name: 'list_connected_sketches', arguments: {} });
         assert.notEqual(discovery.result?.isError, true, JSON.stringify(discovery));
         assert.deepEqual(discovery.result?.structuredContent?.sketches, [{ sketchPath, sessionCount: 1 }]);

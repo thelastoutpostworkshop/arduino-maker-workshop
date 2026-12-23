@@ -7,7 +7,9 @@ your goal in your own words; you do not need to know tool names.
 Keep your sketch open in a trusted local VS Code window with AI integration enabled.
 See [AI assistant setup](AI_ASSISTANTS.md#enable-use-and-disable) for prerequisites.
 These examples use capabilities available in the current preview, including local
-serial firmware upload. The bridge does not edit source files or send serial commands.
+serial firmware upload. The bridge can send named tests to compatible developer
+firmware with separate permission. Source edits and arbitrary serial writes are
+outside the bridge's capabilities.
 
 ## Check my assistant connection
 
@@ -195,6 +197,33 @@ These requests return matching lines from the same redacted log. Warnings
 must have been emitted by the compiler. If anything was omitted, the assistant
 can check the [compiler log limits](AI_ASSISTANTS.md#read-the-compiler-log).
 
+## Find what is using space in my ESP32 build
+
+Start with a successful assistant compile for an ESP32 board or profile.
+Keep the build output and sources unchanged while inspecting it.
+
+> Analyze my current ESP32 firmware. Show the ten largest functions and static
+> RAM variables, the IRAM and DRAM totals, and the largest libraries by
+> estimated flash usage. Check whether local paths appear in the loadable
+> firmware or only in debugging data. Flag any gaps in the evidence.
+
+To check specific routines, replace the bracketed lists with exact ELF symbol
+names. Use the compiler's mangled names for C++ functions where needed.
+
+> Check whether [required symbol names] are linked and [development-only
+> symbol names] are absent from this build. Tell me which answers are
+> inconclusive and why.
+
+After making changes, keep the same sketch, profile and board in the same
+window and try the following.
+
+> Recompile my changes, analyze the new firmware and compare its flash,
+> IRAM and DRAM estimates with the last distinct build we analyzed. Identify
+> the largest increases and suggest where I should look first.
+
+The comparison uses the previous analyzed ELF. Library estimates need a fresh
+linker map. The report explains missing information and leaves the board alone.
+
 ## Try my changes on the board
 
 Save your sketch and connect the board through a local serial connection. List
@@ -345,6 +374,66 @@ Capture stops an existing VS Code Serial Monitor on that port and leaves it stop
 Opening the port can reset some boards. The capture duration includes startup;
 early boot messages may be missed. See [serial capture limits](AI_ASSISTANTS.md#serial-capture)
 if you need a different duration or output size.
+
+## Wait for a startup or end-of-run message
+
+Use a detected `[port]`, your firmware's baud rate and messages it prints on
+newline-terminated lines. Replace both messages with exact, case-sensitive
+snippets. For a single event, omit the second message. Allow enough time in
+your AI client for the request to finish.
+
+> Listen on [port] at 115200 baud for up to four minutes. Stop as soon as
+> either "[completion message]" or "[failure message]" appears. Keep the
+> last 8192 bytes of complete lines. Tell me which message matched and show
+> what happened just before it. If the wait expires, report the timeout.
+
+On a supported [ESP32 native USB port](AI_ASSISTANTS.md#restart-firmware-and-inspect-startup)
+you can also request one intentional restart.
+
+> Restart my ESP32 once on [port] and wait at 115200 baud for "[startup
+> message]" for up to 30 seconds. Report whether the message appeared and
+> whether any startup output might be missing. Do not repeat the reset.
+
+The capture panel shows progress. The assistant gets a bounded transcript
+and a stop reason even if earlier lines have rolled out of the buffer.
+
+## Run tests on my development board
+
+The board must already run [compatible developer firmware](AI_ASSISTANTS.md#run-developer-firmware-tests).
+Replace `[port]` and the baud rate below. Opening a port can reset a board and
+stops the visible Serial Monitor on that port.
+
+> Listen on [port] at 115200 baud for the available firmware tests. Show me
+> the announced firmware, build ID and test names. Send no test requests.
+
+Review the list and enable **Allow Firmware Tests** in VS Code user settings
+only if the requested tests are safe for your setup. The examples below use
+the [ESP32 example](examples/FirmwareTests/FirmwareTests.ino). For your own
+firmware, substitute its advertised names and supported parameters.
+
+> On the same port at the same baud rate, run only the memory test against
+> the firmware and build we just identified. Report the current and minimum
+> free heap in bytes. Stop if the identity has changed.
+
+> On that board, run benchmark with 10000 iterations and then memory in one
+> suite. Allow up to 30 seconds. Show each result and its metrics, flag any
+> failures or skipped tests and tell me whether the whole suite completed.
+
+To compare a change, first run the suite on the baseline build. Give the
+updated firmware a different build ID. Keep the same window, board, profile,
+port, baud rate and test parameters. Use this next prompt only when you
+intend to replace the board's firmware.
+
+> Compile my current changes. If the build succeeds, upload that verified
+> build to [port]. Wait for the test announcement at 115200 baud. Check the
+> firmware and expected new build ID [build ID] before running the same suite
+> once. Compare pass and fail results, elapsed microseconds and free heap
+> with the previous build. Report missing measurements and any regressions.
+> Do not retry an interrupted upload or test.
+
+The assistant receives per-test outcomes and numeric differences for
+comparable runs. Device identity and metrics come from the firmware. A
+single timing difference may be ordinary measurement variation.
 
 ## Diagnose what happens when I use my board's controls
 

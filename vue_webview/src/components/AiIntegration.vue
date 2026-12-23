@@ -44,6 +44,10 @@ function copyTestPrompt() {
   store.sendMessage({ command: ARDUINO_MESSAGES.AI_COPY_TEST_PROMPT, errorMessage: '', payload: '' });
 }
 
+function openFirmwareTestSettings() {
+  store.sendMessage({ command: ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS, errorMessage: '', payload: '' });
+}
+
 function showInstructions() {
   store.sendMessage({ command: ARDUINO_MESSAGES.AI_SHOW_SETUP, errorMessage: '', payload: '' });
 }
@@ -89,6 +93,22 @@ onMounted(() => {
             <v-alert-title>{{ statusTitle }}</v-alert-title>
             <span v-if="statusMessage">{{ statusMessage }}</span>
           </v-alert>
+        </v-card-text>
+      </v-card>
+
+      <v-card rounded="lg" class="mt-6">
+        <v-card-title>Firmware tests</v-card-title>
+        <v-card-text>
+          <p class="text-body-1 mb-2" data-testid="ai-firmware-status" role="status">
+            Serial test requests are {{ state?.firmwareTestsEnabled ? 'allowed' : 'disabled' }} in user settings.
+          </p>
+          <p class="text-body-2 mb-3">
+            With AI integration enabled, assistants can listen for available tests. Allowing requests lets them run
+            named tests on compatible developer firmware without another extension prompt. Tests can affect attached hardware.
+          </p>
+          <v-btn :disabled="busy" variant="tonal" data-testid="ai-firmware-settings" @click="openFirmwareTestSettings">
+            Open firmware test settings
+          </v-btn>
         </v-card-text>
       </v-card>
 

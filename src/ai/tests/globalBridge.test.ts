@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { test, type TestContext } from 'node:test';
 import { createAiIpcServer, type AiIpcServer } from '../ipcServer';
 import type { AiToolName } from '../contracts';
+import { AI_TOOL_NAMES } from '../toolInputs';
 
 function deferred() {
     let resolve!: () => void;
@@ -149,7 +150,7 @@ test('global packaged bridge lists and routes changing connected sketches withou
     const f = await fixture(t);
     const tools = await f.request('tools/list');
     assert.deepEqual(tools.result.tools.map((tool: any) => tool.name).sort(),
-        ['capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile', 'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards', 'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_ports', 'reset_and_capture_serial', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch']);
+        ['list_connected_sketches', ...AI_TOOL_NAMES].sort());
     assertSketches(await f.list(), []);
     assertSketches(await f.request('tools/call', { name: 'list_connected_sketches' }), []);
 
@@ -215,6 +216,32 @@ test('global packaged bridge lists and routes changing connected sketches withou
     await f.connect(f.alpha, 'reconnected-alpha');
     assert.equal((await f.call(f.alpha)).result.structuredContent.session, 'reconnected-alpha');
     assertSketches(await f.list(), [{ sketchPath: f.alpha, sessionCount: 1 }, { sketchPath: f.beta, sessionCount: 1 }]);
+});
+
+test('packaged bridge preserves analysis, named tests and event waits across MCP and authenticated IPC', { timeout: 25000 }, async t => {
+    const f = await fixture(t);
+    const alpha = await f.connect(f.alpha, 'alpha');
+    const beta = await f.connect(f.beta, 'beta');
+    const target = { port: 'COM8', baudRate: 115200 };
+    const identity = { firmware: 'demo', build: 'v1.0' };
+    const touch = { name: 'display.touch', params: { x: 240, y: 136, pressed: true, event: 'tap' } };
+    const cases: [AiToolName, Record<string, unknown>][] = [
+        ['analyze_firmware', {}],
+        ['analyze_firmware', { profile: 'release', symbols: ['_Z4loopv', 'draw_frame'], limit: 100 }],
+        ['list_firmware_tests', target],
+        ['run_firmware_test', { ...target, ...identity, ...touch, timeoutMs: 1000 }],
+        ['run_firmware_test_suite', { ...target, ...identity, tests: [touch, { name: 'memory' }], timeoutMs: 600000 }],
+        ['capture_serial_output', { ...target, until: '[atc] Tower online', timeoutMs: 180000 }],
+        ['reset_and_capture_serial', { ...target, until: ['ready', 'startup failed'], timeoutMs: 600000, maxOutputBytes: 1024 }],
+    ];
+    for (const [name, args] of cases) {
+        const response = await f.call(f.beta, name, args);
+        assert.equal(response.error, undefined, name);
+        assert.equal(response.result.structuredContent.session, 'beta', name);
+        assert.deepEqual(response.result.structuredContent.input, { sketchPath: f.beta, ...args });
+    }
+    assert.deepEqual(alpha.calls, []);
+    assert.deepEqual(beta.calls, cases.map(([name]) => name));
 });
 
 test('global discovery and another sketch remain usable during compilation without canceling or replaying it', { timeout: 25000 }, async t => {
@@ -342,6 +369,21 @@ test('global packaged upload aborts with its session without replaying firmware 
     assert.deepEqual(alpha.calls, ['upload_sketch']);
     assert.deepEqual(replacement.calls, ['upload_sketch']);
     assert.deepEqual(beta.calls, ['get_project_context']);
+});
+
+test('losing the selected session aborts an active firmware test suite without replaying commands', { timeout: 25000 }, async t => {
+    const f = await fixture(t);
+    const alpha = await f.connect(f.alpha, 'testing-alpha', 'run_firmware_test_suite');
+    const pending = f.call(f.alpha, 'run_firmware_test_suite', {
+        port: 'COM8', baudRate: 115200, firmware: 'demo', build: 'debug-1', tests: [{ name: 'touch' }, { name: 'graphics' }]
+    });
+    await bounded(alpha.started, 'Firmware tests never reached their selected window');
+    const replacement = await f.connect(f.alpha, 'replacement-alpha');
+    await alpha.server.dispose();
+    await bounded(alpha.aborted, 'Session loss did not abort the firmware suite');
+    assertToolError(await pending, 'SESSION_UNAVAILABLE');
+    assert.deepEqual(alpha.calls, ['run_firmware_test_suite']);
+    assert.deepEqual(replacement.calls, []);
 });
 
 test('global packaged capture aborts with its session and does not reopen the port in another session', { timeout: 25000 }, async t => {

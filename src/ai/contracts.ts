@@ -77,6 +77,21 @@ export interface SerialCaptureRequest {
     baudRate: number;
     durationMs: number;
     maxOutputBytes: number;
+    until?: string[];
+}
+
+export interface FirmwareTestCase {
+    name: string;
+    params?: Record<string, string | boolean | number>;
+}
+
+export interface FirmwareTestRequest {
+    port: string;
+    baudRate: number;
+    timeoutMs: number;
+    firmware?: string;
+    build?: string;
+    tests: FirmwareTestCase[];
 }
 
 export interface UploadRequest {
@@ -215,6 +230,13 @@ export interface AiToolInput extends InspectionInput, Partial<CompileLogRequest>
     baudRate?: number;
     durationMs?: number;
     maxOutputBytes?: number;
+    until?: string | string[];
+    timeoutMs?: number;
+    firmware?: string;
+    build?: string;
+    tests?: FirmwareTestCase[];
+    params?: FirmwareTestCase['params'];
+    symbols?: string[];
 }
 
 /** Fixed CLI queries constructed from validated inputs and inspected project targets. */
@@ -251,6 +273,7 @@ export interface OperationProgress {
 }
 
 export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 'list_dependencies' |
+    'analyze_firmware' | 'list_firmware_tests' | 'run_firmware_test' | 'run_firmware_test_suite' |
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'get_compile_log' | 'decode_esp32_backtrace' | 'install_library' |
     'search_platforms' | 'install_platform' |
     'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch' |

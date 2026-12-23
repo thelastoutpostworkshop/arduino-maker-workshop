@@ -66,12 +66,16 @@ which tools to use for the request.
 | `get_compile_log` | Reads errors, warnings, diagnostics for a file, the last lines, or a compiler command from the latest assistant build without rebuilding. |
 | `upload_sketch` | Uploads a current AI build over a detected local serial port. |
 | `decode_esp32_backtrace` | Uses the matching ESP32 build to resolve crash addresses to functions and source locations. |
-| `capture_serial_output` | Collects a bounded serial transcript for analysis. |
-| `reset_and_capture_serial` | Resets a supported ESP32 once and captures startup output. |
+| `analyze_firmware` | Inspects the current ESP32 ELF for memory use, symbols, library estimates, local path indicators and size changes. |
+| `capture_serial_output` | Collects serial text for a fixed duration or until a message appears. |
+| `reset_and_capture_serial` | Resets a supported ESP32 once and captures startup output with the same two capture modes. |
+| `list_firmware_tests` | Listens for a compatible device to announce its firmware, build and available tests. |
+| `run_firmware_test` | Runs one advertised test with optional parameters and returns its result and metrics. Requires separate permission. |
+| `run_firmware_test_suite` | Runs up to 16 advertised tests in order on one connection. Returns individual results, totals and available comparisons. Requires separate permission. |
 | `start_serial_monitor` | Starts the visible VS Code Serial Monitor on a specified port. |
 | `stop_serial_monitor` | Stops the visible monitor for that port, even if the board has been unplugged. |
 
-Standalone reset, erase, bootloader flashing, sending serial commands, and
+Standalone reset, erase, bootloader flashing, arbitrary serial writes, and
 continuous streaming to the assistant are unsupported.
 
 ### Boards, libraries, and examples
@@ -204,11 +208,49 @@ the running firmware. Paste the crash log with its backtrace or exception
 address, up to 8 KiB. The decoder uses the installed ESP32 toolchain and
 reports unresolved frames. Rebuilding after a crash can produce a different ELF.
 
+### Analyze ESP32 firmware
+
+Compile through the assistant and keep the sketch, profile, toolchain and build
+output unchanged. Analysis checks the recorded ELF for the chosen target
+(32-bit ESP32 Xtensa or RISC-V). It does not open the board or run a build.
+Use `limit` to request 1 to 100 entries per ranking, default 20.
+
+- Inspect the largest functions, writable static variables and allocated sections.
+  The flash estimate counts file-backed sections including initialized RAM.
+  IRAM and DRAM estimates use section names. Image padding, stack and live heap
+  can make these figures differ from the upload image or runtime readings.
+- A fresh matching GNU linker map enables estimates by archive or library.
+  Some bytes remain unattributed. Try a clean assistant compile if the map is
+  missing or stale.
+- Supply up to 64 exact ELF names in `symbols`, including mangled C++ names
+  where applicable. A missing name can result from inlining or optimization.
+  A stripped symbol table produces unknown results.
+- Local path indicators distinguish loadable content from debug data and
+  metadata. Detection is approximate and does not return the matching strings.
+
+Analyze once before making changes, then compile and analyze again in the same
+window. The second report compares sizes against the previous distinct ELF for
+that sketch, board and profile. Repeating a query preserves the comparison.
+
 ### Serial capture
 
-Specify the detected port, the firmware's baud rate (300 to 2,000,000), a
-duration of 1 to 60 seconds, and an output limit of 1 to 64 KiB. Capture uses
-8-N-1 and stops at either limit. Opening a serial port can reset some boards.
+Use the detected port and the firmware's baud rate (300 to 2,000,000).
+Opening the port can reset some boards. Both capture tools use 8-N-1.
+
+- For a fixed capture, set `durationMs` from 1000 to 60000 and `maxOutputBytes`
+  from 1024 to 65536. Capture stops at either limit.
+- To wait for an event, supply `until` and `timeoutMs` from 1000 to 600000.
+  Omit `durationMs`. The most recent complete lines are kept while waiting.
+  The output limit defaults to 8192 bytes and accepts the same range as above.
+
+`until` accepts one literal string or a list of up to eight distinct strings of
+1 to 256 characters. Matching is case-sensitive on complete, redacted UTF-8
+lines. End each line with a newline. Lines over 64 KiB are skipped. The earliest
+match on the first matching line wins, with ties resolved in list order.
+`stopReason` is `matched` with `matchedEvent` on a match, or `timeout` if the
+wait expires. A timeout can return useful output. It gives no confirmation
+that an event occurred. A client with a shorter request timeout can interrupt
+a long observation.
 
 **AI Serial Capture** shows a live preview in VS Code. The assistant receives
 the transcript when capture ends. Press **Stop capture** to finish early and
@@ -222,6 +264,79 @@ running. Reopen it with **Arduino Maker Workshop: Show AI Serial Capture**.
 Wait for other Arduino operations to finish before capturing. Capture stops
 VS Code's Serial Monitor on the same port and leaves it stopped. Close other
 applications if they are holding the port.
+
+### Run developer firmware tests
+
+This feature requires firmware that implements the protocol below. The
+[ESP32 example](examples/FirmwareTests/FirmwareTests.ino) uses ArduinoJson 7
+and 115200 baud. It offers a timed addition check (`benchmark`, optional
+`iterations` from 1 to 50000) and a free-heap reading (`memory`). Load the
+example only on a development board where replacing the firmware is intended.
+
+1. Use an explicit detected local port and the firmware baud rate. Ask for
+   available tests. Discovery listens without sending a test command.
+2. To allow requests, open **AI integration > Open firmware test settings** and
+   enable `arduinoMakerWorkshop.ai.allowFirmwareTests` in **User** settings.
+   It defaults to off. This choice applies across trusted sketch windows in
+   the current VS Code profile on this machine. Workspace settings cannot
+   grant permission. Turn it off after testing.
+3. Choose tests you understand. They can operate physical hardware without a
+   further extension prompt. Specify the exact announced `firmware`, `build`
+   and test `name`, or an ordered `tests` array of objects with `name` and
+   optional `params`. The bridge checks the announcement again and verifies
+   every requested name before sending the first command. The device reports
+   its own identity. This check cannot authenticate a device or establish
+   that it is running a particular local ELF.
+
+Opening a port can reset the board. These tools stop VS Code Serial Monitor
+on that port and leave it stopped. The Arduino CLI output channel shows
+redacted test traffic. Keep secrets out of test inputs and replies.
+`timeoutMs` covers monitor startup, the announcement and all requested tests.
+It defaults to 30000 and accepts 1000 to 600000. Port preparation can take up
+to 30 additional seconds. The bridge never retries a command. If interrupted,
+check device state before running again. An in-flight command may have run.
+
+Suites collect pass, fail and skip counts. A reported test failure allows the
+remaining tests to run. A protocol or connection failure stops the suite.
+Compare complete runs on distinct build IDs using the same sketch, board,
+profile, port, baud rate, firmware ID, test order and parameters. A comparison
+shows outcome changes and numeric metric differences (current minus previous).
+Interpret units and acceptable thresholds using your firmware's definitions.
+Both analysis and test histories are kept in memory for up to 16 combinations
+each in the current window. Disconnecting the integration clears them.
+
+#### Firmware protocol
+
+Use one UTF-8 JSON object per line ending in LF. Keep each incoming device
+line within 8192 bytes. Announce periodically while idle so discovery still
+works if the port opens after boot. Change the build ID for each firmware
+revision and use an optional `boot` ID that changes on each restart.
+
+```json
+{"amw":1,"type":"ready","firmware":"workshop-demo","build":"dev-42","boot":"a12f","tests":["benchmark","memory"]}
+```
+
+The bridge sends one request at a time. Only accept known tests, validate
+all parameters on the device and keep the interface out of production builds.
+
+```json
+{"amw":1,"id":"f408bb54-8b64-47cd-a7ce-28f128940c49","command":"test","name":"benchmark","params":{"iterations":10000}}
+```
+
+Echo the request ID in the reply. Use `passed`, `failed` or `skipped`. The
+following numbers illustrate the format.
+
+```json
+{"amw":1,"id":"f408bb54-8b64-47cd-a7ce-28f128940c49","status":"passed","metrics":{"elapsed_us":85,"sum":50005000}}
+```
+
+IDs, names and keys use 1 to 64 ASCII letters, digits, dots, underscores or
+hyphens and begin with a letter or digit. Advertise up to 64 distinct tests.
+Parameter and metric values can be strings, finite numbers or booleans.
+Use up to 16 parameters (128 characters per string, 1024 bytes total as JSON),
+32 metrics (256 characters per string) and an optional 512-character
+`message`. Ordinary firmware logs and unrelated replies are ignored. A changed
+announcement during a suite stops the session.
 
 ### Watch live output in VS Code
 

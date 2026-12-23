@@ -12,8 +12,8 @@ import { PreCompileScriptCancelledError, runPreCompileScript } from "./preCompil
 import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { runProcess, type ProcessResult } from './ai/processRunner';
-import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from './ai/contracts';
-import { collectSensitiveValues, redactText, redactForAssistant } from './ai/redaction';
+import { AiBridgeError, type AiDiscoveryQuery, type AiOperationResult, type FirmwareTestRequest, type OperationProgress, type ProjectInspection, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type SerialMonitorResult, type UploadRequest, type UploadResult, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type ProfileMutationResult, type SelectBuildProfileRequest, type ProfileSelectionResult } from './ai/contracts';
+import { collectSensitiveValues, recentCompleteLines, redactText, redactForAssistant } from './ai/redaction';
 import { CompileOutputCollector, unavailableCompileOutput } from './ai/compileOutput';
 import { COMPILE_LINE_BYTES, type CompileLogStore } from './ai/compileLog';
 import { snapshotCompileArtifacts, collectCompileArtifacts, unavailableCompileArtifacts, type CompileArtifactSnapshot } from './ai/compileArtifacts';
@@ -22,11 +22,12 @@ import { installLibraryForTarget, type LibraryInstallationResult } from './ai/li
 import { getIndexedPlatformSearchArguments } from './ai/platformDiscovery';
 import { installPlatformForTarget, type PlatformInstallationResult } from './ai/platformInstallation';
 import { captureSerialOutput, type SerialCaptureResult, type SerialCaptureSnapshot } from './ai/serialCapture';
+import { runFirmwareTests, type FirmwareTestResult } from './ai/firmwareTests';
 import { resetAndCaptureSerial, type ResetSerialCaptureResult } from './ai/resetSerialCapture';
 import { findResetReconnectPort, findSerialMonitorExecutable, identifyResetPort } from './ai/serialResetTarget';
-import { validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop, validateCreateBuildProfile, validateDuplicateBuildProfile, validateSelectBuildProfile, validatePlatformInstall } from './ai/toolInputs';
+import { validateFirmwareTestRequest, validateSerialCapture, validateUploadRequest, validateSerialMonitorStart, validateSerialMonitorStop, validateCreateBuildProfile, validateDuplicateBuildProfile, validateSelectBuildProfile, validatePlatformInstall } from './ai/toolInputs';
 import { createUploadBuildRecord, requireMatchingUploadBuild, snapshotUploadSourceHash, type UploadBuildRecord } from './ai/uploadArtifacts';
-import { controlSerialMonitor } from './ai/serialMonitorControl';
+import { controlSerialMonitor, detectedPort as detectedSerialPort } from './ai/serialMonitorControl';
 import { prepareProfileMutation, commitProfileMutation } from './ai/profileManagement';
 import { parseProfileCompilation, readProfileCompilationOutput } from './ai/profileCompilation';
 import { findProfilePlatformIndexes } from './ai/profileIndexes';
@@ -793,6 +794,100 @@ export class ArduinoCLI {
 		}
 	}
 
+	/** Serial Monitor has no cancellation parameter. A late API reply must never open a new session. */
+	private async stopMonitorForSerialOperation(port: string, signal: AbortSignal, guard: () => void, onRequest: () => void): Promise<boolean> {
+		const abortable = <T>(operation: Promise<T>): Promise<T> => new Promise((resolve, reject) => {
+			const canceled = () => reject(new AiBridgeError('CANCELED', 'Serial Monitor coordination was canceled.'));
+			signal.addEventListener('abort', canceled, { once: true });
+			operation.then(value => { signal.removeEventListener('abort', canceled); resolve(value); },
+				error => { signal.removeEventListener('abort', canceled); reject(error); });
+			if (signal.aborted) { signal.removeEventListener('abort', canceled); canceled(); }
+		});
+		await abortable(this.serialMonitorReady);
+		guard();
+		if (!this.serialMonitorAPI) { return false; }
+		onRequest();
+		try { return await abortable(this.serialMonitorAPI.stopMonitoringPort(port)); }
+		catch (error) {
+			guard();
+			throw new AiBridgeError('SERIAL_MONITOR_BUSY', `Could not stop Serial Monitor on the requested port: ${redactText(error instanceof Error ? error.message : String(error))}`);
+		}
+	}
+
+	/** Acquire one verified local port for a passive handshake or a guarded sequence of named tests. */
+	public async firmwareTestsForAssistant(target: ProjectInspection, request: FirmwareTestRequest, signal: AbortSignal,
+		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<FirmwareTestResult> {
+		const validated = validateFirmwareTestRequest(request);
+		const executable = this.arduinoCLIPath;
+		if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Trust this workspace before accessing firmware tests.'); }
+		if (signal.aborted) { throw new AiBridgeError('CANCELED', 'Firmware test request was canceled.'); }
+		if (!executable) { throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready.'); }
+		if (this.compileOrUploadRunning || this.packageOperations > 0) { throw new AiBridgeError('BUSY', 'Another Arduino operation is running in this window.'); }
+		assertCurrent();
+		const sensitiveValues = collectSensitiveValues(target.compileArgs);
+		const title = redactText(`${validated.tests.length ? 'Running' : 'Listing'} firmware tests on ${validated.port} at ${validated.baudRate} baud - Requested by AI assistant`, sensitiveValues);
+		const onLine = (text: string) => {
+			try { this.arduinoCLIChannel.appendLine(redactText(text, sensitiveValues)); }
+			catch { /* A closed output channel must not affect the device session. */ }
+		};
+		this.compileOrUploadRunning = true;
+		this.assistantSerialCaptureRunning = true;
+		const controller = new AbortController();
+		const abort = () => controller.abort();
+		signal.addEventListener('abort', abort, { once: true });
+		let preparationError: AiBridgeError | undefined;
+		let monitorStopRequested = false;
+		let monitorStopped = false;
+		const preparationTimer = setTimeout(() => {
+			preparationError = new AiBridgeError('SERIAL_PREPARATION_TIMEOUT', 'Serial port discovery or Serial Monitor coordination timed out.');
+			controller.abort();
+		}, 30000);
+		const guard = () => {
+			if (preparationError) { throw preparationError; }
+			if (!workspace.isTrusted) { throw new AiBridgeError('WORKSPACE_UNTRUSTED', 'Workspace trust changed during firmware testing.'); }
+			if (controller.signal.aborted) { throw new AiBridgeError('CANCELED', 'Firmware test request was canceled.'); }
+			if (executable !== this.arduinoCLIPath) { throw new AiBridgeError('STALE_INPUT', 'Arduino CLI changed during firmware testing.'); }
+			assertCurrent();
+		};
+		try {
+			return await window.withProgress({ location: ProgressLocation.Notification, title, cancellable: true }, async (notification, token) => {
+				const cancellation = token.onCancellationRequested(abort);
+				const report = (value: OperationProgress) => {
+					notification.report(value);
+					progress(value);
+				};
+				try {
+					if (signal.aborted || token.isCancellationRequested) { abort(); }
+					guard();
+					report({ message: 'Checking the requested serial port...' });
+					const discovered = await this.runAssistantDiscovery(['board', 'list', '--json'], controller.signal);
+					guard();
+					const port = detectedSerialPort(discovered, validated.port);
+					monitorStopped = await this.stopMonitorForSerialOperation(port, controller.signal, guard, () => { monitorStopRequested = true; });
+					guard();
+					clearTimeout(preparationTimer);
+					try { this.arduinoCLIChannel.show(true); } catch { /* Output is optional. */ }
+					onLine(title);
+					const result = await runFirmwareTests({ executable, request: { ...validated, port }, signal: controller.signal,
+						assertCurrent: guard, progress: report, onLine, sensitiveValues });
+					if (monitorStopped) { result.notes.push('Serial Monitor was stopped on this port. Use start_serial_monitor or reopen it in VS Code when needed.'); }
+					onLine(`Firmware test request ${result.status}. ${result.counts.passed} passed, ${result.counts.failed} failed, ${result.counts.skipped} skipped.`);
+					return result;
+				} finally { cancellation.dispose(); }
+			});
+		} catch (error) {
+			const issue = preparationError ?? error;
+			const message = redactText(issue instanceof Error ? issue.message : String(issue), sensitiveValues);
+			const note = monitorStopRequested ? ` Serial Monitor ${monitorStopped ? 'was' : 'may have been'} stopped on this port. Reopen it in VS Code when needed.` : '';
+			throw new AiBridgeError(issue instanceof AiBridgeError ? issue.code : 'FIRMWARE_TEST_FAILED', message + note);
+		} finally {
+			clearTimeout(preparationTimer);
+			signal.removeEventListener('abort', abort);
+			this.assistantSerialCaptureRunning = false;
+			this.compileOrUploadRunning = false;
+		}
+	}
+
 	/** Publish only the final transcript returned by the operation handler. */
 	public publishCaptureResultForAssistant(original: SerialCaptureResult, result: SerialCaptureResult | ResetSerialCaptureResult): void {
 		const sessionId = this.assistantCaptureViews.get(original);
@@ -820,7 +915,7 @@ export class ArduinoCLI {
 	private async runSerialCaptureForAssistant(reset: boolean, target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
 		progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<SerialCaptureResult> {
 		const started = Date.now();
-		const validated = validateSerialCapture(request.port, request.baudRate, request.durationMs, request.maxOutputBytes);
+		const validated = validateSerialCapture(request.port, request.baudRate, request.durationMs, request.maxOutputBytes, request.until);
 		if (reset && !target.fqbn?.startsWith('esp32:esp32:')) {
 			throw new AiBridgeError('UNSUPPORTED_RESET_TARGET', 'Select an ESP32 board or profile before requesting reset and capture.');
 		}
@@ -851,7 +946,9 @@ export class ArduinoCLI {
 					const bounded = new StringDecoder('utf8').write(Buffer.from(text, 'utf8').subarray(0, limit));
 					return bounded.slice(0, bounded.lastIndexOf('\n') + 1);
 				};
-				const output = completeLines(preview.output, validated.maxOutputBytes);
+				const output = validated.until
+					? recentCompleteLines(Buffer.from(preview.output, 'utf8'), validated.maxOutputBytes)
+					: completeLines(preview.output, validated.maxOutputBytes);
 				const diagnostic = completeLines(preview.stderr, 8 * 1024);
 				preview.truncated ||= output !== preview.output;
 				preview.stderrTruncated ||= diagnostic !== preview.stderr;
@@ -880,15 +977,6 @@ export class ArduinoCLI {
 			if (controller.signal.aborted) { throw new AiBridgeError('CANCELED', 'Serial capture was canceled.'); }
 			assertCurrent();
 		};
-		// The optional Serial Monitor API has no cancellation parameter. Stop waiting
-		// if the client disconnects, and never start capture after that point.
-		const abortable = <T>(operation: Promise<T>): Promise<T> => new Promise((resolve, reject) => {
-			const canceled = () => reject(preparationError ?? new AiBridgeError('CANCELED', 'Serial capture was canceled.'));
-			controller.signal.addEventListener('abort', canceled, { once: true });
-			operation.then(value => { controller.signal.removeEventListener('abort', canceled); resolve(value); },
-				error => { controller.signal.removeEventListener('abort', canceled); reject(error); });
-			if (controller.signal.aborted) { controller.signal.removeEventListener('abort', canceled); canceled(); }
-		});
 		try {
 			observe(() => {
 				sessionId = aiSerialCaptureView?.begin({ sketchName: target.sketchName, request: validated, reset, onStop: () => {
@@ -927,16 +1015,7 @@ export class ArduinoCLI {
 						monitorExecutable = await findSerialMonitorExecutable(dataDir, controller.signal);
 						guard();
 					}
-					await abortable(this.serialMonitorReady);
-					guard();
-					if (this.serialMonitorAPI) {
-						monitorStopRequested = true;
-						try { monitorStopped = await abortable(this.serialMonitorAPI.stopMonitoringPort(detectedPort)); }
-						catch (error) {
-							guard();
-							throw new AiBridgeError('SERIAL_MONITOR_BUSY', `Could not stop Serial Monitor on the requested port: ${redactText(error instanceof Error ? error.message : String(error))}`);
-						}
-					}
+					monitorStopped = await this.stopMonitorForSerialOperation(detectedPort, controller.signal, guard, () => { monitorStopRequested = true; });
 					guard();
 					if (resetIdentity) {
 						const currentPorts = await this.runAssistantDiscovery(['board', 'list', '--json'], controller.signal);
@@ -1479,7 +1558,7 @@ export class ArduinoCLI {
 			const artifacts = cliSucceeded && artifactSnapshot
 				? await collectCompileArtifacts(target, artifactSnapshot)
 				: unavailableCompileArtifacts('Artifacts are only reported after successful compilation.');
-			const backtrace = cliSucceeded ? await createBacktraceBuildRecord(target) : undefined;
+			const backtrace = cliSucceeded ? await createBacktraceBuildRecord(target, artifacts) : undefined;
 			const upload = cliSucceeded && uploadSourceHash !== undefined
 				? await createUploadBuildRecord(target, { executable: this.arduinoCLIPath, cliVersion }, controller.signal, uploadSourceHash) : undefined;
 			const changed = cliSucceeded ? checkCurrent() : undefined;

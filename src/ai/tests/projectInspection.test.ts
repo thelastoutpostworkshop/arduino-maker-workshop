@@ -5,6 +5,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { AiBridgeError, AiOperationResult } from '../contracts';
 import { createAiOperationHandler } from '../operations';
+import { FirmwareTestHistory } from '../firmwareTestHistory';
+import { FirmwareAnalyzer } from '../firmwareAnalysis';
 import { CompileLogStore } from '../compileLog';
 import { describeCompileInputChange, displayCompileInputPath, findUnsavedCompileInput, inspectProject } from '../projectInspection';
 import { unavailableCompileOutput } from '../compileOutput';
@@ -376,6 +378,9 @@ test('header edits during assistant preflight or compilation reject stale builds
     let compiles = 0;
     const handler = createAiOperationHandler({
         compileLogs: new CompileLogStore(),
+        firmwareAnalyzer: new FirmwareAnalyzer(), firmwareHistory: new FirmwareTestHistory(),
+        firmwareWritesEnabled: () => false,
+        firmwareTests: async () => { throw new Error('Unexpected hardware test.'); },
         isTrusted: () => true, activeSketchPath: () => f.sketch, isReady: () => true,
         inspect: inspectProject, cliInfo: () => ({ executable: 'simulated-arduino-cli', version: 'test' }),
         hasUnsavedSketchDocuments: () => false, revision: () => 0,

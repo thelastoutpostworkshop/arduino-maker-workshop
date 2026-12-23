@@ -56,6 +56,7 @@ export class VueWebviewPanel {
                         // The connection heartbeat listener responds without reinitializing the view.
                         break;
                     case ARDUINO_MESSAGES.AI_GET_STATE:
+                    case ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS:
                     case ARDUINO_MESSAGES.AI_SET_ENABLED:
                     case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
                     case ARDUINO_MESSAGES.AI_SHOW_SETUP:
@@ -426,6 +427,9 @@ export class VueWebviewPanel {
         try {
             switch (message.command) {
                 case ARDUINO_MESSAGES.AI_GET_STATE:
+                    break;
+                case ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS:
+                    await commands.executeCommand('workbench.action.openSettings', '@id:arduinoMakerWorkshop.ai.allowFirmwareTests');
                     break;
                 case ARDUINO_MESSAGES.AI_SET_ENABLED:
                     if (typeof message.payload !== 'boolean') {
