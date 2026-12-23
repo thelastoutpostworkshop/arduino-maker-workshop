@@ -34,7 +34,8 @@ export interface ProjectProfileSummary {
     name: string;
     fqbn?: string;
     isDefault: boolean;
-    isSelected: boolean;
+    isActive: boolean;
+    isResolved: boolean;
     dependencies: DeclaredDependencies;
     issues: AiIssue[];
 }
@@ -45,9 +46,12 @@ export interface ProjectInspection {
     sketchName: string;
     configurationPath: string;
     profilePath?: string;
-    selectedProfile?: string;
-    resolvedProfile?: string;
+    /** Named default declared in sketch.yaml. */
     defaultProfile?: string;
+    /** Saved Arduino Home selection, with the default selector expanded. */
+    activeProfile?: string;
+    /** Target of this request, including an explicit profile override. */
+    resolvedProfile?: string;
     availableProfiles: ProjectProfileSummary[];
     availableProfilesTruncated?: boolean;
     declaredDependencies: DeclaredDependencies;

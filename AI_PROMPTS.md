@@ -271,15 +271,17 @@ alone cannot establish what a build used.
 ## Check another build profile without changing my usual setup
 
 Replace `[profile name]` with an existing profile name from your project. Save the
-sketch; profile compilation may download its declared dependencies.
+sketch and configuration. Compilation may download the profile's dependencies.
 
-> Inspect the board options and dependencies for my current sketch using the
-> [profile name] profile, then compile it. Explain any configuration or build errors
-> and leave the profile selected in Arduino Home unchanged.
+> Show me the default profile in sketch.yaml, the active profile in Arduino Home,
+> and which profile you'll use when I request [profile name]. Check that profile's
+> board options and dependencies, then compile it. Explain any errors and leave
+> Arduino Home unchanged.
 
-**What you get:** That profile's board settings, declared requirements and installed
-versions, followed by its build result. Board-option inspection needs the platform
-installed normally, even when compilation can use a profile's separate installation.
+**What you get:** The three profile names, with any missing selection called out,
+followed by the requested profile's board settings, dependencies and build result.
+Board-option inspection needs the platform installed normally, even when
+compilation can use a profile's separate installation.
 
 ## Switch the profile I am working on
 

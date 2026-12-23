@@ -49,7 +49,7 @@ which tools to use for the request.
 | Tool | What it does |
 | --- | --- |
 | `list_connected_sketches` | Lists sketches available in VS Code. |
-| `get_project_context` | Shows the sketch's board, profiles, dependencies, build settings, and configuration issues. |
+| `get_project_context` | Shows the YAML default, active Arduino Home profile, and profile used for this request, along with board, dependency, build, and configuration details. |
 | `list_dependencies` | Compares installed platforms and libraries with profile requirements. |
 | `list_boards` | Lists available boards. |
 | `list_ports` | Lists detected ports. |
@@ -111,6 +111,20 @@ wait for other Arduino operations to finish before changing profiles. Creating
 and duplicating add a new name to `sketch.yaml`. Selecting a profile updates
 Arduino Home and the status bar. Use an explicit profile in a request to apply
 it to that request only.
+
+`get_project_context` reports each profile by name when available.
+
+- `defaultProfile` is the `default_profile` declared in `sketch.yaml`.
+- `activeProfile` is the saved Arduino Home selection. If Home follows the
+  default, this shows the profile name the default points to. If Home has
+  no valid saved selection, this field is omitted.
+- `resolvedProfile` identifies the profile used for this request's board,
+  dependencies and build arguments. An explicit name takes precedence.
+  With no explicit name or saved selection, MCP uses the YAML default if
+  available. If the requested profile is missing, check the reported issues.
+
+The entries in `availableProfiles` have matching `isDefault`, `isActive`
+and `isResolved` flags. A single profile can have all three flags set.
 
 - **Create** from the current target or an existing profile. Creation pins
   versions from a successful compilation and can fetch dependencies. It

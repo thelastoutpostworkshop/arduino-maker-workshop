@@ -434,7 +434,7 @@ test('packaged bridge selects an exact profile, reports unchanged reselection, a
         assert.equal(f.selections[0].target.resolvedProfile, 'release');
         assert.equal(f.selections[0].profile, 'release');
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
-        assert.equal(context.result.structuredContent.selectedProfile, 'release');
+        assert.equal(context.result.structuredContent.activeProfile, 'release');
         const unchanged = await f.request(4, 'tools/call', { name: 'select_build_profile', arguments: args });
         assert.equal(unchanged.result.isError, false);
         assert.equal(unchanged.result.structuredContent.changed, false);
@@ -530,6 +530,42 @@ test('standalone packaged bridge reaches extension operations and reports compil
         assert.ok(clean.result.structuredContent.target.compileArgs.includes('--clean'));
         assert.equal(f.compiles(), 3);
         assert.equal((await f.request(7, 'tools/call', { name: 'upload', arguments: { sketchPath: f.sketchPath } })).error.code, -32602);
+    } finally { await f.close(); }
+});
+
+test('packaged context separates YAML default, Arduino Home selection and request target', async () => {
+    const f = await fixture();
+    try {
+        const configPath = path.join(f.sketchPath, '.vscode', 'arduino.json');
+        const config = JSON.stringify({ compile_profile: 'bench' });
+        await fs.writeFile(configPath, config);
+        await fs.writeFile(path.join(f.sketchPath, 'sketch.yaml'), JSON.stringify({
+            default_profile: 'release',
+            profiles: {
+                release: { fqbn: 'arduino:avr:uno' },
+                bench: { fqbn: 'arduino:avr:nano' },
+                dev: { fqbn: 'esp32:esp32:esp32' },
+            },
+        }));
+        const response = await f.request(2, 'tools/call', {
+            name: 'get_project_context', arguments: { sketchPath: f.sketchPath, profile: 'dev' },
+        });
+        const context: ProjectInspection = response.result.structuredContent;
+        assert.equal(context.defaultProfile, 'release');
+        assert.equal(context.activeProfile, 'bench');
+        assert.equal(context.resolvedProfile, 'dev');
+        assert.equal('selectedProfile' in context, false);
+        assert.equal(context.fqbn, 'esp32:esp32:esp32');
+        assert.deepEqual(context.availableProfiles.map(p => [p.name, p.isDefault, p.isActive, p.isResolved]), [
+            ['bench', false, true, false],
+            ['dev', false, false, true],
+            ['release', true, false, false],
+        ]);
+        const next = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
+        assert.equal(next.result.structuredContent.resolvedProfile, 'bench');
+        assert.equal(next.result.structuredContent.fqbn, 'arduino:avr:nano');
+        assert.equal(await fs.readFile(configPath, 'utf8'), config);
+        assert.equal(f.compiles(), 0);
     } finally { await f.close(); }
 });
 

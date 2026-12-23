@@ -289,24 +289,18 @@ function validFqbn(value: string): boolean {
         && (parts.length === 3 || (parts[3].length > 0 && !/[\s\0]/.test(parts[3])));
 }
 
-function summarizeProfiles(profiles: Metadata, defaultProfile: string | undefined, resolvedProfile: string | undefined): {
+function summarizeProfiles(profiles: Metadata, { defaultProfile, activeProfile, resolvedProfile }:
+    Pick<ProjectInspection, 'defaultProfile' | 'activeProfile' | 'resolvedProfile'>): {
     summaries: ProjectProfileSummary[]; truncated: boolean;
 } {
     const names = Object.keys(profiles).filter(name => PROFILE_NAME.test(name)).sort();
     const truncated = names.length !== Object.keys(profiles).length || names.length > MAX_PROFILE_SUMMARIES;
-    const includedNames = names.slice(0, MAX_PROFILE_SUMMARIES);
-    // Keep the active and default profiles discoverable even in unusually large metadata.
-    for (const preferred of [defaultProfile, resolvedProfile]) {
-        if (preferred && names.includes(preferred) && !includedNames.includes(preferred)) {
-            let replace = includedNames.length - 1;
-            while (replace >= 0 && [defaultProfile, resolvedProfile].includes(includedNames[replace])) { replace--; }
-            if (replace >= 0) { includedNames[replace] = preferred; }
-        }
-    }
+    // Keep all three roles in bounded results and spend the dependency budget on the request first.
+    const preferred = [resolvedProfile, activeProfile, defaultProfile].filter((name): name is string =>
+        name !== undefined && names.includes(name));
+    const includedNames = [...new Set([...preferred, ...names.slice(0, MAX_PROFILE_SUMMARIES)])].slice(0, MAX_PROFILE_SUMMARIES);
     const dependencyBudget = { remainingBytes: MAX_PROFILE_SUMMARY_DEPENDENCY_BYTES };
-    // Spend the shared dependency budget on selected/default profiles first.
-    const priority = (name: string) => name === resolvedProfile ? 0 : name === defaultProfile ? 1 : 2;
-    const summaries = includedNames.sort((left, right) => priority(left) - priority(right) || left.localeCompare(right)).map((name): ProjectProfileSummary => {
+    const summaries = includedNames.map((name): ProjectProfileSummary => {
         const entry = profiles[name];
         const profile = isRecord(entry) ? entry : undefined;
         const profileIssues: AiIssue[] = [];
@@ -321,7 +315,8 @@ function summarizeProfiles(profiles: Metadata, defaultProfile: string | undefine
             fqbn = profile.fqbn.trim();
         }
         return {
-            name, ...(fqbn ? { fqbn } : {}), isDefault: name === defaultProfile, isSelected: name === resolvedProfile,
+            name, ...(fqbn ? { fqbn } : {}), isDefault: name === defaultProfile,
+            isActive: name === activeProfile, isResolved: name === resolvedProfile,
             dependencies: inspectDeclaredDependencies(profile, dependencyBudget), issues: profileIssues,
         };
     }).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
@@ -415,33 +410,29 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
     const optimizeForDebug = optionalBoolean(configuration, 'optimize_for_debug', issues);
     const useProgrammer = optionalBoolean(configuration, 'useProgrammer', issues);
     const configurationRequired = optionalBoolean(configuration, 'configurationRequired', issues);
-    let selectedProfile: string | undefined;
-    let requestedProfile: string | undefined;
-    if (input.profile !== undefined) {
-        selectedProfile = input.profile;
-        requestedProfile = input.profile;
-    } else if (yamlRaw !== undefined && savedProfile) {
-        selectedProfile = savedProfile;
-        requestedProfile = savedProfile === DEFAULT_PROFILE ? defaultProfile : savedProfile;
-    } else if (defaultProfile) {
-        selectedProfile = DEFAULT_PROFILE;
-        requestedProfile = defaultProfile;
-    } else if (Object.keys(profiles).length > 0) {
-        issues.push({ code: 'PROFILE_REQUIRED', message: 'Select an explicit profile or define default_profile before compiling this sketch.' });
-    }
+    // An explicit request never changes what Arduino Home has selected. A YAML
+    // default alone can resolve a request even when Home has no selection.
+    const homeSelection = yamlRaw !== undefined ? savedProfile : undefined;
+    const homeName = homeSelection === DEFAULT_PROFILE ? defaultProfile : homeSelection;
+    const activeProfile = homeName && PROFILE_NAME.test(homeName) && Object.hasOwn(profiles, homeName) &&
+        isRecord(profiles[homeName]) ? homeName : undefined;
+    const requestedProfile = input.profile ?? homeName ?? defaultProfile;
+    const hasProfileRequest = !!(requestedProfile || homeSelection);
     let resolvedProfile: string | undefined;
     let profile: Metadata | undefined;
-    if (selectedProfile) {
+    if (hasProfileRequest) {
         if (!requestedProfile) {
             issues.push({ code: 'PROFILE_NOT_FOUND', message: 'The selected default profile is not defined. Select a named profile or define default_profile.' });
         } else if (!PROFILE_NAME.test(requestedProfile)) {
             issues.push({ code: 'INVALID_PROFILE', message: 'The selected profile name cannot safely identify a scoped build directory.' });
         } else if (!Object.hasOwn(profiles, requestedProfile) || !isRecord(profiles[requestedProfile])) {
-            issues.push({ code: 'PROFILE_NOT_FOUND', message: 'The selected profile does not exist as a profile map in sketch.yaml.' });
+            issues.push({ code: 'PROFILE_NOT_FOUND', message: 'The requested profile does not exist as a profile map in sketch.yaml.' });
         } else {
             resolvedProfile = requestedProfile;
             profile = profiles[requestedProfile] as Metadata;
         }
+    } else if (Object.keys(profiles).length > 0) {
+        issues.push({ code: 'PROFILE_REQUIRED', message: 'Select an explicit profile or define default_profile before compiling this sketch.' });
     }
 
     const board = optionalString(configuration, 'board', 'board', issues);
@@ -464,7 +455,7 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
                 buildProperties.push(...profile.build_properties.map((value) => (value as string).trim()).filter(Boolean));
             }
         }
-    } else if (!selectedProfile && Object.keys(profiles).length === 0) {
+    } else if (!hasProfileRequest && Object.keys(profiles).length === 0) {
         fqbn = board ? (boardOptions ? `${board}:${boardOptions}` : board) : defaultFqbn;
         port = optionalString(configuration, 'port', 'port', issues) ?? defaultPort;
         protocol = defaultProtocol;
@@ -549,16 +540,19 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
         fqbn: fqbn ?? null, buildProperties, optimizeForDebug: optimizeForDebug ?? false,
         profileBuildInputs, buildPath, sources: sources ?? null,
     })).digest('hex');
-    const profileSummary = summarizeProfiles(profiles, defaultProfile, resolvedProfile);
+    const profileRoles = {
+        ...(defaultProfile && PROFILE_NAME.test(defaultProfile) ? { defaultProfile } : {}),
+        ...(activeProfile ? { activeProfile } : {}),
+        ...(resolvedProfile ? { resolvedProfile } : {}),
+    };
+    const profileSummary = summarizeProfiles(profiles, profileRoles);
     const inspection: ProjectInspection = {
         schemaVersion: 1,
         sketchPath,
         sketchName,
         configurationPath,
         ...(yamlRaw !== undefined ? { profilePath: yamlPath } : {}),
-        ...(selectedProfile ? { selectedProfile } : {}),
-        ...(resolvedProfile ? { resolvedProfile } : {}),
-        ...(defaultProfile && PROFILE_NAME.test(defaultProfile) ? { defaultProfile } : {}),
+        ...profileRoles,
         availableProfiles: profileSummary.summaries,
         ...(profileSummary.truncated ? { availableProfilesTruncated: true } : {}),
         declaredDependencies: inspectDeclaredDependencies(profile),

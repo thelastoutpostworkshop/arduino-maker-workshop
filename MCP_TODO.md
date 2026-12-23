@@ -1,5 +1,24 @@
 # MCP verification
 
+## Profile context
+
+### Automated checks
+
+- [x] Request a third profile through the packaged bridge with different
+  YAML and Arduino Home selections. Check the names, summary flags, board,
+  unchanged settings and the target of a subsequent unqualified request.
+- [x] Cover Home following the default, no saved selection, missing names
+  and retention of all three profiles when summaries are truncated.
+
+### Manual checks with an AI client
+
+- [ ] Try the [profile inspection prompt](AI_PROMPTS.md#check-another-build-profile-without-changing-my-usual-setup)
+  with three different profiles. Compare the reported names with YAML,
+  Arduino Home and the requested build. Confirm Home stays unchanged.
+- [ ] With Home following the default, inspect another profile. Confirm
+  the active name matches the YAML default and the next request without
+  an explicit name uses it.
+
 ## Existing profile edits and firmware path removal
 
 ### Automated checks

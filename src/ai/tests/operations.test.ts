@@ -218,7 +218,7 @@ test('profile selection routes the exact requested profile without CLI and prese
             controller.abort();
             return selectionResult();
         } });
-    f.target.selectedProfile = 'debug';
+    f.target.activeProfile = 'debug';
     f.dependencies.inspect = input => { inspected.push(input.profile); return { ...f.target, resolvedProfile: input.profile }; };
     const result = await f.handler('select_build_profile', { sketchPath: '/sketch', profile: 'release' }, controller.signal, () => {}) as ProfileSelectionResult;
     assert.equal(result.status, 'success');
@@ -322,7 +322,6 @@ test('profile duplication inspects its explicit source without compiling or requ
         return { ...profileResult('duplicate', 'copy'), sourceProfile: 'source' };
     } });
     f.target.canCompile = false;
-    f.target.selectedProfile = 'missing-selection';
     f.dependencies.inspect = input => { selected.push(input.profile); return { ...f.target, resolvedProfile: input.profile }; };
     const result = await f.handler('duplicate_build_profile', { sketchPath: '/sketch', name: 'copy', sourceProfile: 'source' },
         new AbortController().signal, () => {}) as ProfileMutationResult;
@@ -597,7 +596,7 @@ test('dependency discovery errors and invalid inventory never become a complete 
 test('dependency declarations and available profile metadata share credential redaction', async () => {
     const f = fixture({ discover: async kind => kind === 'cores' ? { platforms: [] } : { installed_libraries: [] } });
     f.target.declaredDependencies.platforms = [{ id: 'vendor:core', indexUrl: 'https://example.invalid/index.json?token=hidden' }];
-    f.target.availableProfiles = [{ name: 'release', isDefault: true, isSelected: true, issues: [], dependencies: f.target.declaredDependencies }];
+    f.target.availableProfiles = [{ name: 'release', isDefault: true, isActive: true, isResolved: true, issues: [], dependencies: f.target.declaredDependencies }];
     for (const name of ['get_project_context', 'list_dependencies'] as const) {
         const result = JSON.stringify(await call(f, name));
         assert.doesNotMatch(result, /hidden|private password/);
@@ -623,7 +622,7 @@ test('discovery uses the requested profile, base board defaults, scoped examples
     const f = fixture({ query: async query => { queries.push(query); return discoveryResponse(query); } });
     f.target.fqbn = 'vendor:arch:board:speed=fast';
     f.target.resolvedProfile = 'release';
-    f.target.selectedProfile = 'release';
+    f.target.activeProfile = 'release';
     f.target.canCompile = false; // Discovery does not need a compilable output directory or dependency set.
     f.dependencies.inspect = input => { inspected.push(input); return f.target; };
     const input = { sketchPath: '/sketch', profile: 'release' };
@@ -1172,7 +1171,7 @@ test('serial capture allows unconfigured boards, unsaved edits and selected targ
             revision++;
             f.target.fingerprint = 'edited';
             f.target.fqbn = 'other:board:model';
-            f.target.selectedProfile = 'another-profile';
+            f.target.activeProfile = 'another-profile';
             assertCurrent();
             return captured(request);
         } });

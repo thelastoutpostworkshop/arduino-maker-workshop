@@ -96,13 +96,17 @@ test('saved default sentinel follows YAML default even when it is not first', (t
     f.config({ compile_profile: 'default_profile' });
     f.yaml('profiles:\n  first:\n    fqbn: arduino:avr:uno\n  actual:\n    fqbn: esp32:esp32:esp32:FlashMode=qio\n    build_properties:\n      - build.extra_flags=-DTEST=1\ndefault_profile: actual\ndefault_port: COM9\ndefault_protocol: serial\n');
     const result = inspectProject({ sketchPath: f.sketch }, f.sketch);
-    assert.equal(result.selectedProfile, 'default_profile');
+    assert.equal(result.defaultProfile, 'actual');
+    assert.equal(result.activeProfile, 'actual');
     assert.equal(result.resolvedProfile, 'actual');
     assert.equal(result.fqbn, 'esp32:esp32:esp32:FlashMode=qio');
     assert.equal(result.port, 'COM9');
     assert.equal(result.protocol, 'serial');
     assert.equal(result.buildPath, path.join(f.sketch, 'build', 'build_actual'));
     assert.deepEqual(result.compileArgs, ['compile', '--profile', 'actual', '--build-property', 'build.extra_flags=-DTEST=1', '--build-path', result.buildPath, '--no-color', '--jobs', '0', f.sketch]);
+    const override = inspectProject({ sketchPath: f.sketch, profile: 'first' }, f.sketch);
+    assert.equal(override.activeProfile, 'actual');
+    assert.equal(override.resolvedProfile, 'first');
 });
 
 test('explicit named profile is operation-local and overrides saved/default selections', (t) => {
@@ -114,17 +118,42 @@ test('explicit named profile is operation-local and overrides saved/default sele
     const result = inspectProject({ sketchPath: f.sketch, profile: 'debug' }, f.sketch);
     assert.equal(result.canCompile, true);
     assert.equal(result.resolvedProfile, 'debug');
-    assert.equal(result.selectedProfile, 'debug');
+    assert.equal(result.defaultProfile, 'release');
+    assert.equal(result.activeProfile, 'release');
+    assert.equal('selectedProfile' in result, false);
     assert.equal(result.port, 'COM4');
     assert.equal(fs.readFileSync(config, 'utf8'), configBefore);
     assert.equal(fs.readFileSync(yaml, 'utf8'), yamlBefore);
     assert.equal(inspectProject({ sketchPath: f.sketch }, f.sketch).resolvedProfile, 'release');
 });
 
+test('missing requested and saved profiles do not mask valid profile roles', (t) => {
+    const f = fixture(t);
+    f.yaml('profiles:\n  valid:\n    fqbn: arduino:avr:uno\ndefault_profile: valid\n');
+    f.config({ compile_profile: 'valid' });
+    const missing = inspectProject({ sketchPath: f.sketch, profile: 'missing' }, f.sketch);
+    assert.equal(missing.activeProfile, 'valid');
+    assert.equal('resolvedProfile' in missing, false);
+    assert.ok(missing.issues.some(issue => issue.code === 'PROFILE_NOT_FOUND'));
+    assert.equal(missing.availableProfiles[0].isActive, true);
+    assert.equal(missing.availableProfiles[0].isResolved, false);
+
+    f.config({ compile_profile: 'missing' });
+    const override = inspectProject({ sketchPath: f.sketch, profile: 'valid' }, f.sketch);
+    assert.equal('activeProfile' in override, false);
+    assert.equal(override.resolvedProfile, 'valid');
+    assert.equal(override.canCompile, true);
+    assert.equal(inspectProject({ sketchPath: f.sketch }, f.sketch).canCompile, false);
+});
+
 test('uses YAML default profile when no local selection exists, never guesses first', (t) => {
     const f = fixture(t);
     f.yaml('profiles:\n  one:\n    fqbn: arduino:avr:uno\n  two:\n    fqbn: arduino:avr:nano\ndefault_profile: two\n');
-    assert.equal(inspectProject({ sketchPath: f.sketch }, f.sketch).resolvedProfile, 'two');
+    const implicit = inspectProject({ sketchPath: f.sketch }, f.sketch);
+    assert.equal(implicit.defaultProfile, 'two');
+    assert.equal(implicit.activeProfile, undefined);
+    assert.equal(implicit.resolvedProfile, 'two');
+    assert.ok(implicit.availableProfiles.every(profile => !profile.isActive));
     f.yaml('profiles:\n  one:\n    fqbn: arduino:avr:uno\n  two:\n    fqbn: arduino:avr:nano\n');
     const result = inspectProject({ sketchPath: f.sketch }, f.sketch);
     assert.equal(result.canCompile, false);
@@ -523,9 +552,9 @@ default_profile: release
     assert.equal(result.canCompile, true);
     assert.equal(result.defaultProfile, 'release');
     assert.deepEqual(result.availableProfiles, [
-        { name: 'debug', fqbn: 'arduino:avr:uno', isDefault: false, isSelected: true,
+        { name: 'debug', fqbn: 'arduino:avr:uno', isDefault: false, isActive: false, isResolved: true,
             dependencies: { platforms: [], libraries: [], issues: [] }, issues: [] },
-        { name: 'release', fqbn: 'esp32:esp32:esp32', isDefault: true, isSelected: false,
+        { name: 'release', fqbn: 'esp32:esp32:esp32', isDefault: true, isActive: false, isResolved: false,
             dependencies: {
                 platforms: [{ id: 'esp32:esp32', version: '3.2.0', indexUrl: 'https://example.test/package.json' }, { id: 'arduino:avr' }],
                 libraries: [{ kind: 'index', name: 'Adafruit NeoPixel', version: '1.12.3' },
@@ -537,7 +566,7 @@ default_profile: release
     assert.ok(!JSON.stringify(result).includes('do-not-export'));
     const defaultResult = inspectProject({ sketchPath: f.sketch }, f.sketch);
     assert.deepEqual(defaultResult.declaredDependencies, result.availableProfiles[1].dependencies);
-    assert.deepEqual(defaultResult.availableProfiles.map(profile => profile.isSelected), [false, true]);
+    assert.deepEqual(defaultResult.availableProfiles.map(profile => profile.isResolved), [false, true]);
 });
 
 test('missing metadata, missing profile selection and explicit unknown profile still expose declarations predictably', (t) => {
@@ -550,7 +579,7 @@ test('missing metadata, missing profile selection and explicit unknown profile s
     for (const profile of [undefined, 'missing']) {
         const result = inspectProject({ sketchPath: f.sketch, ...(profile ? { profile } : {}) }, f.sketch);
         assert.equal(result.availableProfiles.length, 1);
-        assert.equal(result.availableProfiles[0].isSelected, false);
+        assert.equal(result.availableProfiles[0].isResolved, false);
         assert.deepEqual(result.declaredDependencies, { platforms: [], libraries: [], issues: [] });
         assert.equal(result.canCompile, false);
     }
@@ -588,19 +617,22 @@ test('dependency parsing is bounded, reports generic malformed declarations and 
     assert.ok(!JSON.stringify(invalid).includes('private-not-a-list'));
 });
 
-test('profile and dependency limits retain selected/default summaries and report truncation', (t) => {
+test('profile and dependency limits retain default, active and resolved summaries and report truncation', (t) => {
     const f = fixture(t);
     const profiles: Record<string, unknown> = {};
     for (let index = 0; index < 105; index++) { profiles[`p${String(index).padStart(3, '0')}`] = { fqbn: 'arduino:avr:uno' }; }
     profiles.zSelected = { fqbn: 'arduino:avr:uno', libraries: Array.from({ length: 205 }, (_, index) => `Library ${index} (1.0.0)`) };
     profiles.zDefault = { fqbn: 'arduino:avr:uno' };
+    profiles.zActive = { fqbn: 'arduino:avr:nano' };
+    f.config({ compile_profile: 'zActive' });
     profiles['invalid/name'] = { fqbn: 'arduino:avr:uno' };
     f.yaml(JSON.stringify({ profiles, default_profile: 'zDefault' }));
     const result = inspectProject({ sketchPath: f.sketch, profile: 'zSelected' }, f.sketch);
     assert.equal(result.canCompile, true);
     assert.equal(result.availableProfiles.length, 100);
-    assert.equal(result.availableProfiles.find(profile => profile.isSelected)?.name, 'zSelected');
+    assert.equal(result.availableProfiles.find(profile => profile.isResolved)?.name, 'zSelected');
     assert.equal(result.availableProfiles.find(profile => profile.isDefault)?.name, 'zDefault');
+    assert.equal(result.availableProfiles.find(profile => profile.isActive)?.name, 'zActive');
     assert.deepEqual(result.availableProfiles.map(profile => profile.name), result.availableProfiles.map(profile => profile.name).sort());
     assert.equal(result.declaredDependencies.libraries.length, 200);
     assert.ok(result.declaredDependencies.issues.some(issue => issue.code === 'DEPENDENCY_LIST_TRUNCATED'));
@@ -646,8 +678,8 @@ test('aggregate profile dependency metadata has a shared byte budget with explic
     const result = inspectProject({ sketchPath: f.sketch }, f.sketch);
     assert.equal(result.canCompile, true);
     assert.equal(result.availableProfiles.length, 100);
-    assert.deepEqual(result.availableProfiles.find(profile => profile.isSelected)?.dependencies, result.declaredDependencies,
-        'selected profile receives the dependency budget first');
+    assert.deepEqual(result.availableProfiles.find(profile => profile.isResolved)?.dependencies, result.declaredDependencies,
+        'resolved profile receives the dependency budget first');
     assert.ok(result.availableProfiles.some(profile => profile.dependencies.issues.some(issue => issue.code === 'DEPENDENCY_METADATA_TRUNCATED')));
     assert.ok(Buffer.byteLength(JSON.stringify(result)) < 512 * 1024, 'bounded summaries must fit comfortably inside the IPC response limit');
 
