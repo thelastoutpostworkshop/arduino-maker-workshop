@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isAlias, isMap, isScalar, parseDocument, stringify, visit, type Document, type YAMLMap } from 'yaml';
 import { AiBridgeError, type DeclaredDependencies } from './contracts';
@@ -34,6 +34,7 @@ interface ParsedProfileYaml {
 
 interface Snapshot extends ParsedProfileYaml {
     root: string;
+    profilePath: string;
     rootStat: fs.BigIntStats;
     bytes: Buffer;
     text: string;
@@ -140,41 +141,53 @@ function parseYaml(text: string): ParsedProfileYaml {
     return { document, data, ...(isMap(profiles) ? { profiles } : {}) };
 }
 
-/** Preparation performs no writes, and captures bytes plus identities for the final commit check. */
-export function prepareProfileMutation(sketchPath: string, profileName: string, sourceProfile?: string): ProfileMutationPlan {
-    validName(profileName);
-    if (sourceProfile !== undefined) { validName(sourceProfile, false); }
+function assertStillInactive(root: string): void {
+    try { fs.lstatSync(path.join(root, 'sketch.yaml')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return; } throw error; }
+    throw new AiBridgeError('PROFILE_CHANGED', 'Active profiles now exist. Refresh the profiles before editing.');
+}
+
+/** Read exact bytes and identities shared by create, duplicate, preview and update. */
+function readProfileSnapshot(sketchPath: string, inactive = false): Snapshot {
     if (typeof sketchPath !== 'string' || !path.isAbsolute(sketchPath) || /[\x00-\x1f\x7f]/.test(sketchPath)) {
         throw new AiBridgeError('UNSAFE_PROFILE_PATH', 'Profile editing requires an absolute sketch directory.');
     }
     const root = path.resolve(sketchPath);
     try {
         const rootStat = ordinaryRoot(root);
-        const profilePath = path.join(root, 'sketch.yaml');
+        if (inactive) { assertStillInactive(root); }
+        const profilePath = path.join(root, inactive ? 'sketch.yaml.disabled' : 'sketch.yaml');
         const { bytes, stat } = profileFile(profilePath);
-        if (!stat) { assertNoDisabledProfile(root); }
+        if (!stat && !inactive) { assertNoDisabledProfile(root); }
         const text = bytes.toString('utf8');
         if (!Buffer.from(text, 'utf8').equals(bytes) || text.includes('\0')) {
             throw new AiBridgeError('INVALID_PROFILE_YAML', 'sketch.yaml must contain valid UTF-8 text.');
         }
-        const parsed = parseYaml(text);
-        if (parsed.profiles?.has(profileName)) { throw new AiBridgeError('PROFILE_EXISTS', `Profile "${profileName}" already exists. Choose a new name.`); }
-        if (process.platform === 'win32' && parsed.profiles?.items.some(pair => isScalar(pair.key) && typeof pair.key.value === 'string'
-            && pair.key.value.replace(/\.+$/, '').toLowerCase() === profileName.toLowerCase())) {
-            throw new AiBridgeError('PROFILE_EXISTS', 'An existing profile uses the same Windows build-directory name. Choose a name that differs by more than letter case or trailing dots.');
-        }
-        const sourceNode = sourceProfile === undefined ? undefined : parsed.profiles?.get(sourceProfile, true);
-        const source = isMap(sourceNode) ? sourceNode.toJSON() : undefined;
-        if (sourceProfile !== undefined && !record(source)) {
-            throw new AiBridgeError('PROFILE_NOT_FOUND', `Source profile "${sourceProfile}" is missing or is not a profile mapping.`);
-        }
-        const plan = Object.freeze({ profilePath, profileName, ...(sourceProfile ? { sourceProfile } : {}) });
-        snapshots.set(plan, { root, rootStat, bytes, text, stat, ...parsed, ...(source ? { source } : {}) });
-        return plan;
+        return { root, rootStat, profilePath, bytes, text, stat, ...parseYaml(text) };
     } catch (error) {
         if (error instanceof AiBridgeError) { throw error; }
         throw new AiBridgeError('PROFILE_UNREADABLE', 'The sketch profile configuration could not be read safely.');
     }
+}
+
+/** Preparation performs no writes, and captures bytes plus identities for the final commit check. */
+export function prepareProfileMutation(sketchPath: string, profileName: string, sourceProfile?: string): ProfileMutationPlan {
+    validName(profileName);
+    if (sourceProfile !== undefined) { validName(sourceProfile, false); }
+    const snapshot = readProfileSnapshot(sketchPath);
+    if (snapshot.profiles?.has(profileName)) { throw new AiBridgeError('PROFILE_EXISTS', `Profile "${profileName}" already exists. Choose a new name.`); }
+    if (process.platform === 'win32' && snapshot.profiles?.items.some(pair => isScalar(pair.key) && typeof pair.key.value === 'string'
+        && pair.key.value.replace(/\.+$/, '').toLowerCase() === profileName.toLowerCase())) {
+        throw new AiBridgeError('PROFILE_EXISTS', 'An existing profile uses the same Windows build-directory name. Choose a name that differs by more than letter case or trailing dots.');
+    }
+    const sourceNode = sourceProfile === undefined ? undefined : snapshot.profiles?.get(sourceProfile, true);
+    const source = isMap(sourceNode) ? sourceNode.toJSON() : undefined;
+    if (sourceProfile !== undefined && !record(source)) {
+        throw new AiBridgeError('PROFILE_NOT_FOUND', `Source profile "${sourceProfile}" is missing or is not a profile mapping.`);
+    }
+    const plan = Object.freeze({ profilePath: snapshot.profilePath, profileName, ...(sourceProfile ? { sourceProfile } : {}) });
+    snapshots.set(plan, { ...snapshot, ...(source ? { source } : {}) });
+    return plan;
 }
 
 function canonicalFqbn(value: unknown): string {
@@ -266,9 +279,10 @@ function insertProfile(snapshot: Snapshot, name: string, profile: Record<string,
         block({ profiles: { [name]: profile } }));
 }
 
-function unchanged(plan: ProfileMutationPlan, snapshot: Snapshot): void {
+function unchanged(snapshot: Snapshot): void {
     if (!sameIdentity(snapshot.rootStat, ordinaryRoot(snapshot.root))) { throw new AiBridgeError('PROFILE_CHANGED', 'The sketch directory changed before the profile could be saved.'); }
-    const current = profileFile(plan.profilePath);
+    if (path.basename(snapshot.profilePath) === 'sketch.yaml.disabled') { assertStillInactive(snapshot.root); }
+    const current = profileFile(snapshot.profilePath);
     if (!snapshot.stat) { assertNoDisabledProfile(snapshot.root); }
     if (Boolean(current.stat) !== Boolean(snapshot.stat) || (current.stat && snapshot.stat && !sameFile(current.stat, snapshot.stat)) || !current.bytes.equals(snapshot.bytes)) {
         throw new AiBridgeError('PROFILE_CHANGED', 'sketch.yaml changed before the profile could be saved. Request fresh context and try again.');
@@ -295,12 +309,55 @@ export function commitProfileMutation(plan: ProfileMutationPlan, options: {
         ({ profile, notes } = generatedProfile(options.generatedProfile, options.expectedFqbn));
     }
     const updated = insertProfile(snapshot, plan.profileName, profile);
+    const expected = { ...snapshot.data, profiles: { ...(record(snapshot.data.profiles) ? snapshot.data.profiles : {}), [plan.profileName]: profile } };
+    publish(snapshot, validatedBytes(updated, expected), options.assertCurrent, notes);
+    snapshots.delete(plan);
+    return { profilePath: plan.profilePath, profileName: plan.profileName, ...(plan.sourceProfile ? { sourceProfile: plan.sourceProfile } : {}),
+        fqbn: profile.fqbn as string, dependencies: inspectDeclaredDependencies(profile), notes };
+}
+
+/** Keep raw YAML private to the edit engine. The preview binds a single existing file and its exact replacement. */
+export function openProfileForEdit(sketchPath: string, profile: string, inactive: boolean) {
+    validName(profile);
+    const snapshot = readProfileSnapshot(sketchPath, inactive);
+    const map = snapshot.profiles?.get(profile, true);
+    const root = snapshot.document.contents;
+    const source = record(snapshot.data.profiles) ? snapshot.data.profiles[profile] : undefined;
+    if (!snapshot.stat || !isMap(root) || !isMap(map) || !record(source)) {
+        throw new AiBridgeError('PROFILE_NOT_FOUND', 'Select an existing named profile to edit.');
+    }
+    canonicalFqbn(source.fqbn);
+    const { rootStat, stat } = snapshot;
+    const identity = [snapshot.profilePath, profile, rootStat.dev, rootStat.ino, rootStat.birthtimeNs,
+        stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs, stat.size].map(String);
+    return {
+        root, map, text: snapshot.text, source, data: snapshot.data,
+        prepare(updated: string) {
+            canonicalFqbn(source.fqbn);
+            const bytes = validatedBytes(updated, snapshot.data);
+            const fingerprint = createHash('sha256').update(JSON.stringify(identity)).update(snapshot.bytes).update(bytes).digest('hex');
+            return {
+                fingerprint,
+                commit(assertCurrent: () => void) {
+                    assertCurrent();
+                    publish(snapshot, bytes, assertCurrent, []);
+                },
+            };
+        },
+    };
+}
+
+function validatedBytes(updated: string, expected: Record<string, unknown>): Buffer {
     const bytes = Buffer.from(updated, 'utf8');
     if (bytes.length > MAX_PROFILE_YAML_BYTES) { throw new AiBridgeError('PROFILE_TOO_LARGE', 'The updated sketch.yaml would exceed 256 KiB.'); }
     const parsed = parseYaml(updated);
-    const expected = { ...snapshot.data, profiles: { ...(record(snapshot.data.profiles) ? snapshot.data.profiles : {}), [plan.profileName]: profile } };
-    if (!isDeepStrictEqual(parsed.data, expected)) { throw new AiBridgeError('INVALID_PROFILE_EDIT', 'The new profile cannot be inserted without changing existing YAML values.'); }
-    unchanged(plan, snapshot);
+    if (!isDeepStrictEqual(parsed.data, expected)) { throw new AiBridgeError('INVALID_PROFILE_EDIT', 'This change cannot be made without affecting unrelated YAML values.'); }
+    return bytes;
+}
+
+function publish(snapshot: Snapshot, bytes: Buffer, assertCurrent: () => void, notes: string[]): void {
+    unchanged(snapshot);
+    if (bytes.equals(snapshot.bytes)) { return; }
     const temporary = path.join(snapshot.root, `.sketch.yaml.ai-profile-${randomUUID()}.tmp`);
     let owned: fs.BigIntStats | undefined;
     try {
@@ -314,21 +371,18 @@ export function commitProfileMutation(plan: ProfileMutationPlan, options: {
             owned = fs.fstatSync(fd, { bigint: true });
         } finally { fs.closeSync(fd); }
         // Keep the final context/content checks and publication synchronous.
-        options.assertCurrent();
-        unchanged(plan, snapshot);
+        assertCurrent();
+        unchanged(snapshot);
         const staged = profileFile(temporary);
         if (!staged.stat || !sameFile(owned, staged.stat) || !staged.bytes.equals(bytes)) {
             throw new AiBridgeError('PROFILE_CHANGED', 'The staged profile changed before it could be saved.');
         }
-        if (snapshot.stat) { fs.renameSync(temporary, plan.profilePath); }
+        if (snapshot.stat) { fs.renameSync(temporary, snapshot.profilePath); }
         else {
-            fs.linkSync(temporary, plan.profilePath);
+            fs.linkSync(temporary, snapshot.profilePath);
             try { fs.unlinkSync(temporary); }
             catch { notes.push('The profile was saved, but cleanup of its temporary file could not be confirmed.'); }
         }
-        snapshots.delete(plan);
-        return { profilePath: plan.profilePath, profileName: plan.profileName, ...(plan.sourceProfile ? { sourceProfile: plan.sourceProfile } : {}),
-            fqbn: profile.fqbn as string, dependencies: inspectDeclaredDependencies(profile), notes };
     } catch (error) {
         if (error instanceof AiBridgeError) { throw error; }
         throw new AiBridgeError('PROFILE_WRITE_FAILED', 'The profile could not be saved; no replacement will be retried automatically.');

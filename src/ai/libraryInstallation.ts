@@ -126,7 +126,7 @@ function versions(inventory: LibraryVersion[], name: string): string[] {
     return [...new Set(matchingLibraries(inventory, name).flatMap(library => library.version === undefined ? [] : [library.version]))].sort();
 }
 
-function verifyIndexedRelease(value: unknown, library: string, version: string): void {
+export function verifyIndexedRelease(value: unknown, library: string, version: string): void {
     const data = completeMetadata(value);
     if (data.status !== 'success' && data.status !== 'failed') { return invalidOutput(); }
     const matches = (data.libraries === undefined ? [] : list(data.libraries)).map(record).filter(entry => text(entry.name) === library);

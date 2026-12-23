@@ -177,6 +177,30 @@ function selectionResult(): ProfileSelectionResult {
         changed: true, durationMs: 1, notes: ['value private password'] };
 }
 
+test('profile edits reject dirty, busy, untrusted and stale contexts before touching the file', async () => {
+    const input = { sketchPath: '/sketch', profile: 'dev', makeDefault: true };
+    let busy = true, dirty = false, trusted = true, revision = 1;
+    const f = fixture({ isProfileEditBusy: () => busy, isTrusted: () => trusted, revision: () => revision,
+        hasUnsavedSketchDocuments: () => dirty });
+    f.target.resolvedProfile = 'dev';
+    f.target.profilePath = '/sketch/sketch.yaml';
+    const preview = (progress = () => {}) => f.handler('preview_build_profile_changes', input, new AbortController().signal, progress);
+    await assert.rejects(preview(), code('BUSY'));
+    busy = false;
+    dirty = true;
+    await assert.rejects(preview(), code('UNSAVED_DOCUMENTS'));
+    dirty = false;
+    await assert.rejects(preview(() => { revision++; }), code('STALE_INPUT'));
+    trusted = false;
+    await assert.rejects(preview(), code('WORKSPACE_UNTRUSTED'));
+    trusted = true;
+    await assert.rejects(f.handler('update_build_profile', {
+        sketchPath: input.sketchPath, profile: input.profile, previewId: '12345678-1234-1234-1234-123456789012',
+    }, new AbortController().signal, () => {}), code('STALE_PREVIEW'));
+    await call(f, 'list_ports');
+    assert.equal(f.compiles(), 0);
+});
+
 test('profile selection routes the exact requested profile without CLI and preserves its committed result', async () => {
     let revision = 0, selections = 0;
     const inspected: (string | undefined)[] = [];

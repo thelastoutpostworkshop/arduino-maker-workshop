@@ -1,5 +1,40 @@
 # MCP verification
 
+## Existing profile edits and firmware path removal
+
+### Automated checks
+
+- [x] Verify the preview and update schemas, authenticated IPC and packaged
+  bridge. Reject unsafe options, raw compiler commands and unreviewed edits.
+- [x] Verify full board configurations, exact package versions and indexed
+  library pins. Reject incomplete, incompatible or changed metadata.
+- [x] Exercise atomic saves, YAML formatting and comment preservation,
+  credential filtering, stale previews, unsaved edits and profile isolation.
+- [x] Test profile refresh, build invalidation, the path removal checkbox,
+  conflicting text drafts and board option loading in Profiles Manager.
+- [x] Exercise path mapping on manual and MCP compiles, existing flags,
+  cancellation and unsupported toolchains.
+
+### Local Arduino CLI checks
+
+- [x] Preview and apply PSRAM, CPU frequency, partition, default profile,
+  macro and path changes on a temporary ESP32-S3 profile using 3.3.12.
+  Check the No OTA label, comments and explicit Home selection.
+- [x] Compile in a directory with spaces and check that the generated binary
+  contains a remapped sketch filename, keeps existing definitions and omits
+  the local user directory. Check the ELF for remaining metadata paths.
+
+### Manual checks with an AI client
+
+- [ ] Try the [profile prompts](AI_PROMPTS.md#review-and-change-an-existing-build-profile)
+  on a saved sketch. Compare the preview and saved diff. Confirm selection,
+  status bar, default profile, version pins and flags in Profiles Manager.
+- [ ] Change a comment between preview and apply. Confirm the client reports
+  a stale preview and preserves the external change.
+- [ ] Try the [path removal prompts](AI_PROMPTS.md#check-for-local-paths-before-sharing-firmware).
+  Compare a clean assistant build with a manual one. Inspect loadable paths
+  separately from debug strings and verify that another profile is unaffected.
+
 ## Event-based serial capture
 
 ### Automated checks

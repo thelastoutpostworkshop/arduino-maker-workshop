@@ -81,7 +81,7 @@ const boardToUpdate = computed(() => {
         <v-tooltip location="right">
             <template #activator="{ props }">
                 <v-list-item :disabled="store.projectStatus?.status != ARDUINO_ERRORS.NO_ERRORS" v-bind="props" prepend-icon="mdi-application-array-outline"
-                    :to="{ name: 'profiles-manager' }" router>
+                    :to="{ name: 'profiles-manager' }" data-testid="nav-profiles-manager" router>
                     Profiles Manager
                 </v-list-item>
             </template>

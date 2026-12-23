@@ -132,7 +132,8 @@ async function fixture() {
         query: async query => {
             queries.push(query);
             if (query.kind === 'boardDetails') {
-                return { fqbn: 'arduino:avr:uno', name: 'Uno', config_options: [
+                return { fqbn: 'arduino:avr:uno', name: 'Uno', version: '1.8.6',
+                    build_properties: ['compiler.c.extra_flags=', 'compiler.cpp.extra_flags='], config_options: [
                     { option: 'clock', option_label: 'Clock', values: [
                         { value: 'default', value_label: 'Default clock', selected: true },
                         { value: 'slow', value_label: 'Slow clock' },
@@ -349,6 +350,43 @@ async function fixture() {
     };
 }
 
+test('packaged MCP previews, applies once and invalidates a changed build profile', async () => {
+    const f = await fixture();
+    try {
+        await f.addProfile();
+        const profilePath = path.join(f.sketchPath, 'sketch.yaml');
+        const original = await fs.readFile(profilePath, 'utf8');
+        const target = { sketchPath: f.sketchPath, profile: 'release' };
+        const proposed = { ...target, defines: { DEV: '1' }, removeLocalPaths: true, makeDefault: true };
+        const response = await f.request(2, 'tools/call', { name: 'preview_build_profile_changes', arguments: proposed });
+        assert.equal(response.result.isError, false, JSON.stringify(response));
+        const { applied, previewId, changes } = response.result.structuredContent;
+        assert.equal(applied, false);
+        assert.ok(changes.length >= 3);
+        assert.equal(await fs.readFile(profilePath, 'utf8'), original);
+        const update = { name: 'update_build_profile', arguments: { ...target, previewId } };
+        const committed = await f.request(3, 'tools/call', update);
+        assert.equal(committed.result.structuredContent.applied, true, JSON.stringify(committed));
+        const changed = await fs.readFile(profilePath, 'utf8');
+        assert.match(changed, /remove_local_paths: true/);
+        assert.match(changed, /-DDEV=1/);
+        const current = inspectProject(target, f.sketchPath);
+        assert.equal(current.removeLocalPaths, true);
+        assert.equal(current.defaultProfile, 'release');
+        assert.equal(current.buildProperties.length, 2);
+        const repeated = await f.request(4, 'tools/call', update);
+        assert.equal(repeated.result.structuredContent.error.code, 'STALE_PREVIEW');
+        const next = await f.request(5, 'tools/call', { name: 'preview_build_profile_changes', arguments: { ...target, removeLocalPaths: false } });
+        const edited = changed + '# concurrent edit\n';
+        await fs.writeFile(profilePath, edited);
+        const stale = await f.request(6, 'tools/call', { name: 'update_build_profile',
+            arguments: { ...target, previewId: next.result.structuredContent.previewId } });
+        assert.equal(stale.result.structuredContent.error.code, 'STALE_PREVIEW');
+        assert.equal(await fs.readFile(profilePath, 'utf8'), edited);
+        assert.equal(f.compiles(), 0);
+    } finally { await f.close(); }
+});
+
 test('packaged bridge creates and duplicates explicit build profiles and preserves backend failure details', async () => {
     const f = await fixture();
     try {
@@ -438,7 +476,7 @@ test('standalone packaged bridge reaches extension operations and reports compil
     const f = await fixture();
     try {
         const tools = await f.request(2, 'tools/list');
-        assert.equal(tools.result.tools.length, 26);
+        assert.equal(tools.result.tools.length, 28);
         const context = await f.request(3, 'tools/call', { name: 'get_project_context', arguments: { sketchPath: f.sketchPath } });
         assert.equal(context.result.structuredContent.fqbn, 'arduino:avr:uno');
         const compile = await f.request(4, 'tools/call', { name: 'compile_sketch', arguments: { sketchPath: f.sketchPath }, _meta: { progressToken: 'compile-progress' } });

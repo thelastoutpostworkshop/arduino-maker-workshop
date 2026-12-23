@@ -95,6 +95,7 @@ export function describeCompileInputChange(before: ProjectInspection, after: Pro
     if (before.resolvedProfile !== after.resolvedProfile) { return 'The selected build profile changed.'; }
     if (before.fqbn !== after.fqbn) { return 'The board or board options changed.'; }
     if (before.buildPath !== after.buildPath) { return 'The build output path changed.'; }
+    if (before.removeLocalPaths !== after.removeLocalPaths) { return 'The firmware path mapping setting changed.'; }
     if (before.compileArgs.includes('--optimize-for-debug') !== after.compileArgs.includes('--optimize-for-debug')) {
         return 'The debug optimization setting changed.';
     }
@@ -450,6 +451,7 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
     let protocol: string | undefined;
     let programmer: string | undefined;
     const buildProperties: string[] = [];
+    const removeLocalPaths = profile && optionalBoolean(profile, 'remove_local_paths', issues);
     if (profile) {
         fqbn = optionalString(profile, 'fqbn', 'Profile FQBN', issues);
         port = optionalString(profile, 'port', 'Profile port', issues) ?? defaultPort;
@@ -566,6 +568,7 @@ export function inspectProject(input: InspectionInput, activeSketchPath: string)
         ...(programmer ? { programmer } : {}),
         buildPath,
         buildProperties,
+        ...(removeLocalPaths ? { removeLocalPaths: true } : {}),
         compileArgs,
         fingerprint,
         buildFingerprint,

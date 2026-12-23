@@ -33,6 +33,7 @@ import { parseProfileCompilation, readProfileCompilationOutput } from './ai/prof
 import { findProfilePlatformIndexes } from './ai/profileIndexes';
 import { selectBuildProfile } from './ai/profileSelection';
 import { findUnsavedCompileInput } from './ai/projectInspection';
+import { mapFirmwarePaths } from './firmwarePathMapping';
 
 const CPP_PROPERTIES: string = "c_cpp_properties.json";
 
@@ -106,6 +107,10 @@ export class ArduinoCLI {
 
 	public getBuildPath(): string {
 		return this.cliArgs.getBuildPath();
+	}
+
+	public isProfileEditBusy(): boolean {
+		return this.compileOrUploadRunning || this.packageOperations > 0;
 	}
 
 	// Determine if the arduino-cli is ready to be used
@@ -596,8 +601,8 @@ export class ArduinoCLI {
 		if (action === 'create') {
 			if (!this.arduinoCLIPath) { throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready.'); }
 			if (!target.canCompile || !this.isAssistantCompilePlan(target)) { throw new AiBridgeError('INVALID_TARGET', 'Select a valid board or existing profile before creating a build profile.'); }
-			if (target.buildProperties.length || target.compileArgs.includes('--optimize-for-debug')) {
-				throw new AiBridgeError('UNSUPPORTED_PROFILE_BUILD', 'Arduino CLI profile export does not preserve build-property overrides or debug optimization. Remove these overrides before creating a profile, or duplicate an existing profile to preserve its configuration.');
+			if (target.buildProperties.length || target.removeLocalPaths || target.compileArgs.includes('--optimize-for-debug')) {
+				throw new AiBridgeError('UNSUPPORTED_PROFILE_BUILD', 'Arduino CLI profile export does not preserve build-property overrides, path mapping or debug optimization. Remove these overrides before creating a profile, or duplicate an existing profile to preserve its configuration.');
 			}
 		}
 		this.compileOrUploadRunning = true;
@@ -1475,6 +1480,24 @@ export class ArduinoCLI {
 		}
 	}
 
+	/** Resolve the selected profile's actual toolchain without touching the sketch's build output. */
+	private async prepareMappedCompile(args: string[], profile: string, sketchPath: string, buildPath: string,
+		localLibraries: string[], signal: AbortSignal): Promise<string[]> {
+		const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'amw-path-map-'));
+		try {
+			compileOutputView?.setStatus('info', 'Resolving source paths for this profile...');
+			const properties = await this.runAssistantDiscovery([
+				'compile', '--profile', profile, '--show-properties=unexpanded', '--json', '--no-color', '--build-path', scratch,
+				...(args.includes('--optimize-for-debug') ? ['--optimize-for-debug'] : []), sketchPath,
+			], signal, sketchPath, 2 * 1024 * 1024);
+			return mapFirmwarePaths(args, {
+				properties, sketchPath, buildPath, localLibraries, userDirectory: this.arduinoConfig.userDirectory(),
+			});
+		} finally {
+			try { fs.rmdirSync(scratch); } catch { /* Only remove the empty directory created for this query. */ }
+		}
+	}
+
 	/** The bridge passes an inspected plan, never client-provided executable/argv. */
 	public async compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
 		checkCurrent: () => string | undefined, compileLogs: CompileLogStore): Promise<AiOperationResult> {
@@ -1534,15 +1557,24 @@ export class ArduinoCLI {
 						if (change) {
 							throw new AiBridgeError('STALE_TARGET', `Compilation stopped before Arduino CLI launched. ${change} Request fresh context and compile again.`);
 						}
+						let args = target.compileArgs;
+						if (target.removeLocalPaths) {
+							if (!target.resolvedProfile) { throw new AiBridgeError('INVALID_TARGET', 'Remove local paths requires a build profile.'); }
+							progress({ message: 'Resolving source paths for this profile...' });
+							args = await this.prepareMappedCompile(args, target.resolvedProfile, target.sketchPath, target.buildPath,
+								target.declaredDependencies.libraries.flatMap(lib => lib.kind === 'local' ? [lib.directory] : []), controller.signal);
+							const changed = checkCurrent();
+							if (changed) { throw new AiBridgeError('STALE_TARGET', changed); }
+						}
 						compileOutputView?.setStatus('info', 'Starting assistant compilation...');
-						compileOutputView?.showCommand(this.arduinoCLIPath, target.compileArgs.map((arg) => redactText(arg, sensitiveValues)));
+						compileOutputView?.showCommand(this.arduinoCLIPath, args.map((arg) => redactText(arg, sensitiveValues)));
 						const log = compileLogs.begin(target.sketchPath, operationId);
 						const append = (text: string) => {
 							log.append(text);
 							this.arduinoCLIChannel.append(text);
 							compileOutputView?.append(text);
 						};
-						const execution = await runProcess(this.arduinoCLIPath, target.compileArgs, {
+						const execution = await runProcess(this.arduinoCLIPath, args, {
 							cwd: target.sketchPath, signal: controller.signal, sensitiveValues, maxOutputBytes: 64 * 1024,
 							maxLineBytes: COMPILE_LINE_BYTES,
 							onStdout: text => { output.stdout(text); append(text); },
@@ -1579,7 +1611,7 @@ export class ArduinoCLI {
 			if (staleMessage) { this.arduinoCLIChannel.appendLine(message); }
 			progress({ message });
 			if (status === 'success' && this.isCurrentAssistantTarget(target)) {
-				try { this.createIntellisenseFile(result.stdout); } catch (error) {
+				try { this.createIntellisenseFile(result.stdout, target.removeLocalPaths); } catch (error) {
 					arduinoExtensionChannel.appendLine(`Assistant compile: IntelliSense update failed: ${redactText(error instanceof Error ? error.message : String(error), sensitiveValues)}`);
 				}
 			}
@@ -1647,6 +1679,7 @@ export class ArduinoCLI {
 			&& path.relative(this.getBuildPath(), target.buildPath) === ''
 			&& this.getDebugTarget().fqbn === target.fqbn && currentProfile === target.resolvedProfile
 			&& arduinoProject.optimizeForDebug() === target.compileArgs.includes('--optimize-for-debug')
+			&& Boolean(currentProfile && arduinoYaml.getProfileRemoveLocalPaths(currentProfile)) === Boolean(target.removeLocalPaths)
 			&& JSON.stringify(currentProfile ? arduinoYaml.getProfileBuildProperties(currentProfile) : []) === JSON.stringify(target.buildProperties);
 	}
 
@@ -1781,8 +1814,25 @@ export class ArduinoCLI {
 						compileOutputView?.setStatus('canceled', 'Compilation cancelled by user.');
 					});
 
+					const getArgs = () => this.cliArgs.getCompileCommandArguments(false, clean, arduinoProject.isConfigurationRequired(), createBuildProfile);
+					const profileName = !createBuildProfile && arduinoYaml.status() === PROFILES_STATUS.ACTIVE ? arduinoYaml.getProfileName() : undefined;
+					let args = getArgs();
+					const removeLocalPaths = Boolean(profileName && arduinoYaml.getProfileRemoveLocalPaths(profileName));
+					if (args.length && profileName && removeLocalPaths) {
+						this.setBuildResult(false);
+						const profile = arduinoYaml.getProfile(profileName);
+						const localLibraries = profile?.libraries?.flatMap(lib => typeof lib === 'object' && lib?.dir ? [lib.dir] : []) ?? [];
+						const originalArgs = args;
+						args = await this.prepareMappedCompile(originalArgs, profileName, arduinoProject.getProjectPath(), this.getBuildPath(),
+							localLibraries, controller.signal);
+						if (arduinoYaml.status() !== PROFILES_STATUS.ACTIVE || arduinoYaml.getProfileName() !== profileName ||
+							JSON.stringify(arduinoYaml.getProfile(profileName)) !== JSON.stringify(profile) ||
+							JSON.stringify(getArgs()) !== JSON.stringify(originalArgs)) {
+							throw new AiBridgeError('STALE_TARGET', 'The build profile changed while resolving source paths. Compile again.');
+						}
+					}
 					const output = await arduinoCLI.runArduinoCommand(
-						() => this.cliArgs.getCompileCommandArguments(false, clean, arduinoProject.isConfigurationRequired(), createBuildProfile),
+						() => args,
 						"CLI: Failed to compile project",
 						{ caching: CacheState.NO, ttl: 0 },
 						true,
@@ -1797,7 +1847,7 @@ export class ArduinoCLI {
 					compileOutputView?.setStatus('success', successMsg || 'Compilation completed successfully.');
 
 					if (!createBuildProfile) {
-						this.createIntellisenseFile(output);
+						this.createIntellisenseFile(output, removeLocalPaths);
 						return "";
 					}
 
@@ -1808,6 +1858,7 @@ export class ArduinoCLI {
 			return output || "";
 		} catch (error) {
 			this.setBuildResult(false);
+			if (!controller.signal.aborted && error instanceof AiBridgeError) { compileOutputView?.appendInfo(error.message + '\n'); }
 			compileOutputView?.setStatus(controller.signal.aborted ? 'canceled' : 'failure', controller.signal.aborted ? 'Compilation cancelled by user.' : 'Compilation failed.');
 		} finally {
 			compileStatusBarItem.text = compileStatusBarNotExecuting;
@@ -2595,7 +2646,7 @@ export class ArduinoCLI {
 		}
 	}
 
-	private createIntellisenseFile(output: string) {
+	private createIntellisenseFile(output: string, removeLocalPaths = false) {
 		const includePathsForIntelissense = new Set<string>();
 		const includePathsForArduinoSearch = new Set<string>();
 		let compilerPath = '';
@@ -2648,7 +2699,8 @@ export class ArduinoCLI {
 			for (const entry of compileInfo) {
 				const entryArgs = this.getCompilerArgsFromEntry(entry, includePathsForIntelissense, includePathsForArduinoSearch);
 				if (entryArgs.length > 0) {
-					compilerArgs = entryArgs;
+					// Generated path maps are for compiler output only. Keep them out of the saved editor configuration.
+					compilerArgs = removeLocalPaths ? entryArgs.filter(arg => !arg.startsWith('-ffile-prefix-map=')) : entryArgs;
 					compilerPath = entryArgs[0]; // Take the first argument
 					break; // Stop after finding the first valid entry
 				}

@@ -62,6 +62,8 @@ which tools to use for the request.
 | `create_build_profile` | Compiles a target and saves its board options and pinned dependencies as a new profile. |
 | `duplicate_build_profile` | Copies an existing profile's declared settings without compiling. |
 | `select_build_profile` | Makes an existing profile active in Arduino Home. |
+| `preview_build_profile_changes` | Checks proposed settings for one existing profile and returns a field-by-field preview. |
+| `update_build_profile` | Rechecks and saves the exact preview in `sketch.yaml`, preserving unrelated settings and comments. |
 | `compile_sketch` | Builds a sketch, with an optional clean build, and reports diagnostics, memory usage, and dependencies when available. Lists new or changed artifacts for a current build. |
 | `get_compile_log` | Reads errors, warnings, diagnostics for a file, the last lines, or a compiler command from the latest assistant build without rebuilding. |
 | `upload_sketch` | Uploads a current AI build over a detected local serial port. |
@@ -113,7 +115,7 @@ it to that request only.
 - **Create** from the current target or an existing profile. Creation pins
   versions from a successful compilation and can fetch dependencies. It
   requires complete version information for indexed dependencies and rejects
-  local dependencies, custom build properties, and debug optimization. It
+  local dependencies, custom build properties, path remapping, and debug optimization. It
   omits the upload port and programmer settings.
 - **Duplicate** to copy an existing profile, including any declared port,
   programmer, or custom build properties. Compile the copy to verify it builds.
@@ -128,6 +130,62 @@ On Windows, avoid trailing dots and names that differ only by case.
 Dependency checks use standard Arduino CLI installations. They report declared
 requirements, so a dependency listed as missing may still be available to a
 build through its separate profile cache.
+
+### Edit an existing profile
+
+Save the sketch and enable build profiles. Ask for a preview with the exact
+profile name. Review the changed fields, effective option labels and warnings
+before asking the assistant to apply the preview. For example, a partition
+layout may disable over-the-air updates or change the space available for data.
+
+| Preview field | Behavior |
+| --- | --- |
+| `boardOptions` | Set option IDs to exact value IDs. A null value restores the board default. The board model stays the same. |
+| `defines` | Add or change simple C and C++ macros with numeric or identifier values written as strings. Null removes a macro. Existing unrelated flags stay in place. |
+| `buildProperties` | Replace `compiler.c.extra_flags`, `compiler.cpp.extra_flags` or `compiler.S.extra_flags` with supported space-separated compiler flags. Null removes the override. |
+| `libraries` and `platforms` | Change up to eight existing indexed pins of each kind by exact library name or platform ID and version. Local library paths and package index URLs are preserved. |
+| `makeDefault` | True sets the YAML default. False clears it only if this profile is the default. A Home selection that follows the default will follow this change. Explicit Home selections stay in place. |
+| `removeLocalPaths` | Turn compiler path remapping on or off for this profile. |
+
+Use `defines` to preserve other flags. Direct property edits replace the whole
+value and accept simple `-D`, `-U`, optimization, debug, warning and language
+standard flags. For example, `-Wall -O2` is supported. Edit C or C++ flags
+separately from `defines`. Use Profiles Manager for more complex flag syntax.
+
+Board option and flag edits require the matching board package in the
+standard Arduino CLI installation, including the exact version if pinned.
+A profile's isolated installation can differ. Version-only changes are
+checked against configured indexes. CLI queries may refresh indexes.
+Neither tool installs packages, compiles or uploads. Compile after saving to
+verify the selected versions and compiler settings together.
+
+The assistant applies changes with the same sketch, profile and `previewId`.
+A preview with no changes needs no save. The latest 16 pending previews are
+kept in memory in the connected window. Saving invalidates other previews
+of the same sketch. Switching sessions or changing the files, configuration
+or verified settings can require a new preview. Unsupported YAML layouts,
+including aliases, anchors and multiline values being edited, are rejected
+to protect unrelated content.
+
+### Remove local paths from firmware
+
+In **Profiles Manager**, open the profile's **Build Properties** and check
+**Remove local paths from firmware**. You can also ask an assistant to preview
+and save this change. Only `remove_local_paths: true` is stored in the profile.
+The option is off by default.
+
+Both manual and assistant compiles resolve the selected platform and generate
+GCC `-ffile-prefix-map` flags for the sketch, build directory, libraries and
+toolchain at build time. Existing compiler flags are preserved. This requires
+a compatible GCC toolchain and recipes using the compiler extra flags.
+An unsupported platform can fail the build. Turn the option off for that
+profile if you need the original paths for debugging.
+
+Path remapping can change `__FILE__` and debugger source references. Literal
+strings and precompiled libraries can still contain absolute paths. Build
+logs and local build artifacts can also contain them. Before sharing an ESP32
+build, use [firmware analysis](#analyze-esp32-firmware) to check the loadable
+sections and debug metadata separately.
 
 ### Compilation
 

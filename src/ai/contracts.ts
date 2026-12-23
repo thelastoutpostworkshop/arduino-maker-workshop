@@ -57,6 +57,7 @@ export interface ProjectInspection {
     programmer?: string;
     buildPath: string;
     buildProperties: string[];
+    removeLocalPaths?: boolean;
     compileArgs: string[];
     fingerprint: string;
     buildFingerprint: string;
@@ -128,6 +129,16 @@ export interface ProfileMutationResult {
     };
     error?: AiIssue;
     notes: string[];
+}
+
+export interface ProfileEdits {
+    boardOptions?: Record<string, string | null>;
+    defines?: Record<string, string | null>;
+    buildProperties?: Record<string, string | null>;
+    libraries?: Record<string, string>;
+    platforms?: Record<string, string>;
+    makeDefault?: boolean;
+    removeLocalPaths?: boolean;
 }
 
 export interface SelectBuildProfileRequest {
@@ -217,7 +228,8 @@ export interface CompileLogSummary {
     notes: string[];
 }
 
-export interface AiToolInput extends InspectionInput, Partial<CompileLogRequest> {
+export interface AiToolInput extends InspectionInput, Partial<CompileLogRequest>, ProfileEdits {
+    previewId?: string;
     name?: string;
     sourceProfile?: string;
     query?: string;
@@ -277,7 +289,8 @@ export type AiToolName = 'get_project_context' | 'list_boards' | 'list_ports' | 
     'get_board_details' | 'search_libraries' | 'list_examples' | 'compile_sketch' | 'get_compile_log' | 'decode_esp32_backtrace' | 'install_library' |
     'search_platforms' | 'install_platform' |
     'capture_serial_output' | 'reset_and_capture_serial' | 'start_serial_monitor' | 'stop_serial_monitor' | 'upload_sketch' |
-    'create_build_profile' | 'duplicate_build_profile' | 'select_build_profile';
+    'create_build_profile' | 'duplicate_build_profile' | 'select_build_profile' |
+    'preview_build_profile_changes' | 'update_build_profile';
 
 export type AiToolHandler = (
     name: AiToolName,

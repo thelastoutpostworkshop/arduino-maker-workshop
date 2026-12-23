@@ -101,6 +101,8 @@ profiles:
 
 This is useful for compiling variants of the same sketch with different `#define` values. The extension also adds these defines to the generated C/C++ IntelliSense configuration.
 
+In **Profiles Manager**, enable **Remove local paths from firmware** under a profile's build properties to remap source paths when compiling with compatible GCC toolchains. This stores `remove_local_paths: true` in the profile. The extension detects local directories at build time and adds `-ffile-prefix-map` to the existing compiler flags. Precompiled libraries and literal strings can still contain paths. Remapping can affect debugger source lookup.
+
 Profile-specific pre-build and post-build commands are not supported. The `arduinoMakerWorkshop.preCompileScript` setting described above applies to all compilations, including those using a build profile.
 
 ### Arduino Code Snippets

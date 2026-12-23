@@ -223,6 +223,13 @@ export class VueWebviewPanel {
                     case ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_BUILD_PROPERTIES:
                         arduinoYaml.updateProfileBuildProperties(message.payload);
                         break;
+                    case ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_REMOVE_LOCAL_PATHS: {
+                        const saved = arduinoYaml.updateProfileRemoveLocalPaths(message.payload);
+                        const errorMessage = saved ? '' : arduinoYaml.getLastError();
+                        sendBuildProfiles();
+                        VueWebviewPanel.sendMessage({ command: message.command, payload: message.payload, errorMessage });
+                        break;
+                    }
                     case ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_FQBN:
                         arduinoYaml.updateProfileFqbn(message.payload);
                         break;

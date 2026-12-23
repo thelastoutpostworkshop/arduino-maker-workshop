@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import type { FirmwareTestCase, FirmwareTestRequest } from './contracts';
+import type { FirmwareTestCase, FirmwareTestRequest, ProfileEdits } from './contracts';
 import { AiBridgeError, COMPILE_LOG_FILTERS, MAX_COMPILE_LOG_BYTES, type AiToolInput, type AiToolName, type SerialCaptureRequest, type SerialMonitorStartRequest, type SerialMonitorStopRequest, type UploadRequest, type CreateBuildProfileRequest, type DuplicateBuildProfileRequest, type SelectBuildProfileRequest } from './contracts';
 
 export const AI_TOOL_NAMES: readonly AiToolName[] = [
@@ -21,6 +21,8 @@ export const AI_TOOL_NAMES: readonly AiToolName[] = [
     'create_build_profile',
     'duplicate_build_profile',
     'select_build_profile',
+    'preview_build_profile_changes',
+    'update_build_profile',
 ];
 
 export const BUILD_PROFILE_NAME_PATTERN = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$(?![\\s\\S])';
@@ -181,6 +183,61 @@ function record(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+export const PROFILE_EDIT_KEYS: readonly (keyof ProfileEdits)[] = [
+    'boardOptions', 'defines', 'buildProperties', 'platforms', 'libraries', 'makeDefault', 'removeLocalPaths',
+];
+export const PROFILE_FLAG_PROPERTIES = ['compiler.c.extra_flags', 'compiler.cpp.extra_flags', 'compiler.S.extra_flags'] as const;
+export const PROFILE_DEFINE_PATTERN = '^[A-Za-z_][A-Za-z0-9_]{0,127}$';
+export const PROFILE_VALUE_PATTERN = '^(?:[A-Za-z_][A-Za-z0-9_]*|[-+]?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+(?:\\.[0-9]+)?(?:[Ee][-+]?[0-9]+)?)[uUlLfF]*)$';
+export const BOARD_OPTION_PATTERN = '^[A-Za-z0-9_.+-]{1,128}$';
+const macroName = new RegExp(PROFILE_DEFINE_PATTERN);
+const macroValue = new RegExp(PROFILE_VALUE_PATTERN);
+const boardOption = new RegExp(BOARD_OPTION_PATTERN);
+
+function validFlag(flag: string): boolean {
+    if (flag.startsWith('-U')) { return macroName.test(flag.slice(2)); }
+    if (flag.startsWith('-D')) {
+        const [name, value, ...extra] = flag.slice(2).split('=');
+        return !extra.length && macroName.test(name) && (value === undefined || macroValue.test(value));
+    }
+    return /^-(?:O(?:[0-3gsz]|fast)?|g[0-3]?|W(?:all|extra|error|pedantic|no-[A-Za-z0-9-]+)|std=(?:gnu|c)(?:\+\+)?[0-9]{2})$/.test(flag);
+}
+
+/** Only bounded typed edits are accepted, never arbitrary YAML, commands, recipes or response files. */
+export function profileEdits(input: ProfileEdits): ProfileEdits {
+    const edits: ProfileEdits = {};
+    const invalid = (): never => { throw new AiBridgeError('INVALID_ARGUMENTS', 'Specify valid board options, simple defines, supported compiler flags, indexed versions or profile switches.'); };
+    for (const key of PROFILE_EDIT_KEYS) {
+        const patch = input[key];
+        if (patch === undefined) { continue; }
+        if (key === 'makeDefault' || key === 'removeLocalPaths') {
+            if (typeof patch !== 'boolean') { return invalid(); }
+            edits[key] = patch;
+            continue;
+        }
+        if (!record(patch)) { return invalid(); }
+        const entries = Object.entries(patch);
+        const max = key === 'libraries' || key === 'platforms' ? 8 : 32;
+        if (!entries.length || entries.length > max) { return invalid(); }
+        for (const [name, value] of entries) {
+            if (['__proto__', 'constructor', 'prototype'].includes(name) || /[\x00-\x1f\x7f]/.test(name)) { return invalid(); }
+            if (value !== null && (typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value))) { return invalid(); }
+            if (key === 'platforms') { validatePlatformInstall(name, value); }
+            if (key === 'libraries' && validateLibraryInstall(name, value).library !== name) { return invalid(); }
+            if (key === 'boardOptions' && (!boardOption.test(name) || (value !== null && !boardOption.test(value)))) { return invalid(); }
+            if (key === 'defines' && (!macroName.test(name) || (value !== null && (value.length > 128 || !macroValue.test(value))))) { return invalid(); }
+            if (key === 'buildProperties' && (!PROFILE_FLAG_PROPERTIES.some(property => property === name) ||
+                (value !== null && (value.length > 1024 || !value.split(/ +/).every(validFlag))))) { return invalid(); }
+        }
+        Object.assign(edits, { [key]: Object.fromEntries(entries) });
+    }
+    if (!Object.keys(edits).length || Buffer.byteLength(JSON.stringify(edits)) > 16384 ||
+        (edits.defines && Object.keys(edits.buildProperties ?? {}).some(name => /^compiler\.c(?:pp)?\./.test(name)))) {
+        return invalid();
+    }
+    return edits;
+}
+
 function validText(value: unknown, maxLength = 256): value is string {
     return typeof value === 'string' && value.length <= maxLength && value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value);
 }
@@ -219,6 +276,8 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
             ...(name === 'list_firmware_tests' ? [] : ['firmware', 'build', ...(name === 'run_firmware_test' ? ['name', 'params'] : ['tests'])])] :
         name === 'analyze_firmware' ? ['sketchPath', 'profile', 'limit', 'symbols'] :
         name === 'get_compile_log' ? ['sketchPath', 'operationId', 'filter', 'file', 'limit', 'offset'] :
+        name === 'preview_build_profile_changes' ? ['sketchPath', 'profile', ...PROFILE_EDIT_KEYS] :
+        name === 'update_build_profile' ? ['sketchPath', 'profile', 'previewId'] :
         name === 'create_build_profile' ? ['sketchPath', 'name', 'profile'] :
         name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile'] :
         name === 'search_platforms' ? ['sketchPath', 'query', 'limit'] :
@@ -256,6 +315,13 @@ export function validateToolCall(name: unknown, input: unknown): { name: AiToolN
             eventMode && input.maxOutputBytes === undefined ? SERIAL_EVENT_DEFAULT_BYTES : input.maxOutputBytes, input.until);
     }
     if (isFirmwareTestTool(name)) { firmwareTestRequest(name, input as unknown as AiToolInput); }
+    if (name === 'preview_build_profile_changes' || name === 'update_build_profile') {
+        validateSelectBuildProfile(input.profile);
+        if (name === 'preview_build_profile_changes') { profileEdits(input as unknown as AiToolInput); }
+        else if (typeof input.previewId !== 'string' || !COMPILE_OPERATION_ID.test(input.previewId)) {
+            throw new AiBridgeError('INVALID_ARGUMENTS', 'Apply an exact previewId from preview_build_profile_changes.');
+        }
+    }
     const upload = name === 'upload_sketch' ? validateUploadRequest(input.port) : {};
     const monitor = name === 'start_serial_monitor' ? validateSerialMonitorStart(input.port, input.baudRate) :
         name === 'stop_serial_monitor' ? validateSerialMonitorStop(input.port) : {};

@@ -205,8 +205,8 @@ test('MCP negotiates supported versions and offers discovery plus explicitly tar
                 assert.deepEqual(listed.result.tools.map((tool: Record<string, unknown>) => tool.name).sort(), [
                     'analyze_firmware', 'capture_serial_output', 'compile_sketch', 'create_build_profile', 'decode_esp32_backtrace', 'duplicate_build_profile',
                     'get_board_details', 'get_compile_log', 'get_project_context', 'install_library', 'install_platform', 'list_boards',
-                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_firmware_tests', 'list_ports', 'reset_and_capture_serial',
-                    'run_firmware_test', 'run_firmware_test_suite', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch'
+                    'list_connected_sketches', 'list_dependencies', 'list_examples', 'list_firmware_tests', 'list_ports', 'preview_build_profile_changes', 'reset_and_capture_serial',
+                    'run_firmware_test', 'run_firmware_test_suite', 'search_libraries', 'search_platforms', 'select_build_profile', 'start_serial_monitor', 'stop_serial_monitor', 'update_build_profile', 'upload_sketch'
                 ]);
                 for (const tool of listed.result.tools) {
                     assert.deepEqual(tool.inputSchema.required, tool.name === 'list_connected_sketches' ? undefined
@@ -214,7 +214,8 @@ test('MCP negotiates supported versions and offers discovery plus explicitly tar
                         : tool.name === 'get_compile_log' ? ['sketchPath', 'operationId', 'filter']
                         : tool.name === 'create_build_profile' ? ['sketchPath', 'name']
                         : tool.name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile']
-                        : tool.name === 'select_build_profile' ? ['sketchPath', 'profile']
+                        : tool.name === 'update_build_profile' ? ['sketchPath', 'profile', 'previewId']
+                        : ['select_build_profile', 'preview_build_profile_changes'].includes(tool.name) ? ['sketchPath', 'profile']
                         : tool.name === 'install_library' ? ['sketchPath', 'library', 'version']
                         : tool.name === 'install_platform' ? ['sketchPath', 'platform', 'version']
                         : tool.name === 'upload_sketch' ? ['sketchPath', 'port']
@@ -225,16 +226,16 @@ test('MCP negotiates supported versions and offers discovery plus explicitly tar
                         : tool.name === 'decode_esp32_backtrace' ? ['sketchPath', 'log'] : ['sketchPath']);
                     assert.equal(tool.inputSchema.additionalProperties, false);
                     const hardwareTest = ['list_firmware_tests', 'run_firmware_test', 'run_firmware_test_suite'].includes(tool.name);
-                    const initializesCli = hardwareTest || ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'].includes(tool.name);
+                    const initializesCli = hardwareTest || ['preview_build_profile_changes', 'update_build_profile', 'compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile'].includes(tool.name);
                     assert.equal(tool.annotations.readOnlyHint, !initializesCli && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal(tool.annotations.idempotentHint, !initializesCli && tool.name !== 'duplicate_build_profile');
                     assert.equal(tool.annotations.openWorldHint, initializesCli);
-                    assert.equal(tool.annotations.destructiveHint, hardwareTest || ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
+                    assert.equal(tool.annotations.destructiveHint, hardwareTest || ['update_build_profile', 'compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(tool.name));
                     assert.equal('clean' in tool.inputSchema.properties, tool.name === 'compile_sketch');
                 }
             } finally { await bridge.dispose(); }
         }
-        assert.equal(getMcpTools().length, 26);
+        assert.equal(getMcpTools().length, 28);
     } finally { await context.dispose(); }
 });
 
@@ -355,6 +356,47 @@ test('MCP and authenticated IPC reject invalid profile mutation inputs before di
                 (error: unknown) => error instanceof AiBridgeError && error.code === 'INVALID_ARGUMENTS');
         }
         assert.equal(calls, 0);
+    } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
+});
+
+test('MCP and IPC reject unsafe edits and prevent extra changes during application', async () => {
+    const tools = getMcpTools() as Record<string, any>[];
+    const preview = tools.find(tool => tool.name === 'preview_build_profile_changes');
+    const update = tools.find(tool => tool.name === 'update_build_profile');
+    assert.ok(preview && update);
+    assert.deepEqual(Object.keys(preview.inputSchema.properties).sort(), [
+        'boardOptions', 'buildProperties', 'defines', 'libraries', 'makeDefault', 'platforms', 'profile', 'removeLocalPaths', 'sketchPath',
+    ]);
+    assert.deepEqual(Object.keys(update.inputSchema.properties).sort(), ['previewId', 'profile', 'sketchPath']);
+    const context = await fixture(async () => { throw new Error('Must reject before dispatch'); });
+    const bridge = await harness(context.sessionDirectory);
+    const client = await AiIpcClient.connect(context.server.sessionFile);
+    try {
+        await bridge.initialize();
+        const base = { sketchPath: context.sketchPath, profile: 'dev' };
+        let id = 1;
+        const reject = async (name: AiToolName, patch: object) => {
+            const args = { ...base, ...patch };
+            const requestId = id++;
+            bridge.send({ jsonrpc: '2.0', id: requestId, method: 'tools/call', params: { name, arguments: args } });
+            assert.equal((await bridge.waitFor(message => message.id === requestId)).error?.code, -32602, JSON.stringify(patch));
+            await assert.rejects(client.call(name, args, new AbortController().signal, () => {}), { code: 'INVALID_ARGUMENTS' });
+        };
+        for (const patch of [
+            {}, { profile: 'default_profile', makeDefault: true }, { profile: 'constructor', makeDefault: true },
+            { makeDefault: 1 }, { removeLocalPaths: 'true' }, { boardOptions: {} }, { boardOptions: { cpu: '80,Other=x' } },
+            { boardOptions: { PSRAM: true } }, { defines: { x: '-include' } }, { defines: { x: 1 } },
+            { defines: { 'A B': '1' } }, { defines: JSON.parse('{"__proto__":"1"}') }, { defines: { X: '1 -fplugin=test' } },
+            { buildProperties: { 'compiler.path': 'tool' } }, { buildProperties: { 'build.extra_flags': '-DX' } },
+            { buildProperties: { 'compiler.c.extra_flags': '@options' } }, { buildProperties: { 'compiler.c.extra_flags': '-Wl,@file' } },
+            { buildProperties: { 'compiler.cpp.extra_flags': '-Wall' }, defines: { X: 'yes' } },
+            { libraries: { Foo: 'latest' } }, { platforms: { 'test:avr': null } }, { platforms: { '../avr': '1.0.0' } },
+            { makeDefault: true, yaml: 'arbitrary' }, { libraries: Object.fromEntries(Array.from({length: 9}, (_, i) => ['lib' + i, '1.0.0'])) },
+        ]) { await reject('preview_build_profile_changes', patch); }
+        for (const patch of [{}, { previewId: 'old' }, { previewId: '0'.repeat(36) },
+            { previewId: '12345678-1234-1234-1234-123456789012', makeDefault: false }]) {
+            await reject('update_build_profile', patch);
+        }
     } finally { client.dispose(); await bridge.dispose(); await context.dispose(); }
 });
 

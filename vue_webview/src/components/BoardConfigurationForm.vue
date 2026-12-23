@@ -14,8 +14,7 @@ const emit = defineEmits<{
 
 const boardOption = ref<Record<string, ConfigOptionValue>>({});
 
-// Initialize selection
-onMounted(() => {
+function initializeSelection() {
     if (props.options) {
         props.options.forEach((option) => {
             option.values.forEach((value) => {
@@ -25,7 +24,11 @@ onMounted(() => {
             });
         });
     }
-});
+}
+
+// Loading a profile after a YAML refresh must not save board defaults over its explicit options.
+if (props.profile_name) initializeSelection();
+else onMounted(initializeSelection);
 
 // Watch for changes and emit config string
 watch(

@@ -352,6 +352,59 @@ This creates the copy, then selects it in Home. If duplication fails, selection
 does not run. If the later selection fails, the created copy remains available
 and the assistant should report which step needs attention. Neither step compiles.
 
+## Review and change an existing build profile
+
+Enable build profiles and save your work. Replace `[profile name]` with an
+existing profile. Board and compiler option changes require the matching
+platform version in Boards Manager. Choose a supported option and value
+from the board details. Replace the macro name with one your sketch uses.
+
+> Show me the board options for [profile name] in my current sketch. Preview
+> setting [board option ID] to [value ID] and defining [macro name] as 1
+> for C and C++. Preserve the other flags and show me any partition or
+> upload limitations. Leave the files unchanged for now.
+
+For a version change, replace the library name, platform ID and versions
+with exact indexed values for dependencies already in that profile. Omit
+any changes you do not need.
+
+> Preview changing [library name] to [library version] and [vendor:architecture]
+> to [platform version] in [profile name]. Make it the default in sketch.yaml
+> while preserving my explicit Arduino Home selection. Show me the changes
+> and tell me which checks still require a build.
+
+To replace a complete compiler property, review its current value first.
+
+> Show the C++ extra flags for [profile name]. Preview replacing this property
+> with -Wall -O2 and show which existing flags would be removed.
+
+Each preview shows the proposed changes. When the preview you want is still
+current, follow up in the same conversation.
+
+> Apply only the last preview for [profile name]. If anything changed, stop
+> and show me a fresh preview. After a successful save, compile that profile
+> and summarize any errors or warnings. Leave the board firmware alone.
+
+The assistant rechecks the preview before saving. Compilation may fetch
+dependencies. If compilation fails, the saved changes remain available for
+review.
+
+## Check for local paths before sharing firmware
+
+Use an ESP32 profile with a GCC toolchain that supports path remapping.
+Replace `[profile name]` with its name. Review the preview first.
+
+> Preview enabling Remove local paths from firmware for [profile name].
+> Keep all my other settings, including compiler flags.
+
+> Apply that preview, clean compile [profile name], then analyze the result.
+> Check for local paths in loadable firmware separately from debug information.
+> Explain what I should still check before sharing the build.
+
+The report distinguishes paths that could be present on the board from
+paths found only in the ELF's debug data or metadata. Detection is approximate.
+Precompiled libraries can retain their original source paths.
+
 ## Understand what my running board is reporting
 
 Upload firmware using the prompt above or the extension's normal upload workflow

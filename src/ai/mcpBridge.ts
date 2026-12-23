@@ -3,7 +3,7 @@ import { AiBridgeError, AiToolName, COMPILE_LOG_FILTERS, MAX_COMPILE_LOG_BYTES }
 import { receiveLines, validateToolCall } from './ipcServer';
 import { AiSessionResolver } from './sessionDiscovery';
 import { BUILD_PROFILE_NAME_PATTERN, INDEXED_VERSION_PATTERN, LIBRARY_INSTALL_NAME_PATTERN, MAX_BACKTRACE_LOG_BYTES, PLATFORM_ID_PATTERN,
-    COMPILE_OPERATION_ID, MAX_COMPILE_LOG_FILE_LENGTH,
+    COMPILE_OPERATION_ID, MAX_COMPILE_LOG_FILE_LENGTH, BOARD_OPTION_PATTERN, PROFILE_DEFINE_PATTERN, PROFILE_VALUE_PATTERN, PROFILE_FLAG_PROPERTIES,
     FIRMWARE_ID_PATTERN, FIRMWARE_TEST_DEFAULT_TIMEOUT_MS, SERIAL_EVENT_DEFAULT_BYTES, SERIAL_EVENT_MAX_TIMEOUT_MS, isFirmwareTestTool,
     SERIAL_CAPTURE_PORT_PATTERN, SERIAL_CAPTURE_MIN_BAUD_RATE, SERIAL_CAPTURE_MAX_BAUD_RATE,
     SERIAL_CAPTURE_MIN_DURATION_MS, SERIAL_CAPTURE_MAX_DURATION_MS,
@@ -34,6 +34,7 @@ const SERVER_INSTRUCTIONS = [
     'If an action is unsupported, explain the missing capability instead of falling back to computer control unless the user explicitly requested that fallback.',
     'Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling.',
     'Creating and duplicating preserve the current Home/default selections and never overwrite another profile.',
+    'Preview changes to existing profiles before saving. Review any board, partition, version or default changes. Save only the requested preview using update_build_profile. Never apply a stale preview or silently install packages.',
     'When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles.',
     'Use list_firmware_tests first. Only run explicitly requested tests against the announced firmware and build. Named developer tests require separate user opt-in and may affect physical hardware. Never retry interrupted tests automatically.',
     'Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and arbitrary serial writes are unavailable.'
@@ -55,6 +56,8 @@ const descriptions: Record<AiToolName, string> = {
     list_firmware_tests: 'Listen for the developer firmware AMW v1 ready announcement on an explicit detected serial port. Returns the self-reported firmware ID, build ID and available tests. Sends no commands. Opening the port may reset the board. Stops VS Code Serial Monitor on that port and leaves it stopped.',
     run_firmware_test: 'Run one named developer test on an explicit serial port. Use firmware, build and name from list_firmware_tests. Requires user-enabled firmware test writes. Checks the announcement again before sending a JSON request. May affect attached hardware. Reports the outcome and metrics. Do not retry automatically. Opening the port may reset the board and stops its VS Code Serial Monitor.',
     run_firmware_test_suite: 'Run 1-16 requested developer tests in order over one connection. Use firmware, build and names from list_firmware_tests. Requires user-enabled firmware test writes. Checks all names before sending. May affect attached hardware. Returns outcomes, metrics and comparable previous results when available. Never retry interrupted tests automatically. Opening the port may reset the board and stops its VS Code Serial Monitor.',
+    preview_build_profile_changes: 'Preview edits to one existing profile in sketch.yaml. Supply at least one change. Returns a before/after summary, checks and a previewId. Checks board options and supported flag properties against the installed board package where needed. Checks version pins against Arduino CLI indexes. Queries may refresh indexes. No project writes, compilation, installation or upload.',
+    update_build_profile: 'Apply the exact reviewed previewId for this sketch and named profile. Rechecks the file, settings and metadata before saving. Preserves unrelated YAML and the explicit Home selection. Do not apply unless the user requested the edits. A stale preview requires a new review. Never retries, installs, compiles or uploads.',
     select_build_profile: 'Select one exact existing named build profile as the active Arduino Home profile for the connected sketch. Requires active sketch.yaml, saved documents and a valid profile configuration; enable disabled build profiles in Home first. Updates only the saved compile-profile selection and refreshes Home/status display; preserves sketch.yaml, default_profile, port and board settings. Returns the selected and previous profile names, configuration paths and whether the selection changed. Does not invoke Arduino CLI, compile, install dependencies, upload, open hardware ports, create profiles or activate disabled profiles. Use this tool instead of editing configuration or computer use when the user asks to make a profile active. Creating or duplicating a profile does not select it; call this tool afterward only when selection was requested.',
     get_project_context: 'Inspect the connected Arduino sketch, available profiles and declared dependencies, resolved profile, FQBN, build arguments, toolchain, firmware test permission and issues without changing settings or opening hardware ports.',
     list_dependencies: 'List standard Arduino CLI core/library installations and compare with the selected profile declarations. Does not inspect isolated profile caches or resolve build dependencies. CLI initialization may download indexes and built-in tools; does not explicitly install declared cores/libraries, compile or change project settings.',
@@ -98,11 +101,32 @@ const titles: Record<AiToolName, string> = {
     upload_sketch: 'Upload Arduino Sketch',
     create_build_profile: 'Create Arduino Build Profile',
     duplicate_build_profile: 'Duplicate Arduino Build Profile',
+    preview_build_profile_changes: 'Preview Arduino Build Profile Changes',
+    update_build_profile: 'Update Arduino Build Profile',
     select_build_profile: 'Select Arduino Build Profile',
 };
 
-const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile', 'list_firmware_tests', 'run_firmware_test', 'run_firmware_test_suite'];
+const initializingTools: readonly AiToolName[] = ['compile_sketch', 'list_dependencies', 'get_board_details', 'search_libraries', 'search_platforms', 'list_examples', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'upload_sketch', 'create_build_profile', 'preview_build_profile_changes', 'update_build_profile', 'list_firmware_tests', 'run_firmware_test', 'run_firmware_test_suite'];
 
+const profilePatch = (description: string, propertyNames: object, value: object, maxProperties = 32) => ({
+    type: 'object', description, minProperties: 1, maxProperties, propertyNames, additionalProperties: value,
+});
+const optionalText = (constraints: object) => ({ anyOf: [{ type: 'string', ...constraints }, { type: 'null' }] });
+const pin = { type: 'string', pattern: INDEXED_VERSION_PATTERN, maxLength: 64 };
+const profileEditProperties = {
+    boardOptions: profilePatch('Board option IDs to exact values. Use null to restore a board default.',
+        { pattern: BOARD_OPTION_PATTERN }, optionalText({ pattern: BOARD_OPTION_PATTERN })),
+    defines: profilePatch('C and C++ macros. Values are numeric or identifier strings, or null to remove. Cannot be combined with direct C or C++ flag edits.',
+        { pattern: PROFILE_DEFINE_PATTERN }, optionalText({ pattern: PROFILE_VALUE_PATTERN, maxLength: 128 })),
+    buildProperties: profilePatch('Replace supported extra flags with space-separated -D, -U, optimization, debug, warning or language standard flags. Use null to remove a property.',
+        { enum: PROFILE_FLAG_PROPERTIES }, optionalText({ minLength: 1, maxLength: 1024 }), PROFILE_FLAG_PROPERTIES.length),
+    libraries: profilePatch('Change exact versions of existing indexed library declarations.',
+        { pattern: LIBRARY_INSTALL_NAME_PATTERN, maxLength: 256 }, pin, 8),
+    platforms: profilePatch('Change exact versions of existing indexed platform declarations by vendor:architecture.',
+        { pattern: PLATFORM_ID_PATTERN, maxLength: 256 }, pin, 8),
+    makeDefault: { type: 'boolean', description: 'Set this profile as the sketch.yaml default, or clear it if it is the default. Preserves explicit Home selection.' },
+    removeLocalPaths: { type: 'boolean', description: 'Remap local paths at compile time on supported GCC platforms. Precompiled objects or literal strings can still contain paths.' },
+};
 const firmwareId = { type: 'string', pattern: FIRMWARE_ID_PATTERN, minLength: 1, maxLength: 64 };
 const testProperties = {
     name: { ...firmwareId, description: 'Exact test name announced by the board.' },
@@ -129,6 +153,12 @@ export function getMcpTools(): unknown[] {
                     symbols: { type: 'array', maxItems: 64, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 512 },
                         description: 'Exact raw ELF symbol names to check, including C++ mangling where applicable. Maximum 16 KiB combined.' },
                     limit: { type: 'integer', minimum: 1, maximum: 100, default: 20, description: 'Maximum entries per ranking.' },
+                } : {}),
+                ...(['preview_build_profile_changes', 'update_build_profile'].includes(name) ? {
+                    profile: { type: 'string', description: 'Exact existing named profile in the active sketch.yaml.', pattern: BUILD_PROFILE_NAME_PATTERN, maxLength: 64 },
+                    ...(name === 'preview_build_profile_changes' ? profileEditProperties : {
+                        previewId: { type: 'string', description: 'Exact previewId returned by preview_build_profile_changes in this window.', pattern: COMPILE_OPERATION_ID.source },
+                    }),
                 } : {}),
                 ...(name === 'select_build_profile' ? { profile: { type: 'string', description: 'Exact existing named profile to make active in Arduino Home. The default_profile selector and reserved object names are not accepted.', minLength: 1, maxLength: 64, pattern: BUILD_PROFILE_NAME_PATTERN } } : {}),
                 ...(['create_build_profile', 'duplicate_build_profile'].includes(name) ? {
@@ -202,7 +232,8 @@ export function getMcpTools(): unknown[] {
                 : name === 'get_compile_log' ? ['sketchPath', 'operationId', 'filter']
                 : name === 'create_build_profile' ? ['sketchPath', 'name']
                 : name === 'duplicate_build_profile' ? ['sketchPath', 'name', 'sourceProfile']
-                : name === 'select_build_profile' ? ['sketchPath', 'profile']
+                : name === 'update_build_profile' ? ['sketchPath', 'profile', 'previewId']
+                : name === 'select_build_profile' || name === 'preview_build_profile_changes' ? ['sketchPath', 'profile']
                 : name === 'upload_sketch' ? ['sketchPath', 'port']
                 : name === 'start_serial_monitor' ? ['sketchPath', 'port', 'baudRate']
                 : name === 'stop_serial_monitor' ? ['sketchPath', 'port']
@@ -218,7 +249,7 @@ export function getMcpTools(): unknown[] {
             title: titles[name],
             // Inventory queries may initialize CLI indexes and built-in tools.
             readOnlyHint: !initializingTools.includes(name) && !['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(name),
-            destructiveHint: isFirmwareTestTool(name) || ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile'].includes(name),
+            destructiveHint: isFirmwareTestTool(name) || ['compile_sketch', 'install_library', 'install_platform', 'capture_serial_output', 'reset_and_capture_serial', 'start_serial_monitor', 'stop_serial_monitor', 'upload_sketch', 'create_build_profile', 'duplicate_build_profile', 'select_build_profile', 'update_build_profile'].includes(name),
             idempotentHint: !initializingTools.includes(name) && name !== 'duplicate_build_profile',
             openWorldHint: initializingTools.includes(name)
         }

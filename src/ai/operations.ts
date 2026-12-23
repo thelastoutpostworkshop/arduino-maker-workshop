@@ -1,3 +1,4 @@
+import { ProfileEditor } from './profileEditor';
 import { StringDecoder } from 'node:string_decoder';
 import { AiBridgeError, AiDiscoveryQuery, AiOperationResult, AiToolHandler, InspectionInput, OperationProgress, ProjectInspection, SerialCaptureRequest, SerialMonitorStartRequest, SerialMonitorStopRequest, SerialMonitorResult, UploadRequest, UploadResult, CreateBuildProfileRequest, DuplicateBuildProfileRequest, ProfileMutationResult, SelectBuildProfileRequest, ProfileSelectionResult } from './contracts';
 import { recentCompleteLines, collectSensitiveValues, redactForAssistant, redactText } from './redaction';
@@ -19,6 +20,9 @@ import type { ResetSerialCaptureResult } from './resetSerialCapture';
 
 export interface AiOperationDependencies {
     compileLogs: CompileLogStore;
+    profileEditor?: ProfileEditor;
+    isProfileEditBusy?(): boolean;
+    profileEdited?(): void;
     firmwareAnalyzer: Pick<FirmwareAnalyzer, 'analyze'>;
     firmwareHistory: FirmwareTestHistory;
     firmwareWritesEnabled(): boolean;
@@ -74,6 +78,7 @@ async function withSerialProgress<T>(signal: AbortSignal, progress: (value: Oper
 
 /** Authorization is enforced here, independently of any client's tool annotations. */
 export function createAiOperationHandler(dependencies: AiOperationDependencies): AiToolHandler {
+    const profileEditor = dependencies.profileEditor ?? new ProfileEditor();
     let compilePending = false;
     let discoveryPending = false;
     return async (name, arguments_, signal, progress) => {
@@ -117,6 +122,44 @@ export function createAiOperationHandler(dependencies: AiOperationDependencies):
         }
         if (!['stop_serial_monitor', 'duplicate_build_profile', 'select_build_profile'].includes(name) && !dependencies.isReady()) {
             throw new AiBridgeError('CLI_NOT_READY', 'Arduino CLI is not ready. Resolve its setup in Arduino Home and reconnect.');
+        }
+        if (name === 'preview_build_profile_changes' || name === 'update_build_profile') {
+            if (compilePending || discoveryPending) {
+                throw new AiBridgeError('BUSY', 'Another assistant operation is pending or running in this window.');
+            }
+            if (!target.profilePath || target.resolvedProfile !== input.profile) {
+                throw new AiBridgeError('PROFILE_NOT_FOUND', 'Choose an existing named profile in the active sketch.yaml.');
+            }
+            if (!target.canCompile) {
+                throw new AiBridgeError('INVALID_TARGET', 'Resolve the profile configuration issues before editing this profile.');
+            }
+            discoveryPending = true;
+            try {
+                const revision = dependencies.revision();
+                const toolchain = JSON.stringify(dependencies.cliInfo());
+                const assertCurrent = () => {
+                    assertAvailable();
+                    if (dependencies.isProfileEditBusy?.()) {
+                        throw new AiBridgeError('BUSY', 'Wait for the current Arduino operation before editing profiles.');
+                    }
+                    if (dependencies.hasUnsavedSketchDocuments(target.sketchPath)) {
+                        throw new AiBridgeError('UNSAVED_DOCUMENTS', 'Save the sketch and its configuration before editing profiles.');
+                    }
+                    if (!dependencies.isReady() || dependencies.activeSketchPath() !== activePath ||
+                        dependencies.revision() !== revision || JSON.stringify(dependencies.cliInfo()) !== toolchain ||
+                        dependencies.inspect(inspectionInput, activePath).fingerprint !== target.fingerprint) {
+                        throw new AiBridgeError('STALE_INPUT', 'The sketch, profile or toolchain changed while checking this edit. Preview the changes again.');
+                    }
+                };
+                progress({ message: name === 'update_build_profile' ? 'Rechecking the preview before saving...' : 'Checking proposed profile changes...' });
+                const result = await profileEditor.edit(input, { target, toolchain, signal, assertCurrent, query: dependencies.query });
+                if (result.applied) {
+                    try { dependencies.profileEdited?.(); }
+                    catch { result.notes.push('The profile was saved. Reopen Arduino Home to refresh the displayed settings.'); }
+                }
+                const redacted = redactForAssistant(result, sensitiveValues) as typeof result;
+                return { ...redacted, status: result.status, ...('previewId' in result ? { previewId: result.previewId } : {}) };
+            } finally { discoveryPending = false; }
         }
         if (name === 'select_build_profile') {
             if (compilePending || discoveryPending) {

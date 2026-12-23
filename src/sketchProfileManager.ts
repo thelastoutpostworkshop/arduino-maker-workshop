@@ -1,6 +1,8 @@
 const path = require('path');
 const fs = require('fs');
 import * as yaml from 'yaml';
+import { workspace } from 'vscode';
+import { commitProfileEdit, prepareProfileEdit } from './ai/profileEdits';
 import { arduinoCLI, arduinoExtensionChannel, arduinoProject } from './extension';
 import { BUILD_NAME_PROFILE, BuildProfile, BuildProfileUpdate, DEFAULT_PROFILE, NO_DEFAULT_PROFILE, NO_PROGRAMMER, PROFILES_STATUS, SketchYaml, UNKNOWN_PROFILE, YAML_FILENAME, YAML_FILENAME_INACTIVE } from './shared/messages';
 import { DataBit, LineEnding, Parity, StopBits } from '@microsoft/vscode-serial-monitor-api';
@@ -254,6 +256,39 @@ export class SketchProfileManager {
         return true;
     }
 
+    updateProfileRemoveLocalPaths(update: BuildProfileUpdate): boolean {
+        this.clearError();
+        if (!update?.profile_name || typeof update.profile_name !== 'string' || typeof update.remove_local_paths !== 'boolean') {
+            this.setLastError('Choose a profile and a valid path removal setting.');
+            return false;
+        }
+        const status = this.status();
+        const inactive = status === PROFILES_STATUS.INACTIVE;
+        const profileFile = inactive ? this.yamlInInactiveState : this.yamlInActiveState;
+        const assertCurrent = () => {
+            if (!workspace.isTrusted) { throw new Error('Trust the workspace before editing build profiles.'); }
+            if (arduinoCLI.compileOrUploadRunning) { throw new Error('Wait for the current Arduino operation to finish.'); }
+            if (status === PROFILES_STATUS.NOT_AVAILABLE || status !== this.status()) {
+                throw new Error('The profile file changed. Refresh the profile list and try again.');
+            }
+            if (workspace.textDocuments.some(doc => doc.isDirty && doc.uri.scheme === 'file' && !path.relative(profileFile, doc.uri.fsPath))) {
+                throw new Error('Save the profile file before changing path removal.');
+            }
+        };
+        try {
+            assertCurrent();
+            const plan = prepareProfileEdit(arduinoProject.getProjectPath(), update.profile_name,
+                { removeLocalPaths: update.remove_local_paths }, { inactive });
+            commitProfileEdit(plan, assertCurrent);
+            // Refresh the active build fingerprint immediately, before the file watcher runs.
+            this.getYaml();
+            return true;
+        } catch (error) {
+            this.setLastError(error instanceof Error ? error.message : 'Could not update path removal for this profile.');
+            return false;
+        }
+    }
+
     getProfileMonitorPortSettings(profileName: string): {
         port: string;
         baudRate: number;
@@ -362,19 +397,6 @@ export class SketchProfileManager {
     }
 
 
-    private getBoardNameFromFqbn(fqbn: string): string | undefined {
-        if (!fqbn || typeof fqbn !== "string") return undefined;
-
-        const lastColonIndex = fqbn.lastIndexOf(":");
-        if (lastColonIndex === -1) {
-            // No colon found, return the whole string
-            return fqbn;
-        }
-
-        // Return everything before the last colon
-        return fqbn.substring(0, lastColonIndex);
-    }
-
     updateProfileProgrammer(programmerUpdate: BuildProfileUpdate): boolean {
         this.clearError();
 
@@ -426,7 +448,8 @@ export class SketchProfileManager {
         }
 
         if (updateFqbn.fqbn) {
-            const board_name = this.getBoardNameFromFqbn(profile.fqbn);
+            // A profile with all optional board settings removed still has a full board identifier.
+            const board_name = profile.fqbn.split(':').slice(0, 3).join(':');
             profile.fqbn = board_name + ":" + updateFqbn.fqbn;
             yamlData.profiles[updateFqbn.profile_name] = profile;
 
@@ -548,6 +571,10 @@ export class SketchProfileManager {
     getProfileBuildProperties(profileName: string): string[] {
         const profile = this.getProfile(profileName);
         return profile?.build_properties ?? [];
+    }
+
+    getProfileRemoveLocalPaths(profileName: string): boolean {
+        return this.getProfile(profileName)?.remove_local_paths === true;
     }
 
     setDefaultProfile(profileName: string): void {
@@ -827,6 +854,7 @@ export class SketchProfileManager {
             libraries,
             platforms,
             build_properties: buildProperties,
+            remove_local_paths: profile.remove_local_paths === true,
             port_config: portConfig,
         });
     }
@@ -870,6 +898,11 @@ export class SketchProfileManager {
                 // Validate port if present
                 if (profile.port && typeof profile.port !== 'string') {
                     this.setLastError(`YAML verification: profile "${name}" has an invalid "port" (must be a string).`);
+                    return false;
+                }
+
+                if (profile.remove_local_paths !== undefined && typeof profile.remove_local_paths !== 'boolean') {
+                    this.setLastError(`Use true or false for remove_local_paths in profile "${name}".`);
                     return false;
                 }
 

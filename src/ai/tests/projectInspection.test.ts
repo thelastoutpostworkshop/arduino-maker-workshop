@@ -39,6 +39,25 @@ function fixture(t: { after: (fn: () => void) => void }, name = 'Blink') {
     };
 }
 
+test('firmware path mapping is an opt-in profile build input and has no host-dependent compiler arguments during inspection', t => {
+    const f = fixture(t);
+    const profiles = 'profiles:\n  plain:\n    fqbn: esp32:esp32:esp32\n  dev:\n    fqbn: esp32:esp32:esp32\n';
+    const inspect = (profile: string) => inspectProject({ sketchPath: f.sketch, profile }, f.sketch);
+    f.yaml(profiles);
+    const original = inspect('dev');
+    f.yaml(profiles + '    remove_local_paths: true\n');
+    const mapped = inspect('dev');
+    assert.equal(mapped.removeLocalPaths, true);
+    assert.ok(!inspect('plain').removeLocalPaths);
+    assert.deepEqual(mapped.compileArgs, original.compileArgs);
+    assert.notEqual(mapped.buildFingerprint, original.buildFingerprint);
+    assert.match(describeCompileInputChange(original, mapped)!, /path mapping/);
+    f.yaml(profiles + '    remove_local_paths: "true"\n');
+    const invalid = inspect('dev');
+    assert.equal(invalid.canCompile, false);
+    assert.ok(invalid.issues.some(issue => issue.message.includes('remove_local_paths')));
+});
+
 function hasCode(code: string) {
     return (error: unknown) => error instanceof AiBridgeError && error.code === code;
 }

@@ -27,11 +27,14 @@ import * as profileCompilation from '../profileCompilation';
 import * as profileIndexes from '../profileIndexes';
 import * as profileSelection from '../profileSelection';
 import * as preCompileScript from '../../preCompileScript';
+import * as firmwarePathMapping from '../../firmwarePathMapping';
 import { parse as parseYaml } from 'yaml';
 
 interface TestedCli {
     arduinoCLIPath: string;
     compileOrUploadRunning: boolean;
+    isProfileEditBusy(): boolean;
+    compile(): Promise<string>;
     getCLIStatus(): { VersionString: string };
     compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
         checkCurrent: () => string | undefined, compileLogs: compileLog.CompileLogStore): Promise<AiOperationResult>;
@@ -145,6 +148,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     const outputChannel = { append: (text: string) => channel.push(text), appendLine: (text: string) => channel.push(text + '\n'), show() {} };
     const outputView = {
         prepare: async () => { await onPrepare?.(); },
+        setTitle: () => {},
         setStatus: (state: string, message: string) => statuses.push({ state, message }),
         append: (text: string) => { displayed.push(text); onViewText?.(text); },
         appendInfo: (text: string) => displayed.push(text),
@@ -211,7 +215,8 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
             return onStopMonitor(port);
         }, startMonitoringPort: (settings: unknown) => { startedMonitorSettings.push(settings); return onStartMonitor(settings); } }), Version: { latest: 1 } },
         './ArduinoProject': { COMPILE_RESULT_FILE: 'compile_result.json', VSCODE_FOLDER: '.vscode' },
-        './cliArgs': { CLIArguments }, './config': { ArduinoConfiguration: class {} },
+        './cliArgs': { CLIArguments }, './config': { ArduinoConfiguration: class { userDirectory() { return path.join(temporary, 'Arduino'); } } },
+        './firmwarePathMapping': firmwarePathMapping,
         './cliCache': { CliCache: class {
             getCacheKeyFromArguments(args: string[]) { return args.slice(0, 2).join(''); }
             get(key: string) { return cache.get(key); }
@@ -240,6 +245,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         './ai/processRunner': {
             runProcess: (executable: string, args: string[], options: ProcessOptions) => {
                 calls.push({ executable, args: [...args], options });
+                if (args.includes('--show-properties=unexpanded') && processHandler) { return processHandler(args, options); }
                 if (args[0] === 'compile' && args.includes('--dump-profile') && processHandler) { return processHandler(args, options); }
                 if (args[0] === 'upload' && processHandler) { return processHandler(args, options); }
                 if (['board', 'core', 'lib', 'config', 'outdated'].includes(args[0])) {
@@ -269,6 +275,20 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     return {
         cli, sketch, configurationPath, configuration, workspace, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories, platformInventories,
         compileStatusBarItem, target, compile, compileLogs, captureView,
+        async manualCompile(active: ProjectInspection) {
+            Object.assign(workspace, { getConfiguration: () => ({ get: () => '' }) });
+            Object.assign(extension.arduinoProject as object, { isConfigurationRequired: () => false });
+            Object.assign(extension.arduinoYaml as object, {
+                status: () => 'active', getProfileName: () => active.resolvedProfile,
+                getProfileRemoveLocalPaths: () => active.removeLocalPaths, getProfile: () => ({ fqbn: active.fqbn }),
+            });
+            Object.assign(cli, {
+                cliArgs: { getCompileCommandArguments: () => active.compileArgs, getVerboseOption: () => false },
+                getBuildPath: () => active.buildPath, createIntellisenseFile: () => {},
+                runArduinoCommand: async (getArgs: () => string[]) => { commands.push(getArgs()); return 'compiled'; },
+            });
+            await cli.compile();
+        },
         install: (library = 'ArduinoJson', version = '7.3.0', signal = new AbortController().signal, guard = () => {}) =>
             cli.installLibraryForAssistant(target(), library, version, signal, value => progress.push(value), guard, (value, outdated) => { inventories.push(value); outdatedInventories.push(outdated); }),
         installPlatform: (platform = 'arduino:avr', version = '1.8.6', signal = new AbortController().signal, guard = () => {}) =>
@@ -674,6 +694,89 @@ test('profile creation refuses dirty files, revoked trust, altered source hashes
     }
 });
 
+function mappingFixture(t: TestContext) {
+    const f = host(t);
+    const yaml = 'profiles:\n  uno:\n    fqbn: esp32:esp32:esp32\n    remove_local_paths: true\n' +
+        '    build_properties:\n      - compiler.cpp.extra_flags=-DKEEP=1\n      - build.extra_flags=-DMORE=2\n';
+    fs.writeFileSync(path.join(f.sketch, 'sketch.yaml'), yaml);
+    const hardware = path.join(f.sketch, 'Arduino data', 'internal');
+    const properties = {
+        builder_result: { build_properties: [
+            'runtime.hardware.path=' + hardware,
+            'runtime.platform.path=' + path.join(hardware, 'esp32_3.3.12'),
+            'runtime.tools.gcc.path=' + path.join(hardware, 'gcc'),
+            'compiler.c.cmd={compiler.prefix}gcc', 'compiler.cpp.cmd={compiler.prefix}g++', 'compiler.S.cmd={compiler.prefix}gcc',
+            'recipe.c.o.pattern={compiler.c.extra_flags}', 'recipe.cpp.o.pattern={compiler.cpp.extra_flags}',
+            'recipe.S.o.pattern={compiler.S.extra_flags}', 'compiler.c.extra_flags={platform.defaults}',
+        ] },
+    };
+    const target = f.target();
+    f.onProcess(async args => {
+        assert.equal(f.cli.isProfileEditBusy(), true);
+        assert.equal(f.marker(target).result, false);
+        assert.equal(args[args.indexOf('--profile') + 1], 'uno');
+        assert.ok(args.includes('--show-properties=unexpanded'));
+        assert.ok(!args.includes('--build-property'));
+        assert.notEqual(args[args.indexOf('--build-path') + 1], target.buildPath);
+        return libraryProcessResult(properties);
+    });
+    return { ...f, active: target, yaml, hardware, properties };
+}
+
+test('manual and assistant builds map paths using the selected profile and preserve compiler overrides', async t => {
+    const f = mappingFixture(t);
+    const result = await f.compile(undefined, f.active);
+    assert.equal(result.status, 'success', result.error?.message ?? 'Expected a successful build');
+    assert.equal(f.marker().result, true);
+    assert.equal(f.cli.isProfileEditBusy(), false);
+    assert.equal(f.calls.length, 2);
+    assert.equal(fs.existsSync(f.calls[0].args[f.calls[0].args.indexOf('--build-path') + 1]), false);
+    await f.manualCompile(f.active);
+    assert.equal(f.commands.length, 2);
+    for (const args of f.commands) {
+        assert.equal(args.filter(arg => arg.startsWith('compiler.cpp.extra_flags=')).length, 1);
+        assert.ok(args.includes('build.extra_flags=-DMORE=2'));
+        assert.ok(args.some(arg => arg.startsWith('compiler.cpp.extra_flags=-DKEEP=1 "-ffile-prefix-map=')));
+        assert.ok(args.some(arg => arg.startsWith('compiler.c.extra_flags={platform.defaults} "-ffile-prefix-map=')));
+        const assembly = args.find(arg => arg.startsWith('compiler.S.extra_flags='));
+        assert.ok(assembly?.includes('"-ffile-prefix-map=' + f.hardware + '=arduino"'));
+        assert.ok(assembly?.includes('"-ffile-prefix-map=' + f.sketch + '=sketch"'));
+        assert.ok(assembly?.includes('"-ffile-prefix-map=' + f.active.buildPath + '=build"'));
+    }
+    assert.equal(f.marker().result, true);
+    assert.ok(!result.target.compileArgs.join(' ').includes('prefix-map'));
+    assert.equal(fs.readFileSync(path.join(f.sketch, 'sketch.yaml'), 'utf8'), f.yaml);
+});
+
+test('unsupported recipes and profile changes during discovery prevent compilation and stale uploads', async t => {
+    const f = mappingFixture(t);
+    const changed = await f.compile(undefined, f.active, () => f.calls.length ? 'Profile changed.' : undefined);
+    assert.equal(changed.error?.code, 'STALE_TARGET');
+    f.properties.builder_result.build_properties.push('compiler.c.cmd=clang');
+    const invalid = await f.compile(undefined, f.active);
+    assert.equal(invalid.error?.code, 'PATH_MAPPING_UNSUPPORTED');
+    await f.manualCompile(f.active);
+    assert.equal(f.commands.length, 0);
+    assert.equal(f.marker().result, false);
+    assert.ok(f.displayed.some(text => text.includes('requires GCC')));
+    assert.equal(f.cli.isProfileEditBusy(), false);
+});
+
+test('prefix mapping includes local library roots, handles path nesting and rejects unrepresentable arguments', t => {
+    const f = mappingFixture(t);
+    const opts = { properties: f.properties, sketchPath: f.active.sketchPath, buildPath: f.active.buildPath, localLibraries: ['../A Library'] };
+    const args = firmwarePathMapping.mapFirmwarePaths(f.active.compileArgs, opts);
+    const flags = args.find(arg => arg.startsWith('compiler.c.extra_flags='))!;
+    assert.ok(flags.includes('"-ffile-prefix-map=' + path.resolve(f.sketch, '../A Library') + '=library-1"'));
+    assert.ok(flags.indexOf('=sketch"') < flags.indexOf('=build"'));
+    assert.throws(() => firmwarePathMapping.mapFirmwarePaths(['compile', '--build-property', 'compiler.cpp.extra_flags=-DA',
+        ...f.active.compileArgs.slice(1)], opts), { code: 'AMBIGUOUS_BUILD_PROPERTIES' });
+    for (const local of ['dir=invalid', '" -DOTHER', 'dir\nmalformed', '{runtime.os}']) {
+        assert.throws(() => firmwarePathMapping.mapFirmwarePaths(f.active.compileArgs, { ...opts, localLibraries: [local] }),
+            { code: 'INVALID_MAPPING_PATH' });
+    }
+});
+
 test('profile creation rejects unsafe compile plans and configuration that profile export cannot preserve', async t => {
     const f = profileHost(t);
     const target = f.target();
@@ -681,6 +784,7 @@ test('profile creation rejects unsafe compile plans and configuration that profi
         { ...target, compileArgs: [...target.compileArgs, '--export-binaries'] },
         { ...target, buildProperties: ['build.extra_flags=-DVALUE=1'], compileArgs: ['compile', '--build-property', 'build.extra_flags=-DVALUE=1', ...target.compileArgs.slice(1)] },
         { ...target, compileArgs: ['compile', '--optimize-for-debug', ...target.compileArgs.slice(1)] },
+        { ...target, removeLocalPaths: true },
     ];
     for (const selected of cases) {
         await assert.rejects(f.createProfile({ name: 'release' }, new AbortController().signal, selected),

@@ -470,6 +470,7 @@ export interface BuildProfile {
   platforms?: PlatformDependencyProfile[];
   libraries?: ProfileLibraryEntry[];          
   build_properties?: string[];
+  remove_local_paths?: boolean;
   port?: string;
   port_config?: Record<string, string>;
   protocol?: string;
@@ -487,6 +488,7 @@ export interface BuildProfileUpdate {
   platforms?: PlatformDependencyProfile[];
   libraries?: ProfileLibraryEntry[];          
   build_properties?: string[];
+  remove_local_paths?: boolean;
   notes?: string;
   port_settings?: PortSettings;
   programmer?: string;
@@ -613,6 +615,7 @@ export const ARDUINO_MESSAGES = {
   UPDATE_BUILD_PROFILE_LIBRARIES: 'updateBuildProfileLibraries',
   UPDATE_BUILD_PROFILE_PLATFORMS: 'updateBuildProfilePlatforms',
   UPDATE_BUILD_PROFILE_BUILD_PROPERTIES: 'updateBuildProfileBuildProperties',
+  UPDATE_BUILD_PROFILE_REMOVE_LOCAL_PATHS: 'updateBuildProfileRemoveLocalPaths',
   UPDATE_BUILD_PROFILE_NOTES: 'updateBuildProfileNotes',
   UPDATE_BUILD_PROFILE_FQBN: 'updateBuildProfileFQBN',
   UPDATE_BUILD_PROFILE_PROGRAMMER: 'updateBuildProfileProgrammer',

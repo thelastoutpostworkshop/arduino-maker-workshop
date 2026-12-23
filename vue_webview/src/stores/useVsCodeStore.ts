@@ -59,6 +59,8 @@ export const useVsCodeStore = defineStore('vsCode', {
         boardUpdating: "",
         libraryUpdating: "",
         profileUpdating: "",
+        pathRemovalPending: "",
+        pathRemovalError: null as { profile: string; message: string } | null,
         compileInProgress: "",
         currentTheme: null as string | null,
         sketchProject: null as SketchProjectFile | null,
@@ -223,6 +225,14 @@ export const useVsCodeStore = defineStore('vsCode', {
                         // message.payload="";
                         // this.handleMessage(message);
                         break;
+                    case ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_REMOVE_LOCAL_PATHS: {
+                        const profile = this.sketchProject?.yaml?.profiles[message.payload.profile_name];
+                        if (!profile) { message.errorMessage = 'The selected profile is unavailable.'; }
+                        else if (message.payload.remove_local_paths) { profile.remove_local_paths = true; }
+                        else { delete profile.remove_local_paths; }
+                        this.handleMessage(message);
+                        break;
+                    }
                     case ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_DUPLICATE:
                         loadMockData('sketch-updated.yaml', false, true).then((mockPayload) => {
                             const sketchProject: SketchProjectFile = {
@@ -291,6 +301,16 @@ export const useVsCodeStore = defineStore('vsCode', {
         },
         sendMessage(message: WebviewToExtensionMessage) {
             switch (message.command) {
+                case ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_REMOVE_LOCAL_PATHS:
+                    if (this.pathRemovalPending) { return; }
+                    this.pathRemovalPending = message.payload.profile_name;
+                    this.pathRemovalError = null;
+                    try { vscode.postMessage(message); }
+                    catch {
+                        this.pathRemovalError = { profile: this.pathRemovalPending, message: 'Could not contact the extension.' };
+                        this.pathRemovalPending = '';
+                    }
+                    break;
                 case ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS:
                 case ARDUINO_MESSAGES.AI_SET_ENABLED:
                 case ARDUINO_MESSAGES.AI_SETUP_CLIENT:
@@ -402,6 +422,11 @@ export const useVsCodeStore = defineStore('vsCode', {
                     if (this.projectInfo?.board && !boardOptionsMatchProject) {
                         this.sendMessage({ command: ARDUINO_MESSAGES.CLI_BOARD_OPTIONS, errorMessage: "", payload: this.projectInfo.board });
                     }
+                    break;
+                case ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_REMOVE_LOCAL_PATHS:
+                    this.pathRemovalPending = '';
+                    this.pathRemovalError = message.errorMessage
+                        ? { profile: message.payload.profile_name, message: message.errorMessage } : null;
                     break;
                 case ARDUINO_MESSAGES.GET_BUILD_PROFILES:
                     const previousProfileStatus = this.sketchProject?.buildProfileStatus;

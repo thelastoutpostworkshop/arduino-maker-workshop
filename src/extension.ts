@@ -7,6 +7,7 @@ import { ArduinoCLI } from "./cli";
 import { SketchProfileManager } from "./sketchProfileManager";
 import { CliOutputView } from "./cliOutputView";
 import { AiSerialCaptureView } from './aiSerialCaptureView';
+import { ProfileEditor } from './ai/profileEditor';
 import { FirmwareAnalyzer } from './ai/firmwareAnalysis';
 import { FirmwareTestHistory } from './ai/firmwareTestHistory';
 import { firmwareWritesEnabled, registerAiConnection } from './ai/connection';
@@ -119,10 +120,13 @@ export async function activate(context: ExtensionContext) {
 	const activeSketchPath = () => workspace.workspaceFolders?.[0]?.uri.scheme === 'file'
 		? workspace.workspaceFolders[0].uri.fsPath : undefined;
 	const compileLogs = new CompileLogStore();
+	const profileEditor = new ProfileEditor();
 	const firmwareAnalyzer = new FirmwareAnalyzer();
 	const firmwareHistory = new FirmwareTestHistory();
 	const aiHandler = createAiOperationHandler({
 		compileLogs, firmwareAnalyzer, firmwareHistory, firmwareWritesEnabled,
+		profileEditor, isProfileEditBusy: () => arduinoCLI.isProfileEditBusy(),
+		profileEdited: () => sendBuildProfiles(),
 		firmwareTests: (...args) => arduinoCLI.firmwareTestsForAssistant(...args),
 		isTrusted: () => workspace.isTrusted,
 		activeSketchPath,
@@ -202,7 +206,7 @@ export async function activate(context: ExtensionContext) {
 		ready: () => aiReady,
 		activeSketchPath,
 		onStateChanged: (state) => {
-			if (state.status !== 'ready') { compileLogs.clear(); firmwareAnalyzer.clear(); firmwareHistory.clear(); }
+			if (state.status !== 'ready') { compileLogs.clear(); profileEditor.clear(); firmwareAnalyzer.clear(); firmwareHistory.clear(); }
 			if (VueWebviewPanel.currentPanel) {
 				VueWebviewPanel.sendMessage({ command: ARDUINO_MESSAGES.AI_GET_STATE, payload: state, errorMessage: '' });
 			}

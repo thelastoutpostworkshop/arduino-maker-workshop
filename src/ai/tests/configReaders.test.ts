@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { test, type TestContext } from 'node:test';
 import * as ts from 'typescript';
 import { ARDUINO_ERRORS, type ArduinoProjectStatus } from '../../shared/messages';
+import * as profileEdits from '../profileEdits';
 
 interface ProjectReader {
     getStatus(): ArduinoProjectStatus;
@@ -22,6 +23,9 @@ interface ProfileReader {
     getYaml(): { profiles: Record<string, unknown> } | undefined;
     getLastError(): string;
     refreshProjectState(): void;
+    getProfileRemoveLocalPaths(profileName: string): boolean;
+    updateProfileRemoveLocalPaths(update: { profile_name: string; remove_local_paths: boolean }): boolean;
+    updateProfileFqbn(update: { profile_name: string; fqbn: string }): boolean;
 }
 
 function fixture(t: TestContext) {
@@ -32,7 +36,8 @@ function fixture(t: TestContext) {
     fs.mkdirSync(sketch);
     fs.mkdirSync(otherSketch);
     const vscode = {
-        workspace: { workspaceFolders: [{ uri: { fsPath: sketch } }] },
+        workspace: { workspaceFolders: [{ uri: { fsPath: sketch } }], isTrusted: true,
+            textDocuments: [] as { isDirty: boolean; uri: { scheme: string; fsPath: string } }[] },
         window: { showErrorMessage() {} },
     };
     let invalidations = 0;
@@ -61,6 +66,7 @@ function fixture(t: TestContext) {
             if (name === './extension') { return extension; }
             if (name === './VueWebviewPanel') { return webview; }
             if (name === './shared/messages') { return messages; }
+            if (name === './ai/profileEdits') { return profileEdits; }
             if (name === '@microsoft/vscode-serial-monitor-api') {
                 return {
                     LineEnding: { None: 'none', LF: '\n', CR: '\r', CRLF: '\r\n' },
@@ -90,7 +96,7 @@ function fixture(t: TestContext) {
         fs.writeFileSync(configPath, content);
     }
     return {
-        project, profiles, sketch, otherSketch, configPath, yamlPath, inactiveYamlPath, writeConfig,
+        project, profiles, sketch, otherSketch, configPath, yamlPath, inactiveYamlPath, writeConfig, workspace: vscode.workspace,
         changeSketch: (fsPath: string) => { vscode.workspace.workspaceFolders = [{ uri: { fsPath } }]; },
         invalidations: () => invalidations,
     };
@@ -191,6 +197,56 @@ test('profile inspection invalidates changed targets and malformed active profil
     assert.equal(f.invalidations(), baseline + 2);
     assert.equal(f.profiles.getYaml(), undefined);
     assert.equal(f.invalidations(), baseline + 2);
+});
+
+test('the path checkbox preserves comments, existing compiler flags and inactive profiles', t => {
+    const f = fixture(t);
+    f.writeConfig('{"compile_profile":"dev"}');
+    assert.equal(f.project.readConfiguration(), true);
+    const source = '# Board settings\r\nprofiles:\r\n  dev:\r\n    fqbn: "esp32:esp32:esp32s3" # board\r\n' +
+        '    build_properties: [compiler.cpp.extra_flags=-DEXISTING]\r\n  other: { fqbn: arduino:avr:uno }\r\n';
+    fs.writeFileSync(f.yamlPath, source);
+    assert.equal(f.profiles.getProfileRemoveLocalPaths('dev'), false);
+    const before = f.invalidations();
+    const toggle = (enabled: boolean) =>
+        f.profiles.updateProfileRemoveLocalPaths({ profile_name: 'dev', remove_local_paths: enabled });
+    assert.ok(toggle(true), f.profiles.getLastError());
+    assert.equal(f.profiles.getProfileRemoveLocalPaths('dev'), true);
+    assert.equal(f.profiles.getProfileRemoveLocalPaths('other'), false);
+    assert.equal(f.invalidations(), before + 1);
+    assert.ok(toggle(false), f.profiles.getLastError());
+    assert.equal(f.invalidations(), before + 2);
+    assert.equal(fs.readFileSync(f.yamlPath, 'utf8'), source);
+    fs.renameSync(f.yamlPath, f.inactiveYamlPath);
+    assert.ok(toggle(true), f.profiles.getLastError());
+    assert.equal(f.profiles.getProfileRemoveLocalPaths('dev'), true);
+    assert.equal(fs.existsSync(f.yamlPath), false);
+    assert.equal(f.invalidations(), before + 2);
+});
+
+test('the path checkbox rejects dirty YAML, invalid payloads and untrusted workspaces', t => {
+    const f = fixture(t);
+    const source = 'profiles:\n  dev: {fqbn: esp32:esp32:esp32s3}\n';
+    fs.writeFileSync(f.yamlPath, source);
+    const edit = { profile_name: 'dev', remove_local_paths: true };
+    f.workspace.textDocuments.push({ isDirty: true, uri: { fsPath: f.yamlPath, scheme: 'file' } });
+    assert.equal(f.profiles.updateProfileRemoveLocalPaths(edit), false);
+    assert.match(f.profiles.getLastError(), /Save the profile/);
+    f.workspace.textDocuments.length = 0;
+    assert.equal(f.profiles.updateProfileRemoveLocalPaths({ ...edit, remove_local_paths: 'yes' as unknown as boolean }), false);
+    f.workspace.isTrusted = false;
+    assert.equal(f.profiles.updateProfileRemoveLocalPaths(edit), false);
+    assert.equal(fs.readFileSync(f.yamlPath, 'utf8'), source);
+    fs.writeFileSync(f.yamlPath, 'profiles:\n  dev: {fqbn: esp32:esp32:esp32s3, remove_local_paths: "true"}\n');
+    assert.equal(f.profiles.getYaml(), undefined);
+    assert.match(f.profiles.getLastError(), /remove_local_paths/);
+});
+
+test('profile board options can be restored after removing the last option', t => {
+    const f = fixture(t);
+    fs.writeFileSync(f.yamlPath, 'profiles:\n  dev: {fqbn: esp32:esp32:esp32s3, remove_local_paths: true}\n');
+    assert.ok(f.profiles.updateProfileFqbn({ profile_name: 'dev', fqbn: 'CPUFreq=240' }));
+    assert.deepEqual(f.profiles.getYaml()?.profiles.dev, { fqbn: 'esp32:esp32:esp32s3:CPUFreq=240', remove_local_paths: true });
 });
 
 test('a sketch added after opening a folder refreshes Home and AI once per change in status', async t => {

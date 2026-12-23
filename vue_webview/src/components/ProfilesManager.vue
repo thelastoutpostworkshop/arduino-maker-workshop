@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, computed, ref, watchEffect } from 'vue';
+import { onMounted, computed, ref, watch, watchEffect } from 'vue';
 import { useVsCodeStore } from '../stores/useVsCodeStore';
 import { ARDUINO_ERRORS, ARDUINO_MESSAGES, BoardConfiguration, BuildProfileUpdate, ConfigOptionValue, NO_DEFAULT_PROFILE, NO_PROGRAMMER, PortSettings, YAML_FILENAME } from '@shared/messages';
 import { useRouter } from 'vue-router';
@@ -21,7 +21,8 @@ const selectedProgrammer = ref<Record<string, string>>({});
 const selectedDefaultProfile = ref<string | null>(null);
 const newProfileName = ref<Record<string, string>>({});
 const editProfileName = ref<Record<string, boolean>>({});
-const profileBuildPropertiesText = ref<Record<string, string>>({});
+const propertyDrafts = ref<Record<string, { saved: string; text: string }>>({});
+const pendingBoardOptions = new Map<string, string>();
 const addLibrariesFlag = ref<Record<string, boolean>>({});
 const editingNotes = ref<string | null>(null);
 const showBoardConfiguration = ref<Record<string, boolean>>({});
@@ -179,6 +180,7 @@ function updateConfiguration({ profile_name, options }: { profile_name?: string,
         .join(',');
 
     if (profile_name) {
+        pendingBoardOptions.set(profile_name, configString);
         const updates: BuildProfileUpdate = {
             profile_name: profile_name,
             fqbn: configString
@@ -432,8 +434,30 @@ function parseBuildPropertiesText(value: string): string[] {
         .filter((line) => line.length > 0);
 }
 
-function updateProfileBuildProperties(profileName: string) {
-    const buildProperties = parseBuildPropertiesText(profileBuildPropertiesText.value[profileName] ?? '');
+function savedProperties(name: string) {
+    return buildPropertiesToText(store.sketchProject?.yaml?.profiles[name]?.build_properties);
+}
+
+function changeProperties(name: string, value: string | null) {
+    const saved = propertyDrafts.value[name]?.saved ?? savedProperties(name);
+    propertyDrafts.value[name] = { saved, text: value ?? '' };
+}
+
+function propertiesChangedOnDisk(name: string) {
+    const draft = propertyDrafts.value[name];
+    return draft && draft.saved !== savedProperties(name);
+}
+
+function updateProfileBuildProperties(profileName: string, overwrite = false) {
+    const draft = propertyDrafts.value[profileName];
+    if (!draft || (!overwrite && propertiesChangedOnDisk(profileName))) return;
+    const buildProperties = parseBuildPropertiesText(draft.text);
+    const saved = savedProperties(profileName);
+    if (buildPropertiesToText(buildProperties) === saved) {
+        delete propertyDrafts.value[profileName];
+        return;
+    }
+    draft.saved = saved;
     const updates: BuildProfileUpdate = {
         profile_name: profileName,
         build_properties: buildProperties,
@@ -445,6 +469,36 @@ function updateProfileBuildProperties(profileName: string) {
         payload: updates,
     });
 }
+
+function updatePathRemoval(name: string, enabled: boolean | null) {
+    const payload: BuildProfileUpdate = { profile_name: name, remove_local_paths: enabled === true };
+    store.sendMessage({ command: ARDUINO_MESSAGES.UPDATE_BUILD_PROFILE_REMOVE_LOCAL_PATHS, errorMessage: '', payload });
+}
+
+// Refresh edits from MCP or the YAML editor without overwriting text still being typed.
+watch(() => store.sketchProject?.yaml?.profiles, (current, previous) => {
+    if (!current) return;
+    for (const [name, draft] of Object.entries(propertyDrafts.value)) {
+        if (!current[name] || savedProperties(name) === buildPropertiesToText(parseBuildPropertiesText(draft.text))) {
+            delete propertyDrafts.value[name];
+        }
+    }
+    for (const [name, profile] of Object.entries(previous ?? {})) {
+        const updated = current[name]?.fqbn;
+        if (updated === profile.fqbn) continue;
+        const ownUpdate = updated && pendingBoardOptions.has(name) && pendingBoardOptions.get(name) === updated.split(':')[3];
+        pendingBoardOptions.delete(name);
+        if (!ownUpdate) {
+            showBoardConfiguration.value[name] = false;
+            delete profileBoardOptions.value[name];
+            profileBoardOptionsError.value[name] = false;
+            if (profileBoardOptionsRetrieving.value[name] && store.profileBoardOptionsName === name) {
+                store.profileBoardOptionsName = '';
+                profileBoardOptionsRetrieving.value[name] = false;
+            }
+        }
+    }
+});
 
 const profilesList = computed(() => {
     if (!store.sketchProject?.yaml?.profiles) return [];
@@ -473,9 +527,6 @@ const profilesList = computed(() => {
             if (resolvedPort && profileMonitorSettings.value[name].port === data.port && resolvedPort !== data.port) {
                 profileMonitorSettings.value[name].port = resolvedPort;
             }
-        }
-        if (!(name in profileBuildPropertiesText.value)) {
-            profileBuildPropertiesText.value[name] = buildPropertiesToText(data.build_properties);
         }
         return {
             originalName: name, // keep original for renaming
@@ -528,10 +579,7 @@ watchEffect(() => {
             const { name, version } = parsePlatformEntry(platEntry.platform);
             const availableVersions = getAvailablePlatformVersions(name);
 
-            selectedPlatformVersion.value[profile.name][name] =
-                version && availableVersions.includes(version)
-                    ? version
-                    : availableVersions[availableVersions.length - 1] || 'latest';
+            selectedPlatformVersion.value[profile.name][name] = version || availableVersions[availableVersions.length - 1] || 'latest';
         });
     });
 });
@@ -546,8 +594,7 @@ watchEffect(() => {
             const p = parseLibraryEntry(libEntry);
             if (p.isLocal) return; // no version select
             const av = getAvailableLibraryVersions(p.name);
-            selectedLibraryVersion.value[profile.name][p.name] =
-                p.version && av.includes(p.version) ? p.version : av[av.length - 1] || 'latest';
+            selectedLibraryVersion.value[profile.name][p.name] = p.version || av[av.length - 1] || 'latest';
         });
     });
 });
@@ -748,10 +795,29 @@ onMounted(() => {
                                     <v-card-text>
                                         <div class="mb-4">
                                             <strong>Build Properties:</strong>
-                                            <v-textarea v-model="profileBuildPropertiesText[profile.name]"
+                                            <v-textarea :model-value="propertyDrafts[profile.name]?.text ?? buildPropertiesToText(profile.build_properties)"
+                                                @update:model-value="value => changeProperties(profile.name, value)"
                                                 label="Build properties, one per line" variant="outlined"
-                                                density="compact" rows="2" auto-grow clearable
+                                                density="compact" rows="2" auto-grow clearable persistent-hint
+                                                hint="For a C++ define, use compiler.cpp.extra_flags=-DDEBUG_MODE=1"
                                                 @blur="updateProfileBuildProperties(profile.name)" />
+                                            <v-alert v-if="propertiesChangedOnDisk(profile.name)" type="warning" density="compact" class="mt-2">
+                                                Build properties changed on disk while you were editing.
+                                                <div class="d-flex flex-wrap ga-2 mt-2">
+                                                    <v-btn size="small" @click="delete propertyDrafts[profile.name]">Load saved properties</v-btn>
+                                                    <v-btn size="small" @click="updateProfileBuildProperties(profile.name, true)">Save my edits</v-btn>
+                                                </div>
+                                            </v-alert>
+                                            <v-checkbox label="Remove local paths from firmware" density="compact"
+                                                :model-value="profile.remove_local_paths === true"
+                                                :disabled="!!store.pathRemovalPending || !!store.compileInProgress || !!store.profileUpdating"
+                                                :loading="store.pathRemovalPending === profile.name"
+                                                @update:model-value="value => updatePathRemoval(profile.name, value)"
+                                                persistent-hint class="mt-2"
+                                                hint="Remap local paths during compilation with supported GCC toolchains. Precompiled code and literal strings can still contain paths." />
+                                            <v-alert v-if="store.pathRemovalError?.profile === profile.name" type="error" density="compact" class="mt-2">
+                                                {{ store.pathRemovalError.message }}
+                                            </v-alert>
                                         </div>
                                         <span v-if="profile.platforms?.length" class="mt-4">
                                             <strong>Platforms:</strong>
@@ -901,6 +967,7 @@ onMounted(() => {
                                         <span>Change board options</span>
 
                                         <v-btn :disabled="disableShowBoardConfiguration[profile.name]"
+                                            :aria-label="'Change board options for ' + profile.name"
                                             :icon="showBoardConfiguration[profile.name] ? 'mdi-chevron-up' : 'mdi-chevron-down'"
                                             @click="setVisibilityBoardConfiguration(profile.name, profile.fqbn)"></v-btn>
                                     </v-card-actions>
