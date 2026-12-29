@@ -27,6 +27,10 @@ export function firmwareWritesEnabled(): boolean {
 
 /** Remembered opt-in controls ephemeral, trusted-window sessions. Credentials never persist. */
 export function registerAiConnection(context: vscode.ExtensionContext, options: AiConnectionOptions): AiConnectionController {
+    // remoteName is also set on the UI host. Only the Linux workspace host can
+    // share its runtime, user configuration and private socket with WSL clients.
+    const isWsl = vscode.env.remoteName === 'wsl' && process.platform === 'linux'
+        && context.extension.extensionKind === vscode.ExtensionKind.Workspace;
     let session: Awaited<ReturnType<typeof createAiIpcServer>> | undefined;
     let sessionSketch: string | undefined;
     let generation = 0;
@@ -52,7 +56,7 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
     const subscriptions: vscode.Disposable[] = [changes];
     const readyMessage = 'The VS Code bridge is ready for this sketch. AI operations run without extension approval prompts.';
     let state: AiIntegrationState = { enabled: false, status: 'disabled', message: 'AI integration is disabled.', nativeMcpAvailable };
-    const getState = (): AiIntegrationState => ({ ...state, firmwareTestsEnabled: firmwareWritesEnabled(), ...(state.clientSetup ? { clientSetup: { ...state.clientSetup } } : {}) });
+    const getState = (): AiIntegrationState => ({ ...state, isWsl, firmwareTestsEnabled: firmwareWritesEnabled(), ...(state.clientSetup ? { clientSetup: { ...state.clientSetup } } : {}) });
     const publish = ({ enabled, status, message }: Pick<AiIntegrationState, 'enabled' | 'status' | 'message'>) => {
         if (disposed) { return; }
         if (!enabled && state.enabled) {
@@ -75,13 +79,15 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
         const sketchPath = options.activeSketchPath();
         if (!vscode.workspace.isTrusted) {
             message = 'Trust this workspace in VS Code to connect AI assistants.';
-        } else if (vscode.env.remoteName) {
-            message = 'AI integration requires a local VS Code window. Remote hosts are not supported.';
+        } else if (vscode.env.remoteName && !isWsl) {
+            message = vscode.env.remoteName === 'wsl'
+                ? 'Install Arduino Maker Workshop in the WSL distribution and reopen the sketch in that WSL window.'
+                : 'AI integration supports local VS Code windows and WSL. Other remote hosts are unsupported.';
         } else if (!sketchPath || !path.isAbsolute(sketchPath) || !['.ino', '.pde'].some(extension => {
             try { return fs.statSync(path.join(sketchPath, path.basename(sketchPath) + extension)).isFile(); }
             catch { return false; }
         })) {
-            message = 'Open a local Arduino sketch folder containing its matching .ino or .pde file.';
+            message = 'Open an Arduino sketch folder containing its matching .ino or .pde file.';
         } else if (!options.ready()) {
             message = 'Waiting for Arduino CLI setup. Open Arduino Home to finish setup.';
         }
@@ -204,42 +210,50 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
         const codex = `[mcp_servers.arduino_maker_workshop]\ncommand = ${JSON.stringify(launch.command)}\nargs = ${JSON.stringify(launch.args)}\nenv = { ${environment} }\ntool_timeout_sec = 900\n`;
         const claude = JSON.stringify({ mcpServers: { arduino_maker_workshop: { type: 'stdio', ...launch } } }, null, 2);
         const copilot = JSON.stringify({ servers: { arduino_maker_workshop: { type: 'stdio', ...launch } } }, null, 2);
+        const location = isWsl ? 'WSL' : 'local';
+        const mcpCommand = isWsl ? 'MCP: Open Remote User Configuration' : 'MCP: Open User Configuration';
         const markdown = [
             '# Arduino Maker Workshop - AI connection',
             '',
+            ...(isWsl ? [
+                'Run your client in this WSL distribution as the same Linux user. Use the Linux configuration files below. A separate Windows client cannot connect to this bridge.',
+                '',
+            ] : []),
             'Sketch selected in this window (access requires AI Integration to be enabled and ready):',
-            '', '```text', sketchPath ?? 'No local sketch selected', '```',
+            '', '```text', sketchPath ?? 'No sketch selected', '```',
             '',
-            'Enable AI Integration once on the AI Integration page in Arduino Maker Workshop. This computer remembers your choice and automatically connects trusted local sketch windows after Arduino CLI is ready. Disable AI Integration to revoke access and stop future automatic connections.',
+            `Enable AI Integration once on the AI Integration page in Arduino Maker Workshop. VS Code remembers your choice and automatically connects trusted ${location} sketch windows after Arduino CLI is ready. Disable AI Integration to revoke access and stop future automatic connections.`,
             '',
-            'AI operations run without extension approval prompts in trusted local workspaces. Compilation runs installed board-package recipes, writes build files, and may download dependencies. Your AI client controls its own tool permissions.',
+            'AI operations run without extension approval prompts in trusted workspaces. Compilation runs installed board-package recipes, writes build files, and may download dependencies. Your AI client controls its own tool permissions.',
             '',
             'Set up each AI client once using the buttons on the AI Integration page, or run Arduino Maker Workshop: Set Up AI Client from the Command Palette. The Codex and Claude Code buttons update only the Arduino Maker Workshop entry in your user configuration. Copilot uses the extension\'s native MCP registration on supported VS Code versions.',
             '',
             '| Client | Setup method |',
             '| --- | --- |',
-            '| Codex desktop / IDE / CLI | Set up Codex, then restart its MCP server or session |',
+            isWsl ? '| Codex IDE / CLI in WSL | Set up Codex, then reload the WSL window or restart the CLI |'
+                : '| Codex desktop / IDE / CLI | Set up Codex, then restart its MCP server or session |',
             '| Claude Code | Set up Claude Code, then start a new conversation |',
             '| Copilot / VS Code | Use with Copilot, then select/start Arduino Maker Workshop |',
             '',
-            'Remembered enablement makes sketches available; client setup tells an assistant how to reach them. The same client entry works with every connected sketch in this computer and VS Code storage profile. Your session tokens are still temporary and never go into client configuration.',
+            'The same client entry works with every connected sketch in this environment and VS Code storage profile. Session tokens are temporary and never go into client configuration.',
             '',
-            'The sections below are manual alternatives. Their configuration blocks already contain your computer\'s paths. Copy only the matching code block contents, without Markdown fence lines. Keep the generated quotes and doubled Windows backslashes when editing files, and preserve unrelated settings and servers. Do not complete both automatic and manual setup.',
+            'For manual setup, copy only the matching code block contents, without Markdown fence lines. Keep the generated paths, quotes and escaping intact. Preserve unrelated settings and servers. Skip manual setup if you already used the setup button.',
             '',
             'Opening this guide does not edit client settings. Reopen it with Arduino Maker Workshop: AI Setup Instructions. Keep these local settings out of version control; they contain local paths but no authentication tokens.',
             '',
-            'No separate Node.js installation is needed. The generated command uses the runtime included with this VS Code installation. Keep the supplied command, args, and env values together; ELECTRON_RUN_AS_NODE=1 lets the runtime run the AI connection without opening another VS Code window.',
+            isWsl ? 'No separate Node.js installation is needed. The generated command uses the Linux runtime included with VS Code Server. Run setup again if a VS Code Server update changes the runtime path.'
+                : 'No separate Node.js installation is needed. Keep the supplied command, args, and env values together. ELECTRON_RUN_AS_NODE=1 runs the AI connection without opening another VS Code window.',
             '',
             '## Manual Codex setup - paste TOML',
             '',
-            'Use this block for the desktop app, IDE extension, or CLI; they share the same configuration. Codex uses TOML for this setup.',
-            '',
-            '1. Open your user configuration file in an editor. The default location is ~/.codex/config.toml on macOS/Linux or %USERPROFILE%\\.codex\\config.toml on Windows. Create the file if needed.',
+            isWsl ? '1. Open or create ~/.codex/config.toml in WSL for the Codex IDE extension or Linux CLI.'
+                : '1. Open or create your Codex configuration file. The default location is ~/.codex/config.toml on macOS/Linux or %USERPROFILE%\\.codex\\config.toml on Windows.',
             '   If CODEX_HOME is set, use config.toml inside that folder. Automatic setup also respects this override.',
             '2. Paste the block below. If [mcp_servers.arduino_maker_workshop] already exists, update its command, args, env, and tool_timeout_sec values instead of adding a second table with the same name. Merge ELECTRON_RUN_AS_NODE into any existing env settings, keeping unrelated variables.',
             '', '```toml', codex, '```',
             '',
-            '3. Save the file. In the desktop app, open Settings > MCP servers and restart Arduino Maker Workshop. Restart the IDE extension or CLI session if using those clients.',
+            isWsl ? '3. Save the file. Reload the WSL window for the IDE extension or restart the Codex CLI in WSL.'
+                : '3. Save the file. In the desktop app, open Settings > MCP servers and restart Arduino Maker Workshop. Restart the IDE extension or CLI session if using those clients.',
             '',
             'The block already includes tool_timeout_sec = 900 to allow time for compilation. It is a separate configuration setting, not an argument. Do not paste this TOML block into an Arguments field.',
             '',
@@ -247,7 +261,8 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
             '',
             '## Manual Claude Code setup - paste JSON',
             '',
-            '1. Close Claude Code, then open its user configuration file in an editor. The default location is ~/.claude.json on macOS/Linux or %USERPROFILE%\\.claude.json on Windows.',
+            isWsl ? '1. Close Claude Code, then open or create ~/.claude.json in WSL.'
+                : '1. Close Claude Code, then open its user configuration file in an editor. The default location is ~/.claude.json on macOS/Linux or %USERPROFILE%\\.claude.json on Windows.',
             '   If CLAUDE_CONFIG_DIR is set, use .claude.json inside that folder. Automatic setup also respects this override.',
             '2. For an empty file, paste the entire JSON block below. For an existing file, add or update only arduino_maker_workshop inside the top-level mcpServers object. Keep other settings and servers. Do not append a second JSON document or duplicate the mcpServers key.',
             '', '```json', claude, '```',
@@ -260,35 +275,37 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
             '',
             'On supported versions, enable AI Integration and select Arduino Maker Workshop in the MCP tools picker. The extension registers it automatically; no configuration needs to be pasted. VS Code controls actual server startup and its own tool permissions.',
             '',
-            'For manual setup, use the Command Palette command MCP: Open User Configuration to open your profile\'s mcp.json. In an empty file, paste the full block below. Otherwise add or update only arduino_maker_workshop inside the existing servers object, keeping other settings. Save, then start or restart the server using MCP: List Servers.',
+            `For manual setup in VS Code, run **${mcpCommand}** to open mcp.json. In an empty file, paste the full block below. Otherwise add or update only arduino_maker_workshop inside the existing servers object, keeping other settings. Save, then start or restart the server using MCP: List Servers.`,
             '', '```json', copilot, '```',
             '', 'This VS Code file uses servers; the Claude Code block uses mcpServers. Use the block for your client.',
             '', '[Official VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)',
-            '', '## Alternative: enter Codex desktop fields individually',
-            '', 'Use this only if you prefer the app form instead of pasting TOML. You do not need to complete both methods.',
-            '', 'In Settings > MCP servers, add a server or edit the existing Arduino Maker Workshop entry:',
-            '', '- Name: arduino_maker_workshop',
-            '- Transport: STDIO (local command)',
-            '', 'Command (copy this full path without surrounding quotes):',
-            '', '```text', launch.command, '```',
-            '', 'Environment variable: set ELECTRON_RUN_AS_NODE to 1. If the form does not offer environment variables, use the complete TOML block above instead.',
-            '', 'Add the following three arguments separately, in order. Copy these raw values without quotes, commas, brackets, or args =. A path containing spaces is still one argument. Windows paths in these fields use single backslashes.',
-            '',
-            ...launch.args.flatMap((argument, index) => [`Argument ${index + 1}:`, '', '```text', argument, '```', '']),
-            'Save and restart the server. Set tool_timeout_sec = 900 separately in its config.toml table as shown in the Codex section; it is not a fourth argument.',
+            ...(isWsl ? [] : [
+                '', '## Alternative: enter Codex desktop fields individually',
+                '', 'Use this only if you prefer the app form instead of pasting TOML. You do not need to complete both methods.',
+                '', 'In Settings > MCP servers, add a server or edit the existing Arduino Maker Workshop entry:',
+                '', '- Name: arduino_maker_workshop',
+                '- Transport: STDIO (local command)',
+                '', 'Command (copy this full path without surrounding quotes):',
+                '', '```text', launch.command, '```',
+                '', 'Environment variable: set ELECTRON_RUN_AS_NODE to 1. If the form does not offer environment variables, use the complete TOML block above instead.',
+                '', 'Add the following three arguments separately, in order. Copy these raw values without quotes, commas, brackets, or args =. A path containing spaces is still one argument. Windows paths in these fields use single backslashes.',
+                '',
+                ...launch.args.flatMap((argument, index) => [`Argument ${index + 1}:`, '', '```text', argument, '```', '']),
+                'Save and restart the server. Set tool_timeout_sec = 900 separately in its config.toml table as shown in the Codex section; it is not a fourth argument.',
+            ]),
             '', '## Check the connection',
             '', 'Paste this test prompt into your AI client.',
             '', `> ${AI_CONNECTION_TEST_PROMPT}`,
             '', 'Once the assistant reports the connected sketch, ask it to compile. Compilation starts without an extension approval prompt.',
             '', '## Next time you open a sketch',
-            '', 'Leave AI Integration enabled. A trusted local sketch window reconnects automatically after Arduino CLI is ready, including after a reload or restart. Your saved client settings remain valid; the next tool call finds the new session. An interrupted compile must be requested again.',
+            '', `Leave AI Integration enabled. A trusted ${location} sketch window reconnects automatically after Arduino CLI is ready, including after a reload or restart. The next tool call finds the new session. An interrupted compile must be requested again.`,
             '', 'Disable AI Integration on the AI Integration page to disconnect enabled windows and stop automatic reconnection for this VS Code user profile on this computer. Closing a window still destroys its temporary session and credentials. Firmware upload requires an explicit discovered local serial port and a successful current AI compilation matching the sketch/profile. It replaces firmware and may reset the board; interrupted uploads are never automatically retried. Analyze a current ESP32 build for memory use, linked symbols and size changes. Serial capture requires an explicit port and baud rate. Choose a fixed duration and output limit or wait up to ten minutes for a literal message. Reset and capture supports selected ESP32 boards on their native USB Serial/JTAG interface; it resets once after opening capture and reports possible startup gaps. Start and stop Serial Monitor tools control the visible VS Code monitor directly without computer use; persistent monitoring does not return a transcript to the assistant. After successful reset and capture, the assistant can start that monitor when requested. Create build profile compiles the requested target and saves its generated dependency configuration under a new name; duplicate build profile copies an existing named configuration without compiling. Creating and duplicating preserve the current Home/default selections and never overwrite another profile. When the user asks to make a named profile active, use select_build_profile instead of editing configuration or computer use; it updates the Home selection without changing default_profile, compiling, or activating disabled profiles. Network/OTA upload, programmer upload, standalone reset without capture, erase, bootloader flashing and arbitrary serial writes are unavailable.',
             '', '## Change an existing build profile',
             '', 'Save the sketch and enable build profiles. Ask for a preview of board options, compiler flags, dependency versions, path removal or the YAML default. Review the proposed settings before asking to apply the preview. An explicit Arduino Home selection is preserved. Compile after applying changes to verify them.',
             '', '## Firmware tests',
             '', 'Discovery listens for a compatible developer build. Opening the port can reset a board. Sending named tests requires the separate user setting arduinoMakerWorkshop.ai.allowFirmwareTests, disabled by default. Use AI integration > Open firmware test settings. Tests can affect physical hardware. Verify the advertised firmware, build and tests before requesting a run.',
             '', '## Using another sketch or computer',
-            '', 'For another sketch, open its trusted local VS Code window and keep the same saved server entry. Multiple different sketches may be connected at once. Run setup again if you move to another computer or VS Code storage profile, or move or reinstall VS Code at a different location. Do not distribute this document as a configuration for other users.',
+            '', 'For another sketch, open a trusted window in the same environment and keep the saved server entry. Multiple different sketches may be connected at once. Run setup again if you change computers, WSL distributions, VS Code storage profiles or installation paths. Do not distribute this document as a configuration for other users.',
             '', 'If several sketches are listed, choose the intended sketch instead of guessing. If a sketch has sessionCount greater than one, close its extra window before requesting project operations. The native VS Code provider uses the same global tools and is advertised in this window only while its session is ready.',
         ].join('\n');
         const document = await vscode.workspace.openTextDocument({ language: 'markdown', content: markdown });
@@ -375,7 +392,9 @@ export function registerAiConnection(context: vscode.ExtensionContext, options: 
                 const result = await setupAiClient(client, launcherDefinition());
                 setup = { client, configPath: result.configPath };
                 const name = client === 'codex' ? 'Codex' : 'Claude Code';
-                const nextStep = client === 'codex' ? 'Restart the MCP server or fully quit and reopen Codex.' : 'Start a new Claude Code session.';
+                const nextStep = client === 'claude' ? 'Start a new Claude Code session.'
+                    : isWsl ? 'Reload the WSL window or restart the Codex CLI in WSL.'
+                    : 'Restart the MCP server or fully quit and reopen Codex.';
                 message = `${name} configuration ${result.changed ? 'saved' : 'already configured'} at ${result.configPath}. ${nextStep} Paste the test prompt from AI Integration into your client.`;
             }
             if (!disposed && state.enabled && revision === enablementRevision) {

@@ -19,7 +19,7 @@ const SERVER_INSTRUCTIONS = [
     'Use the Arduino Maker Workshop tools to identify open Arduino sketches in VS Code, inspect boards, build profiles, dependencies, and connected ports, and perform requested compilation, firmware uploads, or serial monitoring and capture.',
     'Call list_connected_sketches first, then pass the selected absolute sketchPath to other tools. Use the project requested by the user. Ask if the target is unclear.',
     'Use get_project_context to read the board and profiles. activeProfile is the saved Arduino Home selection. resolvedProfile applies to this request only.',
-    'If no sketches are listed, ask the user to open a trusted local sketch and enable AI integration in VS Code.',
+    'If no sketches are listed, ask the user to open a trusted sketch and enable AI integration in VS Code. In WSL, the client and extension must run in the same distribution under the same Linux user.',
     'AI operations run without extension approval dialogs. Interrupted operations are never replayed.',
     'Firmware upload requires an explicit discovered local serial port and a successful current AI build matching the sketch/profile; it replaces the board firmware and may reset the board.',
     'Use the exact discovered local port and firmware baud rate. Opening a serial port may reset the board. For fixed capture pass durationMs and maxOutputBytes. To wait for a literal message use until and timeoutMs instead, optionally setting the rolling output size.',

@@ -6,9 +6,10 @@ the Model Context Protocol (MCP). For tasks you can try with your sketch, see
 
 ## Enable, use, and disable
 
-1. Open a trusted local sketch in VS Code and complete Arduino CLI setup. The
-   first workspace folder must contain a matching `sketchName.ino` or
-   `sketchName.pde`. Use **Add as Active Workspace Folder** if needed.
+1. Open a trusted sketch in a local VS Code window or a [WSL window](#using-wsl)
+   and complete Arduino CLI setup. The first workspace folder must contain
+   a matching `sketchName.ino` or `sketchName.pde`.
+   Use **Add as Active Workspace Folder** if needed.
 2. Open **AI integration** (the robot icon), turn on **Enable AI integration**,
    and wait for **Ready in VS Code**. The integration is disabled by default.
 3. Set up your client using the instructions below. Select **Copy test prompt**,
@@ -16,13 +17,14 @@ the Model Context Protocol (MCP). For tasks you can try with your sketch, see
    current board or build profile.
 
 Select a board or build profile in Arduino Home before requesting board details,
-board examples, or compilation. Use VS Code and your AI client on the same
-computer. Remote SSH, WSL, and container workspaces are unsupported.
+board examples, or compilation. Run your AI client on the same computer as
+VS Code. Remote SSH and Dev Containers are unsupported.
 
-Each client entry works across trusted local sketch windows in the same VS Code
-profile. The extension remembers enablement across restarts. If several sketches
-are available, identify yours by path. Turn off **Enable AI integration** to
-disconnect all sketches in that profile and stop automatic reconnection.
+Each client entry works across trusted sketch windows in the same environment
+and VS Code profile. The extension remembers enablement across restarts.
+If several sketches are available, identify yours by path. Turn off **Enable AI
+integration** to disconnect all sketches in that profile and stop automatic
+reconnection.
 
 ## Client setup
 
@@ -38,6 +40,31 @@ paths, including the Codex timeout setting. Follow its instructions to merge
 the entry into your existing settings. No separate Node.js install is needed.
 Run setup again if you change computers, VS Code profiles, or the VS Code
 installation path.
+
+### Using WSL
+
+Open your sketch in a VS Code WSL window and install Arduino Maker Workshop
+in that distribution. Run your AI client in the **same WSL distribution**
+under the **same Linux user**. Separate Windows clients, including the
+Windows Codex desktop app, are unsupported for WSL sketches.
+
+Run client setup from **AI integration** in the WSL window.
+
+- **Codex** can run as the VS Code extension installed in WSL or as the Linux
+  CLI. Setup updates `~/.codex/config.toml` in WSL by default.
+- **Claude Code** uses `~/.claude.json` in WSL by default. Start a new session
+  in the same distribution after setup.
+- **Copilot** uses VS Code's MCP support. Select **Use with Copilot** in the
+  WSL window and start the server there.
+
+If you use `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, make sure the extension and
+client use the same Linux configuration directory. Keep Windows configuration
+files separate. After restarting the client, try the
+[connection check](AI_PROMPTS.md#check-my-assistant-connection) and confirm
+the reported Linux path matches the sketch open in WSL.
+
+For uploads and serial tools, use a port that Arduino CLI can detect and
+access inside WSL. Enabling AI integration does not forward USB devices.
 
 ## Available tools
 
@@ -433,12 +460,14 @@ After capture succeeds, you can ask the assistant to start the visible monitor.
 
 ## Troubleshooting
 
-- **No sketches appear.** Check that the intended local sketch is open and
+- **No sketches appear.** Check that the intended sketch is open and
   trusted, Arduino CLI is ready, and the AI integration page says **Ready in VS
   Code**. If the same sketch appears more than once, close its extra windows.
 - **The server is missing or stale.** Restart it or reopen the client. If you
   see duplicate entries, keep the `arduino_maker_workshop` entry created by
-  setup. Run client setup again after moving or reinstalling VS Code.
+  setup. Run client setup again after moving or reinstalling VS Code. In WSL,
+  repeat setup in the WSL window if a VS Code Server update changes the path
+  to its Node.js executable.
 - **Sketch connection authentication fails.** Run **Developer: Reload Window**
   in the sketch window, wait for **Ready in VS Code**, and retry the test
   prompt.

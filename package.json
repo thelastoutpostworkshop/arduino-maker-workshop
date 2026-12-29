@@ -194,13 +194,13 @@
           "type": "boolean",
           "scope": "machine",
           "default": false,
-          "markdownDescription": "Enable the local AI assistant bridge in trusted Arduino workspaces on this computer and VS Code profile. Remembers your choice across reloads and restarts. Configure your AI client once from the AI Integration page."
+          "markdownDescription": "Enable the AI assistant bridge for trusted Arduino sketches in local or WSL windows. In WSL, run your client in the same distribution under the same Linux user. VS Code remembers this setting across restarts."
         },
         "arduinoMakerWorkshop.ai.allowFirmwareTests": {
           "type": "boolean",
           "scope": "machine",
           "default": false,
-          "markdownDescription": "Allow AI assistants to send named test requests over serial to compatible developer firmware in trusted local sketches. Tests can affect attached hardware and run without an extension approval prompt. Listening for available tests works with this setting off."
+          "markdownDescription": "Allow AI assistants to send named test requests over serial to compatible developer firmware in trusted local or WSL sketches. Tests can affect attached hardware and run without an extension approval prompt. Listening for available tests works with this setting off."
         },
         "arduinoMakerWorkshop.arduinoCLI.executable": {
           "type": "string",

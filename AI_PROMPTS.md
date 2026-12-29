@@ -4,7 +4,9 @@ Start with the connection check, then copy the prompt for the goal you want to
 achieve. Replace text in square brackets with your own values. You can describe
 your goal in your own words; you do not need to know tool names.
 
-Keep your sketch open in a trusted local VS Code window with AI integration enabled.
+Keep your sketch open in a trusted VS Code window with AI integration enabled.
+In [WSL](AI_ASSISTANTS.md#using-wsl), run your client in the same distribution
+and under the same Linux user as Arduino Maker Workshop.
 See [AI assistant setup](AI_ASSISTANTS.md#enable-use-and-disable) for prerequisites.
 These examples use capabilities available in the current preview, including local
 serial firmware upload. The bridge can send named tests to compatible developer
@@ -57,6 +59,7 @@ Boards Manager.
 current options and defaults. The assistant can highlight a configuration mismatch
 or ambiguity; it does not change your selections or prove which physical board is
 attached. Use the exact detected port address for upload or serial capture below.
+In WSL, choose a Linux port that appears in this list.
 
 ## Set up the board platform my project needs
 

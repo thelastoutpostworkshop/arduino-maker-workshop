@@ -87,7 +87,7 @@ onMounted(() => {
             @update:model-value="setEnabled"
           />
           <p class="text-body-2 text-medium-emphasis mb-4">
-            This setting is remembered across restarts. Enabled integration automatically becomes available in trusted local sketch windows.
+            VS Code remembers this setting across restarts. Trusted sketches reconnect automatically when Arduino CLI is ready.
           </p>
           <v-alert :type="statusType" variant="tonal" density="compact" data-testid="ai-status" role="status">
             <v-alert-title>{{ statusTitle }}</v-alert-title>
@@ -116,8 +116,15 @@ onMounted(() => {
         <v-card-title>Client setup</v-card-title>
         <v-card-text>
           <p class="text-body-2 mb-3">
-            Set up your client once. Codex or Claude Code setup updates the selected client's user configuration with automatically generated bridge paths.
-            Copilot uses VS Code's MCP support. Your AI client's own tool approval settings still apply.
+            <template v-if="state?.isWsl">
+              Run your client in this <strong>WSL distribution</strong> under the same Linux user.
+              Setup updates the Linux configuration for Codex or Claude Code. Use Copilot in this WSL window.
+            </template>
+            <template v-else>
+              Codex or Claude Code setup updates the selected client's user configuration with the bridge paths.
+              Copilot uses VS Code's MCP support.
+            </template>
+            Your AI client's own tool approval settings still apply.
           </p>
           <div class="d-flex flex-wrap ga-2">
             <v-btn :disabled="setupDisabled" variant="tonal" data-testid="ai-setup-codex" @click="setup('codex')">
@@ -147,11 +154,16 @@ onMounted(() => {
               Configuration saved to <code>{{ clientSetup.configPath }}</code>
             </p>
             <p v-if="clientSetup?.client === 'codex'" class="text-body-2 mt-2">
-              In Codex desktop, open <strong>Settings &gt; MCP servers</strong> and restart Arduino Maker Workshop.
-              If the server is missing, quit and reopen Codex. If you use the Codex IDE extension or CLI, restart that client.
+              <template v-if="state.isWsl">
+                Reload this WSL window to restart the Codex extension, or restart the Codex CLI inside WSL.
+              </template>
+              <template v-else>
+                In Codex desktop, open <strong>Settings &gt; MCP servers</strong> and restart Arduino Maker Workshop.
+                If the server is missing, quit and reopen Codex. If you use the Codex IDE extension or CLI, restart that client.
+              </template>
             </p>
             <p v-else-if="clientSetup?.client === 'claude'" class="text-body-2 mt-2">
-              Start a new local Claude Code session and run <code>/mcp</code> to check that Arduino Maker Workshop is connected.
+              Start a new {{ state.isWsl ? 'WSL' : 'local' }} Claude Code session and run <code>/mcp</code> to check that Arduino Maker Workshop is connected.
             </p>
             <p v-else-if="clientSetup?.client === 'copilot'" class="text-body-2 mt-2">
               <template v-if="state.nativeMcpAvailable && !clientSetup.manual">
@@ -167,7 +179,7 @@ onMounted(() => {
               </template>
             </p>
             <p class="text-body-2 mt-2">
-              Paste the test prompt into a local chat. Check that Arduino Maker Workshop's MCP tool ran and returned the
+              Paste the test prompt into your client. Check that Arduino Maker Workshop's MCP tool ran and returned the
               intended sketch path and any selected board or profile.
             </p>
             <div class="d-flex flex-wrap align-center ga-2 mt-3">
@@ -183,8 +195,11 @@ onMounted(() => {
                 <code>/mcp</code> to check for a project setting that overrides the user configuration.
               </p>
               <p class="mt-2">
-                If the server lists no sketches, open and trust a local sketch and wait for <strong>Ready in VS Code</strong>.
+                If the server lists no sketches, open and trust your sketch and wait for <strong>Ready in VS Code</strong>.
                 Check that the client points to the same VS Code profile as the sketch window.
+              </p>
+              <p v-if="state.isWsl" class="mt-2">
+                If a VS Code Server update changes the runtime path, run client setup again in WSL.
               </p>
               <p class="mt-2">
                 If the server cannot connect to or authenticate the sketch window, run <strong>Developer: Reload Window</strong>

@@ -499,6 +499,7 @@ export interface BuildProfileUpdate {
 }
 
 export interface AiIntegrationState {
+  isWsl?: boolean;
   firmwareTestsEnabled?: boolean;
   enabled: boolean;
   status: 'disabled' | 'waiting' | 'connecting' | 'ready' | 'error';

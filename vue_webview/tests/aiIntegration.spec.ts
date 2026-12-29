@@ -76,6 +76,23 @@ test.describe('AI integration setup', () => {
     await expect(page.getByText('MCP: List Servers', { exact: true })).toBeHidden();
   });
 
+  test('offers Linux client setup in a ready WSL window', async ({ page }) => {
+    const wsl = { enabled: true, isWsl: true, nativeMcpAvailable: true };
+    await publishBridgeState(page, { ...wsl, status: 'waiting', message: 'Waiting for Arduino CLI setup.' });
+    await expect(page.getByTestId('ai-setup-codex')).toBeDisabled();
+    await publishBridgeState(page, { ...wsl, status: 'ready', message: 'The bridge is ready.' });
+    await expect(page.getByText(/same Linux user/)).toBeVisible();
+    await page.getByTestId('ai-setup-codex').click();
+    await expect(page.getByText('~/.codex/config.toml', { exact: true })).toBeVisible();
+    await expect(page.getByText(/Reload this WSL window/)).toBeVisible();
+    await expect(page.getByText(/Codex desktop/)).toHaveCount(0);
+    await page.getByTestId('ai-setup-claude').click();
+    await expect(page.getByText(/new WSL Claude Code session/)).toBeVisible();
+    await page.getByTestId('ai-setup-copilot').click();
+    await expect(page.getByText('MCP: List Servers', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('ai-copy-test-prompt')).toBeEnabled();
+  });
+
   test('shows client-specific next steps and confirms only successful copies', async ({ page }) => {
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'clipboard', {

@@ -8,7 +8,8 @@ All notable changes to the Arduino Maker Workshop extension will be documented i
 - Updated the bundled Arduino CLI to 1.6.1.
 - Arduino Home now identifies the built-in, system, or configured CLI and shows its executable path when you hover over the version.
 - VS Code installs Microsoft C/C++ and Serial Monitor alongside Arduino Maker Workshop. Checking for sketches no longer requires starting C/C++.
-- Added an opt-in local MCP server for Codex, Claude Code, and GitHub Copilot in VS Code. Open **AI integration** to enable it for trusted local sketches.
+- Added an opt-in MCP server for Codex, Claude Code, and GitHub Copilot in VS Code. Open **AI integration** to enable it for trusted sketches.
+- AI integration supports [WSL](AI_ASSISTANTS.md#using-wsl) when the client and Arduino Maker Workshop run in the same distribution under the same Linux user.
 - Assistants can inspect sketches and dependencies, find boards, libraries, and examples, install exact indexed board-platform and library versions, and manage build profiles.
 - Compile with live output and structured diagnostics, upload firmware over a local serial port, capture logs in the AI Serial Capture panel, and start or stop VS Code's Serial Monitor.
 - Restart supported ESP32 boards to capture startup logs and decode ESP32 crash backtraces using the matching build.

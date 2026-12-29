@@ -22,18 +22,24 @@ function configuration(enabled = false) {
     };
 }
 
-function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnType<typeof configuration>; ready?: boolean; trusted?: boolean; remote?: string; validSketch?: boolean; execPath?: string } = {}) {
+function fixture(initial: {
+    nativeApi?: boolean | 'throws'; settings?: ReturnType<typeof configuration>; ready?: boolean; trusted?: boolean;
+    remote?: string; validSketch?: boolean; execPath?: string; platform?: NodeJS.Platform; kind?: 'UI' | 'Workspace';
+} = {}) {
+    // Exercise WSL paths even when the tests themselves run on Windows.
+    const hostPath = initial.platform === 'linux' ? path.posix : path;
+    const root = initial.platform === 'linux' ? '/home/test' : process.cwd();
     const commands = new Map<string, (...args: unknown[]) => unknown>();
     const settings = initial.settings ?? configuration();
     let created = 0, disposed = 0, shown = 0, writes = 0, warnings = 0;
     let ready = initial.ready ?? true;
     let validSketch = initial.validSketch ?? true;
-    let sketch: string | undefined = path.resolve('test-sketch');
+    let sketch: string | undefined = hostPath.join(root, 'test-sketch');
     const setups: string[] = [], information: string[] = [], executed: string[] = [], clipboardWrites: string[] = [];
     const states: AiIntegrationState[] = [];
     const preferences: { enabled: boolean; target: number }[] = [];
     const clientCalls: { client: string; launch: AiClientLaunch }[] = [];
-    const sessionOptions: { sketchPath: string; isTrusted(): boolean }[] = [];
+    const sessionOptions: { sketchPath: string; sessionDirectory: string; isTrusted(): boolean }[] = [];
     let createSession: () => Promise<unknown> = async () => ({
         sessionFile: 'private/session.json', sessionId: 'test-session', dispose: async () => { disposed++; },
     });
@@ -52,7 +58,7 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
     class Disposable { constructor(private readonly close: () => void = () => {}) {} dispose() { this.close(); } }
     class Emitter { event = () => new Disposable(); fire() {} dispose() {} }
     const vscode = {
-        Disposable, EventEmitter: Emitter, ConfigurationTarget: { Global: 1 },
+        Disposable, EventEmitter: Emitter, ConfigurationTarget: { Global: 1 }, ExtensionKind: { UI: 1, Workspace: 2 },
         env: {
             remoteName: initial.remote,
             clipboard: { writeText: async (text: string) => { clipboardWrites.push(text); await writeClipboard(text); } },
@@ -109,14 +115,17 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
             created++; sessionOptions.push(options); return createSession();
         } }; }
         if (name === 'node:fs') { return { statSync: () => ({ isFile: () => validSketch }), mkdirSync: () => { writes++; }, copyFileSync: () => { writes++; }, renameSync: () => { writes++; }, rmSync: () => {} }; }
-        if (name === 'node:path') { return path; }
+        if (name === 'node:path') { return hostPath; }
         throw new Error(`Unexpected module ${name}`);
     };
     vm.runInThisContext(`(function(require,module,exports,process){${source}\n})`, { filename })(customRequire, module, module.exports, {
-        pid: process.pid, execPath: initial.execPath ?? process.execPath,
+        pid: process.pid, execPath: initial.execPath ?? process.execPath, platform: initial.platform ?? process.platform,
     });
     const registration = module.exports.registerAiConnection(
-        { globalStorageUri: { fsPath: path.resolve('private') }, extensionPath: path.resolve('extension'), extension: { packageJSON: { version: 'test' } } },
+        {
+            globalStorageUri: { fsPath: hostPath.join(root, 'private') }, extensionPath: hostPath.join(root, 'extension'),
+            extension: { extensionKind: vscode.ExtensionKind[initial.kind ?? 'Workspace'], packageJSON: { version: 'test' } },
+        },
         { handler: async () => ({}), ready: () => ready, activeSketchPath: () => sketch, onStateChanged: (state: AiIntegrationState) => { states.push(state); observe(state); } },
     );
     const command = async (name: string, ...args: unknown[]) => commands.get(`arduinoMakerWorkshop.${name}`)!(...args);
@@ -132,7 +141,7 @@ function fixture(initial: { nativeApi?: boolean | 'throws'; settings?: ReturnTyp
         notify: (callback: typeof notify) => { notify = callback; },
         writeClipboard: (callback: typeof writeClipboard) => { writeClipboard = callback; },
         observe: (callback: typeof observe) => { observe = callback; },
-        changeSketch: (value: string | undefined = path.resolve('other-sketch')) => { sketch = value; },
+        changeSketch: (value: string | undefined = hostPath.join(root, 'other-sketch')) => { sketch = value; },
         ready: (value: boolean) => { ready = value; }, validSketch: (value: boolean) => { validSketch = value; }, flush: () => registration.refresh(),
     };
 }
@@ -185,11 +194,47 @@ test('remembered integration waits for Arduino CLI and workspace trust', async (
     f.ready(true); await f.flush(); assert.equal(f.counts().created, 1); assert.equal(f.registration.getState().status, 'ready');
 });
 
-test('remote and non-sketch folders remain waiting without listener or files', async () => {
-    for (const unsupported of [{ remote: 'ssh-remote' }, { validSketch: false }]) {
+test('WSL client setup uses the trusted Linux sketch, VS Code Server runtime and session directory', async () => {
+    const command = '/home/test/.vscode-server/bin/test/node';
+    const f = fixture({ remote: 'wsl', platform: 'linux', execPath: command, trusted: false });
+    await f.connect();
+    assert.match(f.registration.getState().message, /Trust this workspace/);
+    await assert.rejects(f.setup('codex'), { code: 'BRIDGE_DISABLED' });
+    assert.equal(f.counts().writes, 0);
+    assert.equal(f.clientCalls.length, 0);
+
+    f.vscode.workspace.isTrusted = true;
+    f.trustChange();
+    await f.flush();
+    assert.equal(f.registration.getState().isWsl, true);
+    assert.equal(f.registration.getState().status, 'ready');
+    const directory = '/home/test/private/ai-bridge';
+    assert.equal(f.sessionOptions[0].sketchPath, '/home/test/test-sketch');
+    assert.equal(f.sessionOptions[0].sessionDirectory, directory);
+    const launch = { command, args: [directory + '/launcher.cjs', '--session-dir', directory], env: { ELECTRON_RUN_AS_NODE: '1' } };
+    await f.setup('codex');
+    await f.setup('claude');
+    assert.deepEqual(f.clientCalls, [{ client: 'codex', launch }, { client: 'claude', launch }]);
+    const native = f.definitions()![0];
+    assert.deepEqual({ command: native.command, args: native.args, env: native.env }, launch);
+    await f.showSetup();
+    assert.match(f.setups[0], /WSL/);
+    assert.match(f.setups[0], /MCP: Open Remote User Configuration/);
+    assert.doesNotMatch(f.setups[0], /Codex desktop|%USERPROFILE%/);
+    assert.deepEqual(setupDefinitions(f.setups[0]), [launch, launch, launch]);
+    f.registration.dispose();
+});
+
+test('unsupported remote hosts and non-sketch folders remain waiting without listener or files', async () => {
+    for (const unsupported of [
+        { remote: 'ssh-remote', platform: 'linux' }, { remote: 'dev-container', platform: 'linux' },
+        { remote: 'wsl', platform: 'win32' }, { remote: 'wsl', platform: 'linux', kind: 'UI' }, { validSketch: false },
+    ] as const) {
         const f = fixture({ settings: configuration(true), ...unsupported }); await f.flush();
         assert.equal(f.registration.getState().status, 'waiting'); assert.equal(f.counts().created, 0); assert.equal(f.counts().writes, 0);
-        await assert.rejects(f.setup('codex'), /local|Remote/); assert.equal(f.clientCalls.length, 0);
+        assert.deepEqual(f.definitions(), []);
+        await assert.rejects(f.setup('codex'), { code: 'BRIDGE_DISABLED' }); assert.equal(f.clientCalls.length, 0);
+        f.registration.dispose();
     }
 });
 

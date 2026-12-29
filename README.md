@@ -80,7 +80,9 @@ To build elsewhere, set an absolute path such as `"output": "E:/builds/MyProject
 ### AI Assistant Integration (MCP)
 
 Connect Codex, Claude Code, or GitHub Copilot to your Arduino projects. See the
-[AI Assistants guide](AI_ASSISTANTS.md) for setup and usage.
+[AI Assistants guide](AI_ASSISTANTS.md) for setup and usage. In a
+[WSL window](AI_ASSISTANTS.md#using-wsl), run your AI client and Arduino Maker
+Workshop in the same distribution under the same Linux user.
 
 ### Profiles Manager (Reproducible build profiles)
 

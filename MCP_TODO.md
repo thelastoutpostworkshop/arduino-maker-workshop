@@ -1,5 +1,31 @@
 # MCP verification
 
+## AI clients in WSL
+
+### Automated checks
+
+- [x] Check that a trusted WSL sketch can start the bridge after Arduino CLI
+  is ready. Keep untrusted sketches, Remote SSH and Dev Containers blocked.
+- [x] Check that client setup uses the Linux runtime, launcher and session
+  directory in WSL.
+- [x] Check the WSL client setup buttons and Linux-specific instructions
+  in the webview.
+- [x] Run the packaged bridge in Ubuntu 24.04 with a simulated VS Code host
+  and a temporary Codex configuration. Verify that the Linux Codex app
+  server lists the sketch, reads the selected board and sees the session
+  disappear when the host closes.
+
+### Manual checks with an AI client
+
+- [ ] Open a trusted sketch in WSL and enable AI integration. Set up Codex
+  inside the same distribution and Linux account. Try the
+  [connection prompt](AI_PROMPTS.md#check-my-assistant-connection) and
+  confirm the Linux sketch path and selected board or profile.
+- [ ] Repeat the connection prompt with Claude Code in WSL and Copilot in
+  the WSL window. Verify that setup leaves Windows client settings unchanged.
+- [ ] Reload the WSL window, repeat the connection prompt, then disable AI
+  integration and confirm the sketch is no longer available.
+
 ## Profile context
 
 ### Automated checks

@@ -127,7 +127,7 @@ export const useVsCodeStore = defineStore('vsCode', {
                         this.handleMessage({
                             command: message.command, errorMessage,
                             payload: {
-                                enabled, status: enabled ? 'ready' : 'disabled', message: description,
+                                enabled, status: enabled ? 'ready' : 'disabled', message: description, isWsl: this.aiIntegration?.isWsl,
                                 nativeMcpAvailable: true, busy: false, firmwareTestsEnabled: false, clientSetup,
                             } satisfies AiIntegrationState
                         });
