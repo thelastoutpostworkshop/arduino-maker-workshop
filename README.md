@@ -1,9 +1,10 @@
 # Arduino Maker Workshop
 
-The ultimate tool for makers to bring Arduino projects to life in Visual Studio Code.
 <a href="https://www.buymeacoffee.com/thelastoutpostworkshop" target="_blank">
 <img src="https://cdn.buymeacoffee.com/buttons/v2/default-orange.png" alt="Buy Me A Coffee" width="200"></a>
 </a>
+
+The ultimate tool for makers to bring Arduino projects to life in Visual Studio Code.
 
 ## Supported platforms
 
