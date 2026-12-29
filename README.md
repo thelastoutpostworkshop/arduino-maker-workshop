@@ -2,7 +2,7 @@
 
 The ultimate tool for makers to bring Arduino projects to life in Visual Studio Code.
 <a href="https://www.buymeacoffee.com/thelastoutpostworkshop" target="_blank">
-<img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" alt="Buy Me A Coffee">
+<img src="https://cdn.buymeacoffee.com/buttons/v2/default-orange.png" alt="Buy Me A Coffee" width="200"></a>
 </a>
 
 ## Supported platforms
