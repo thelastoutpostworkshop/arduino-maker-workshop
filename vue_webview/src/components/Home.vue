@@ -11,6 +11,15 @@ import { getAvailablePorts, resolvePortValue } from '@/utilities/utils';
 const buildProfilesTutorialUrl = 'https://youtu.be/i0gzop0k6yY';
 const router = useRouter()
 const store = useVsCodeStore();
+const cliStatus = computed(() => store.projectStatus?.cli_status);
+const cliLabel = computed(() => {
+  switch (cliStatus.value?.source) {
+    case 'bundled': return 'Built-in CLI';
+    case 'system': return 'System CLI';
+    case 'configured': return 'Configured CLI';
+    default: return 'Arduino CLI';
+  }
+});
 const aiAvailability = computed(() => {
   switch (store.aiIntegration?.status) {
     case 'disabled': return 'Disabled';
@@ -298,8 +307,6 @@ watch((portSelected), (newPort) => {
   shouldSyncPort.value = false;
 });
 
-watch([() => store.cliStatus, () => store.projectStatus], () => { }, { immediate: true });
-
 onMounted(() => {
   store.sendMessage({ command: ARDUINO_MESSAGES.AI_GET_STATE, errorMessage: '', payload: '' });
   store.sendMessage({ command: ARDUINO_MESSAGES.ARDUINO_PROJECT_STATUS, errorMessage: "", payload: "" });
@@ -318,14 +325,12 @@ onMounted(() => {
       </v-row>
       <v-row class="mt-4">
         <v-col cols="12">
-          <v-alert v-if="store.projectStatus?.status == ARDUINO_ERRORS.CLI_NOT_WORKING" type="error">
-            <v-alert-title>CLI Not working</v-alert-title>
-            The built-in CLI is not responding, see the "{{ ArduinoExtensionChannelName }}" output window for more
-            information
+          <v-alert v-if="store.projectStatus?.status == ARDUINO_ERRORS.CLI_NOT_WORKING || cliStatus?.VersionString === ''" type="error">
+            <v-alert-title>CLI unavailable</v-alert-title>
+            The Arduino CLI is not responding. See the "{{ ArduinoExtensionChannelName }}" output window for details.
           </v-alert>
-          <div v-if="store.projectStatus?.status != ARDUINO_ERRORS.CLI_NOT_WORKING" class="text-right" data-testid="cli-version">
-            Built-in CLI v{{ store.projectStatus?.cli_status?.VersionString }} ({{ store.projectStatus?.cli_status?.Date
-            }})
+          <div v-else-if="cliStatus?.VersionString" class="text-right" data-testid="cli-version" :title="cliStatus.executablePath">
+            {{ cliLabel }} v{{ cliStatus.VersionString }} ({{ cliStatus.Date }})
           </div>
           <v-alert v-if="store.projectStatus?.status == ARDUINO_ERRORS.CONFIG_FILE_PROBLEM" type="error">
             <v-alert-title>Arduino Config File Problem</v-alert-title>

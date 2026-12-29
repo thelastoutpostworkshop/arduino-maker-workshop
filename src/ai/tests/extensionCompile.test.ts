@@ -29,13 +29,15 @@ import * as profileSelection from '../profileSelection';
 import * as preCompileScript from '../../preCompileScript';
 import * as firmwarePathMapping from '../../firmwarePathMapping';
 import { parse as parseYaml } from 'yaml';
+import type { ArduinoCLIStatus } from '../../shared/messages';
 
 interface TestedCli {
     arduinoCLIPath: string;
     compileOrUploadRunning: boolean;
     isProfileEditBusy(): boolean;
     compile(): Promise<string>;
-    getCLIStatus(): { VersionString: string };
+    isCLIReady(): Promise<boolean>;
+    getCLIStatus(): ArduinoCLIStatus;
     compileForAssistant(target: ProjectInspection, signal: AbortSignal, progress: (value: OperationProgress) => void,
         checkCurrent: () => string | undefined, compileLogs: compileLog.CompileLogStore): Promise<AiOperationResult>;
     decodeBacktraceForAssistant(target: ProjectInspection, log: string, signal: AbortSignal, progress: (value: OperationProgress) => void): Promise<backtrace.BacktraceDecodeResult>;
@@ -195,7 +197,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     }
     const dependencies: Record<string, unknown> = {
         vscode: {
-            workspace, ProgressLocation: { Notification: 15 },
+            workspace, Uri: { file: (name: string) => name }, ProgressLocation: { Notification: 15 },
             window: {
                 createOutputChannel: () => outputChannel,
                 showErrorMessage: () => undefined,
@@ -273,7 +275,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     const compile = (signal = new AbortController().signal, selected = target(), checkCurrent: () => string | undefined = () => undefined) =>
         cli.compileForAssistant(selected, signal, (value) => progress.push(value), checkCurrent, compileLogs);
     return {
-        cli, sketch, configurationPath, configuration, workspace, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories, platformInventories,
+        cli, sketch, configurationPath, configuration, workspace, dependencies, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories, platformInventories,
         compileStatusBarItem, target, compile, compileLogs, captureView,
         async manualCompile(active: ProjectInspection) {
             Object.assign(workspace, { getConfiguration: () => ({ get: () => '' }) });
@@ -335,6 +337,37 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         cancelUi: () => { cancellationRequested = true; for (const listener of [...cancelListeners]) { listener(); } }
     };
 }
+
+test('CLI status reports the selected executable even when a configured path is missing', async t => {
+    const { cli, workspace, dependencies, sketch } = host(t);
+    const settings = { installPath: sketch, executable: 'arduino-cli' };
+    const configured = path.join(sketch, settings.executable);
+    const system = path.join(sketch, 'bin', settings.executable);
+    const bundled = path.join(sketch, 'bundled', settings.executable);
+    Object.assign(workspace, {
+        getConfiguration: () => ({ get: (key: keyof typeof settings) => settings[key] }),
+        fs: { stat: async (file: string) => { if (file !== configured) { throw new Error('missing'); } } },
+    });
+    dependencies.which = async () => system;
+    const version = { VersionString: '1.6.0', Date: '2026-11-10T15:30:50Z' };
+    Object.assign(cli, { getBundledArduinoCliPath: async () => bundled, checkArduinoCLICommand: async () => version });
+    const check = async (source: ArduinoCLIStatus['source'], executablePath: string) => {
+        assert.equal(await cli.isCLIReady(), true);
+        assert.equal(cli.arduinoCLIPath, executablePath);
+        assert.deepEqual(cli.getCLIStatus(), { ...version, source, executablePath });
+    };
+    await check('configured', configured);
+    settings.installPath = path.join(sketch, 'missing');
+    await check('system', system);
+    settings.installPath = '';
+    await check('system', system);
+    dependencies.which = async () => { throw new Error('not on PATH'); };
+    await check('bundled', bundled);
+    Object.assign(cli, { checkArduinoCLICommand: async () => { throw new Error('failed'); } });
+    assert.equal(await cli.isCLIReady(), false);
+    assert.equal(cli.getCLIStatus().VersionString, '');
+    assert.equal(cli.getCLIStatus().source, undefined);
+});
 
 const installedUserLibrary = (name = 'ArduinoJson', version = '7.3.0') => ({ library: { name, version, location: 'user' } });
 const libraryProcessResult = (value: unknown, overrides: Partial<ProcessResult> = {}): ProcessResult => ({

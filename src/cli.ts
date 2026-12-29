@@ -1,6 +1,6 @@
 import { commands, debug, OutputChannel, Uri, window, workspace, ExtensionContext, ProgressLocation } from "vscode";
 import { arduinoCLI, arduinoExtensionChannel, arduinoProject, arduinoYaml, compileOutputView, aiSerialCaptureView, compileStatusBarExecuting, compileStatusBarItem, compileStatusBarNotExecuting, loadArduinoConfiguration, shouldCheckForUpdates, updateStateCompileUpload, uploadStatusBarExecuting, uploadStatusBarItem, uploadStatusBarNotExecuting } from "./extension";
-import { ArduinoCLIStatus, BuildOptions, CompileResult, PROFILES_STATUS } from "./shared/messages";
+import { ArduinoCLISource, ArduinoCLIStatus, BuildOptions, CompileResult, PROFILES_STATUS } from "./shared/messages";
 import { getSerialMonitorApi, MonitorPortSettings, SerialMonitorApi, Version } from "@microsoft/vscode-serial-monitor-api";
 import { COMPILE_RESULT_FILE, VSCODE_FOLDER } from "./ArduinoProject";
 import { CLIArguments } from "./cliArgs";
@@ -78,6 +78,7 @@ export class ArduinoCLI {
 	private cliArgs = new CLIArguments();
 	private _lastCLIError: string = "";
 	private cliStatus: ArduinoCLIStatus = { VersionString: "", Date: "" };
+	private cliCheckId = 0;
 	private arduinoConfig = new ArduinoConfiguration();
 	private cliCache: CliCache;
 
@@ -115,16 +116,21 @@ export class ArduinoCLI {
 
 	// Determine if the arduino-cli is ready to be used
 	public async isCLIReady(): Promise<boolean> {
-		await this.getArduinoCliPath();
-
-		if (this.arduinoCLIPath === '') {
-			return false;
-		}
+		// A settings change can start a second check while the first CLI is still responding.
+		const checkId = ++this.cliCheckId;
+		const selected = await this.resolveArduinoCli();
+		if (checkId !== this.cliCheckId) { return false; }
+		this.arduinoCLIPath = selected.executablePath;
+		this.cliStatus = { VersionString: "", Date: "" };
+		if (!this.arduinoCLIPath) { return false; }
 		try {
-			this.cliStatus = await this.checkArduinoCLICommand();
+			const version = await this.checkArduinoCLICommand();
+			if (checkId !== this.cliCheckId) { return false; }
+			this.cliStatus = { ...version, ...selected };
+			this._lastCLIError = "";
 			return true;
 		} catch (error) {
-			this._lastCLIError = "Cannot get CLI version";
+			if (checkId === this.cliCheckId) { this._lastCLIError = "Cannot get CLI version"; }
 			return false;
 		}
 	}
@@ -2475,49 +2481,34 @@ export class ArduinoCLI {
 		return arduinoProject.getBoard();
 	}
 
-	private async getArduinoCliPath() {
-		this.arduinoCLIPath = await this.getSystemArduinoCliPath();
-		if (!this.arduinoCLIPath) {
-			this.arduinoCLIPath = await this.getBundledArduinoCliPath();
-		}
-	}
-
-	private async getSystemArduinoCliPath() {
+	private async resolveArduinoCli(): Promise<{ executablePath: string; source: ArduinoCLISource }> {
 		const platform = os.platform();
 		const extConfig = workspace.getConfiguration('arduinoMakerWorkshop.arduinoCLI');
-		const arduinoCLIInstallPath = extConfig.get('installPath') || '';
-		let arduinoCLIExecutable = extConfig.get('executable');
+		const arduinoCLIInstallPath = extConfig.get<string>('installPath') || '';
+		let arduinoCLIExecutable = extConfig.get<string>('executable');
 
 		if (!arduinoCLIExecutable) {
 			arduinoCLIExecutable = platform === 'win32' ? 'arduino-cli.exe' : 'arduino-cli';
 		}
 
-		const tryResolvePath = async (candidate: string): Promise<string> => {
-			if (!candidate) {
-				return '';
-			}
-			try {
-				const arduinoCLIUri = Uri.file(candidate);
-				await workspace.fs.stat(arduinoCLIUri);
-				this.arduinoCLIChannel.appendLine(`Using arduino CLI in ${candidate}`);
-				return candidate;
-			} catch {
-				return '';
-			}
-		};
-
-		const configuredPath = await tryResolvePath(path.join(arduinoCLIInstallPath, arduinoCLIExecutable));
-		if (configuredPath) {
-			return configuredPath;
+		const configuredPath = path.join(arduinoCLIInstallPath, arduinoCLIExecutable);
+		try {
+			await workspace.fs.stat(Uri.file(configuredPath));
+			this.arduinoCLIChannel.appendLine(`Using Arduino CLI in ${configuredPath}`);
+			return { executablePath: configuredPath, source: 'configured' };
+		} catch {
+			// The configured CLI is missing. Continue with PATH and then the bundled CLI.
 		}
 
 		try {
 			const which = require('which');
 			const detectedArduinoCLI = await which(arduinoCLIExecutable);
-			this.arduinoCLIChannel.appendLine(`Found system installed arduino CLI in ${detectedArduinoCLI}`);
-			return detectedArduinoCLI;
+			// which also accepts an explicit path in the executable setting.
+			const source = path.basename(arduinoCLIExecutable) === arduinoCLIExecutable ? 'system' : 'configured';
+			this.arduinoCLIChannel.appendLine(`Found ${source} Arduino CLI in ${detectedArduinoCLI}`);
+			return { executablePath: detectedArduinoCLI, source };
 		} catch {
-			return '';
+			return { executablePath: await this.getBundledArduinoCliPath(), source: 'bundled' };
 		}
 	}
 

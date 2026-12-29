@@ -6,6 +6,7 @@ All notable changes to the Arduino Maker Workshop extension will be documented i
 
 - Arduino Home, the compile and upload controls, and enabled AI connections now update when you create, rename, or delete the main `.ino` file in the active folder. You can add a sketch to an empty folder without reloading VS Code.
 - Updated the bundled Arduino CLI to 1.6.1.
+- Arduino Home now identifies the built-in, system, or configured CLI and shows its executable path when you hover over the version.
 - VS Code installs Microsoft C/C++ and Serial Monitor alongside Arduino Maker Workshop. Checking for sketches no longer requires starting C/C++.
 - Added an opt-in local MCP server for Codex, Claude Code, and GitHub Copilot in VS Code. Open **AI integration** to enable it for trusted local sketches.
 - Assistants can inspect sketches and dependencies, find boards, libraries, and examples, install exact indexed board-platform and library versions, and manage build profiles.

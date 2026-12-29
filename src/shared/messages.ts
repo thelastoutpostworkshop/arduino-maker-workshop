@@ -146,7 +146,11 @@ export interface ArduinoProjectStatus {
   sketchName?: string;
 }
 
+export type ArduinoCLISource = 'bundled' | 'system' | 'configured';
+
 export interface ArduinoCLIStatus {
+  source?: ArduinoCLISource;
+  executablePath?: string;
   Application?: string;
   VersionString: string;
   Commit?: string;

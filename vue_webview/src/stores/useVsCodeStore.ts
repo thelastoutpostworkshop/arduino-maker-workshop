@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { ARDUINO_MESSAGES, ArduinoCLIStatus, ArduinoProjectConfiguration, BacktraceDecodeResult, BoardConfiguration, WebviewToExtensionMessage, PlatformsList, CorePlatforms, Libsearch, Liblist, BoardConnected, ArduinoProjectStatus, Outdated, ArduinoConfig, LibraryInformation, THEME_COLOR, SketchProjectFile, PROFILES_STATUS, ESP32_PARTITION_BUILDER_BASE_URL } from '@shared/messages';
+import { ARDUINO_MESSAGES, ArduinoProjectConfiguration, BacktraceDecodeResult, BoardConfiguration, WebviewToExtensionMessage, PlatformsList, CorePlatforms, Libsearch, Liblist, BoardConnected, ArduinoProjectStatus, Outdated, ArduinoConfig, LibraryInformation, THEME_COLOR, SketchProjectFile, PROFILES_STATUS, ESP32_PARTITION_BUILDER_BASE_URL } from '@shared/messages';
 import { vscode } from '@/utilities/vscode';
 import * as yaml from 'yaml';
 import { AI_CONNECTION_TEST_PROMPT, type AiIntegrationState, type AiSetupClient } from '@shared/messages';
@@ -37,7 +37,6 @@ function sleep(ms: number): Promise<void> {
 
 export const useVsCodeStore = defineStore('vsCode', {
     state: () => ({
-        cliStatus: null as ArduinoCLIStatus | null,
         projectInfo: null as ArduinoProjectConfiguration | null,
         projectStatus: null as ArduinoProjectStatus | null,
         boardOptions: null as BoardConfiguration | null,

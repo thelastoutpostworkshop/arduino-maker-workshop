@@ -1,5 +1,7 @@
 {
   "cli_status": {
+    "source": "bundled",
+    "executablePath": "/opt/arduino-maker-workshop/arduino_cli/linux/x64/arduino-cli",
     "Application": "arduino-cli",
     "VersionString": "1.6.1",
     "Commit": "36efbd95c",

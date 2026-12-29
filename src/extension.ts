@@ -411,27 +411,26 @@ async function initializeArduino(context: ExtensionContext): Promise<boolean> {
 	context.subscriptions.push(window.onDidChangeActiveColorTheme(colorTheme => changeTheme(colorTheme.kind)));
 
 	context.subscriptions.push(workspace.onDidChangeConfiguration((event) => {
-		// Check if the `arduinoMakerWorkshop.arduinoCLI.executable` setting has changed
+		if (!event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI')) { return; }
 		if (debounceTimeout) {
 			clearTimeout(debounceTimeout);
 		}
 
 		debounceTimeout = setTimeout(async () => {
-			if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.executable')) {
-				if (await arduinoCLI.isCLIReady()) {
-					arduinoExtensionChannel.appendLine(`Arduino CLI is ready, path: ${arduinoCLI.arduinoCLIPath}`);
-					window.showInformationMessage(`Arduino CLI executable changed to: ${arduinoCLI.arduinoCLIPath}`);
-				}
-			} else {
-				arduinoExtensionChannel.appendLine(`${arduinoCLI.lastCLIError()}`);
-			}
-
-			if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.installPath')) {
+			if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.executable') ||
+				event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.installPath')) {
 				if (await arduinoCLI.isCLIReady()) {
 					arduinoExtensionChannel.appendLine(`Arduino CLI is ready, path: ${arduinoCLI.arduinoCLIPath}`);
 					window.showInformationMessage(`Arduino CLI executable changed to: ${arduinoCLI.arduinoCLIPath}`);
 				} else {
 					arduinoExtensionChannel.appendLine(`${arduinoCLI.lastCLIError()}`);
+				}
+				if (VueWebviewPanel.currentPanel) {
+					VueWebviewPanel.sendMessage({
+						command: ARDUINO_MESSAGES.ARDUINO_PROJECT_STATUS,
+						payload: arduinoProject.getStatus(),
+						errorMessage: ""
+					});
 				}
 			}
 			if (event.affectsConfiguration('arduinoMakerWorkshop.arduinoCLI.userDirectory')) {

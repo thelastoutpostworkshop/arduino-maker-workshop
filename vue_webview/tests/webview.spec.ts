@@ -95,6 +95,38 @@ test.describe('webview dev server', () => {
     ).toBeChecked();
   });
 
+  test('updates the CLI source, version and executable path while Home is open', async ({ page }) => {
+    await page.goto('/');
+    const version = page.getByTestId('cli-version');
+    await expect(version).toContainText('Built-in CLI');
+
+    for (const [source, label, executablePath] of [
+      ['system', 'System CLI', '/home/user/.local/bin/arduino-cli'],
+      ['configured', 'Configured CLI', '/opt/custom/arduino-cli'],
+      [undefined, 'Arduino CLI', undefined],
+    ] as const) {
+      const cli = { ...projectStatus.cli_status, source, executablePath, VersionString: '1.6.0' };
+      await page.evaluate(async ({ command, cli }) => {
+        const storeUrl = '/src/stores/useVsCodeStore.ts';
+        const { useVsCodeStore } = await import(storeUrl);
+        useVsCodeStore().handleMessage({ command, payload: { status: 0, cli_status: cli }, errorMessage: '' });
+      }, { command: ARDUINO_MESSAGES.ARDUINO_PROJECT_STATUS, cli });
+
+      await expect(version).toHaveText(`${label} v${cli.VersionString} (${cli.Date})`);
+      expect(await version.getAttribute('title')).toBe(executablePath ?? null);
+    }
+  });
+
+  test('reports a CLI failure on Home without assuming a built-in CLI', async ({ page }) => {
+    await page.route('**/mock/project_status.json', route => route.fulfill({
+      json: { status: ARDUINO_ERRORS.CLI_NOT_WORKING },
+    }));
+    await page.goto('/');
+
+    await expect(page.getByText('The Arduino CLI is not responding')).toBeVisible();
+    await expect(page.getByTestId('cli-version')).toBeHidden();
+  });
+
   test('renders other tools and decodes a backtrace', async ({ page }) => {
     await page.goto('/');
 

@@ -212,7 +212,7 @@
           "type": "string",
           "scope": "machine",
           "default": "",
-          "description": "File system path to where the arduino-cli is located (leave blank to use the bundled CLI)."
+          "description": "Directory containing the Arduino CLI executable. If left blank, the extension searches PATH first and falls back to the built-in CLI."
         },
         "arduinoMakerWorkshop.arduinoCLI.userDirectory": {
           "type": "string",
