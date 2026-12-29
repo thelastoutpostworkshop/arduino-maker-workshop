@@ -1,6 +1,6 @@
 import { commands, debug, OutputChannel, Uri, window, workspace, ExtensionContext, ProgressLocation } from "vscode";
 import { arduinoCLI, arduinoExtensionChannel, arduinoProject, arduinoYaml, compileOutputView, aiSerialCaptureView, compileStatusBarExecuting, compileStatusBarItem, compileStatusBarNotExecuting, loadArduinoConfiguration, shouldCheckForUpdates, updateStateCompileUpload, uploadStatusBarExecuting, uploadStatusBarItem, uploadStatusBarNotExecuting } from "./extension";
-import { ArduinoCLISource, ArduinoCLIStatus, BuildOptions, CompileResult, PROFILES_STATUS } from "./shared/messages";
+import { ArduinoCLISource, ArduinoCLIStatus, BuildOptions, CompileResult, PROFILES_STATUS, type SerialMonitorAfterUpload } from "./shared/messages";
 import { getSerialMonitorApi, MonitorPortSettings, SerialMonitorApi, Version } from "@microsoft/vscode-serial-monitor-api";
 import { COMPILE_RESULT_FILE, VSCODE_FOLDER } from "./ArduinoProject";
 import { CLIArguments } from "./cliArgs";
@@ -1876,30 +1876,63 @@ export class ArduinoCLI {
 	}
 
 
+	public getSerialMonitorAfterUpload(): SerialMonitorAfterUpload {
+		const mode = workspace.getConfiguration('arduinoMakerWorkshop').get<string>('serialMonitorAfterUpload', 'always');
+		return mode === 'resume' || mode === 'never' ? mode : 'always';
+	}
+
+	/** Release only the upload device and remember the exact name Serial Monitor used. */
+	private async stopUploadMonitor(api: SerialMonitorApi, port: string): Promise<string | undefined> {
+		if (!port) { return undefined; }
+		if (await api.stopMonitoringPort(port)) { return port; }
+
+		// On macOS, Home lists the tty device for monitoring while the CLI usually uploads via cu.
+		if (os.platform() === 'darwin') {
+			const match = /^\/dev\/(cu|tty)\.([^/]+)$/.exec(port);
+			if (match) {
+				const alias = `/dev/${match[1] === 'cu' ? 'tty' : 'cu'}.${match[2]}`;
+				if (await api.stopMonitoringPort(alias)) { return alias; }
+			}
+		}
+		return undefined;
+	}
+
+	private async prepareUploadMonitor(profile: string | undefined): Promise<MonitorPortSettings | undefined> {
+		if (!this.serialMonitorAPI) { return undefined; }
+		const settings = profile !== undefined
+			? arduinoYaml.getProfileMonitorPortSettings(profile)
+			: arduinoProject.getMonitorPortSettings();
+		if (!settings) { return undefined; }
+
+		const mode = this.getSerialMonitorAfterUpload();
+		const monitor = { ...settings };
+		const uploadPort = profile !== undefined ? monitor.port : arduinoProject.getPort();
+		let stoppedPort: string | undefined;
+		try {
+			stoppedPort = await this.stopUploadMonitor(this.serialMonitorAPI, uploadPort);
+		} catch (error) {
+			compileOutputView?.appendInfo(`Could not stop Serial Monitor on ${uploadPort}. Stop monitoring in VS Code and try again.\n`);
+			throw error;
+		}
+		if (mode === 'never') { return undefined; }
+		if (mode === 'resume') { return stoppedPort ? { ...monitor, port: stoppedPort } : undefined; }
+		return monitor.port ? monitor : undefined;
+	}
+
 	public async upload() {
 		if (this.compileOrUploadRunning) {
 			await compileOutputView?.prepare('Arduino CLI Output', false);
 			return;
 		}
-		const useBuildProfile = arduinoYaml.status() == PROFILES_STATUS.ACTIVE;
+		const currentProfile = () => arduinoYaml.status() === PROFILES_STATUS.ACTIVE ? arduinoYaml.getProfileName() : undefined;
+		const profile = currentProfile();
+		const useBuildProfile = profile !== undefined;
 		this.compileOrUploadRunning = true;
 		const controller = new AbortController();
-		const uploadTitleBase = useBuildProfile
-			? `Uploading from profile ${arduinoYaml.getProfileName()}`
-			: `Uploading to ${arduinoProject.getBoard()} `;
-		let uploadTitle = uploadTitleBase;
-		let errorMsg: string;
-		if (useBuildProfile) {
-			errorMsg = `Uploading failed from profile ${arduinoYaml.getProfileName()}`;
-		} else {
-			errorMsg = "Failed to upload";
-		}
+		let uploadTitle = useBuildProfile ? `Uploading from profile ${profile}` : `Uploading to ${arduinoProject.getBoard()}`;
+		const errorMsg = useBuildProfile ? `Uploading failed from profile ${profile}` : "Failed to upload";
 
 		try {
-			if (this.serialMonitorAPI) {
-				const port = useBuildProfile ? arduinoYaml.getProfilePort(arduinoYaml.getProfileName()) : arduinoProject.getPort();
-				if (port) { await this.serialMonitorAPI.stopMonitoringPort(port); }
-			}
 			if (!useBuildProfile && arduinoProject.useProgrammer()) {
 				uploadTitle += ` using programmer ${arduinoProject.getProgrammer()}`;
 			}
@@ -1920,15 +1953,21 @@ export class ArduinoCLI {
 				},
 				async (progress, token) => {
 					uploadStatusBarItem.text = uploadStatusBarExecuting;
-					// If the token signals cancellation
-					token.onCancellationRequested(() => {
-						controller.abort();
-						uploadStatusBarItem.text = uploadStatusBarNotExecuting;
-						// this.setBuildResult(false);
-					});
-
+					token.onCancellationRequested(() => controller.abort());
+					if (token.isCancellationRequested) { controller.abort(); }
+					await this.serialMonitorReady;
+					controller.signal.throwIfAborted();
+					if (currentProfile() !== profile) {
+						compileOutputView?.appendInfo('The build profile changed. Start the upload again.\n');
+						throw new Error('The build profile changed during upload preparation.');
+					}
+					// getUploadArguments refreshes the project configuration. Use the same
+					// target for the monitor and the uploader, even if Home changes later.
+					const args = this.cliArgs.getUploadArguments(uploadFields);
+					const monitor = args.length ? await this.prepareUploadMonitor(profile) : undefined;
+					controller.signal.throwIfAborted();
 					await arduinoCLI.runArduinoCommand(
-						() => this.cliArgs.getUploadArguments(uploadFields),
+						() => args,
 						errorMsg,
 						{ caching: CacheState.NO, ttl: 0 },
 						false,
@@ -1938,30 +1977,13 @@ export class ArduinoCLI {
 						compileOutputView,
 						controller.signal
 					);
-					uploadStatusBarItem.text = uploadStatusBarNotExecuting;
-					if (this.serialMonitorAPI) {
-						let monitorPortSettings: MonitorPortSettings;
-						if (useBuildProfile) {
-							const profileName = arduinoYaml.getProfileName(); // resolves default or selected
-							const monitorPortSettings = arduinoYaml.getProfileMonitorPortSettings(profileName);
-							if (monitorPortSettings) {
-								arduinoExtensionChannel.appendLine(`Starting serial monitor with build profile '${profileName}': ${JSON.stringify(monitorPortSettings)}`);
-								await this.serialMonitorAPI.startMonitoringPort(monitorPortSettings).then((port) => {
-									arduinoExtensionChannel.appendLine(`Serial monitor started on port ${port}`);
-								}).catch((err) => {
-									arduinoExtensionChannel.appendLine(`Error starting serial monitor: ${err.message}`);
-								});
-							}
-
-
-						} else {
-							monitorPortSettings = arduinoProject.getMonitorPortSettings();
-							arduinoExtensionChannel.appendLine(`Starting serial monitor with settings: ${JSON.stringify(monitorPortSettings)}`);
-							await this.serialMonitorAPI.startMonitoringPort(monitorPortSettings).then((port) => {
-								arduinoExtensionChannel.appendLine(`Serial monitor started on port ${port}`);
-							}).catch((err) => {
-								arduinoExtensionChannel.appendLine(`Error starting serial monitor: ${err.message}`);
-							});
+					controller.signal.throwIfAborted();
+					if (monitor && this.serialMonitorAPI) {
+						try {
+							await this.serialMonitorAPI.startMonitoringPort(monitor);
+							arduinoExtensionChannel.appendLine(`Serial monitor started on port ${monitor.port}`);
+						} catch (error) {
+							arduinoExtensionChannel.appendLine(`Error starting serial monitor on ${monitor.port}: ${error}`);
 						}
 					}
 				}
@@ -1969,7 +1991,6 @@ export class ArduinoCLI {
 			compileOutputView?.setStatus('success', 'Upload completed successfully.');
 			compileOutputView?.appendInfo('Upload completed successfully.\n');
 		} catch (error) {
-			uploadStatusBarItem.text = uploadStatusBarNotExecuting;
 			console.log(error);
 			if (controller.signal.aborted || (error instanceof Error && error.message === "Upload cancelled by user.")) {
 				compileOutputView?.setStatus('canceled', 'Upload cancelled by user.');
@@ -1978,8 +1999,10 @@ export class ArduinoCLI {
 				compileOutputView?.setStatus('failure', 'Upload failed.');
 				compileOutputView?.appendInfo('Upload failed.\n');
 			}
+		} finally {
+			uploadStatusBarItem.text = uploadStatusBarNotExecuting;
+			this.compileOrUploadRunning = false;
 		}
-		this.compileOrUploadRunning = false;
 	}
 
 	public async burnBootloader(): Promise<void> {

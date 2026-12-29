@@ -9,6 +9,7 @@ import { activateBuildProfiles, arduinoCLI, arduinoExtensionChannel, arduinoProj
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const monitorAfterUploadSetting = 'arduinoMakerWorkshop.serialMonitorAfterUpload';
 
 
 export class VueWebviewPanel {
@@ -50,6 +51,7 @@ export class VueWebviewPanel {
                         }
                         this._pendingMessages = [];
                         arduinoExtensionChannel.appendLine("Arduino Web view ready");
+                        this.sendMonitorAfterUpload();
                         void this.handleAiIntegrationMessage({ command: ARDUINO_MESSAGES.AI_GET_STATE, errorMessage: '', payload: '' });
                         break;
                     case ARDUINO_MESSAGES.WEBVIEW_HEARTBEAT_REQUEST:
@@ -197,6 +199,9 @@ export class VueWebviewPanel {
                         break;
                     case ARDUINO_MESSAGES.SET_MONITOR_PORT_SETTINGS:
                         this.setMonitorPortSettings(message);
+                        break;
+                    case ARDUINO_MESSAGES.OPEN_SERIAL_MONITOR_SETTINGS:
+                        void commands.executeCommand('workbench.action.openSettings', `@id:${monitorAfterUploadSetting}`);
                         break;
                     case ARDUINO_MESSAGES.SET_PROGRAMMER:
                         arduinoProject.setProgrammer(message.payload);
@@ -425,8 +430,19 @@ export class VueWebviewPanel {
         );
 
         this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
+        this._disposables.push(workspace.onDidChangeConfiguration(event => {
+            if (event.affectsConfiguration(monitorAfterUploadSetting)) { this.sendMonitorAfterUpload(); }
+        }));
         this._disposables.push(new WebviewConnectionHeartbeat(this._panel));
         this._panel.webview.html = this._getWebviewContent(this._panel.webview, extensionUri);
+    }
+
+    private sendMonitorAfterUpload(): void {
+        VueWebviewPanel.sendMessage({
+            command: ARDUINO_MESSAGES.SERIAL_MONITOR_AFTER_UPLOAD,
+            payload: arduinoCLI.getSerialMonitorAfterUpload(),
+            errorMessage: ''
+        });
     }
 
     private async handleAiIntegrationMessage(message: WebviewToExtensionMessage): Promise<void> {

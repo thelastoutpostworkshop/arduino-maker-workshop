@@ -249,6 +249,18 @@
           "default": true,
           "description": "Enable verbose output during Arduino CLI compile."
         },
+        "arduinoMakerWorkshop.serialMonitorAfterUpload": {
+          "type": "string",
+          "enum": ["always", "resume", "never"],
+          "enumItemLabels": ["Always", "Resume if previously running", "Never"],
+          "enumDescriptions": [
+            "Start monitoring the configured serial port.",
+            "Resume monitoring only if Arduino Maker Workshop stopped it for this upload.",
+            "Leave the upload port free for other tools."
+          ],
+          "default": "always",
+          "description": "Choose when to start Serial Monitor after a successful manual upload, including uploads with build profiles."
+        },
         "arduinoMakerWorkshop.preCompileScript": {
           "type": "string",
           "default": "",

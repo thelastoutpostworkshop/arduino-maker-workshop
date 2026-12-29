@@ -29,7 +29,7 @@ import * as profileSelection from '../profileSelection';
 import * as preCompileScript from '../../preCompileScript';
 import * as firmwarePathMapping from '../../firmwarePathMapping';
 import { parse as parseYaml } from 'yaml';
-import type { ArduinoCLIStatus } from '../../shared/messages';
+import type { ArduinoCLIStatus, SerialMonitorAfterUpload } from '../../shared/messages';
 
 interface TestedCli {
     arduinoCLIPath: string;
@@ -51,7 +51,6 @@ interface TestedCli {
     searchLibrary(): Promise<string>;
     searchCore(): Promise<string>;
     upload(): Promise<void>;
-    getUploadFieldsForUpload(profile: boolean): Promise<Record<string, string>>;
     captureSerialForAssistant(target: ProjectInspection, request: SerialCaptureRequest, signal: AbortSignal,
         progress: (value: OperationProgress) => void, assertCurrent: () => void): Promise<serialCapture.SerialCaptureResult>;
     firmwareTestsForAssistant(target: ProjectInspection, request: FirmwareTestRequest, signal: AbortSignal,
@@ -187,6 +186,7 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     };
     class CLIArguments {
         getBuildPath() { return path.join(sketch, 'selected-ui-build'); }
+        getUploadArguments() { return ['upload']; }
         getVerboseOption() { return verboseCompile ?? true; }
         getLibraryInstalledArguments() { return ['lib', 'list', '--json']; }
         getLibrarySearchArguments() { return ['lib', 'search', '--omit-releases-details', '--json']; }
@@ -196,11 +196,13 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
         getInstallCoreVersionArguments(platformRelease: string) { return ['core', 'install', '--run-post-install', '--run-pre-uninstall', '--', platformRelease]; }
     }
     const dependencies: Record<string, unknown> = {
+        os: { ...require('node:os') },
         vscode: {
             workspace, Uri: { file: (name: string) => name }, ProgressLocation: { Notification: 15 },
             window: {
                 createOutputChannel: () => outputChannel,
                 showErrorMessage: () => undefined,
+                showInformationMessage: () => undefined,
                 withProgress: async (_options: unknown, work: (progress: unknown, token: unknown) => Promise<unknown>) => work({ report() {} }, {
                     get isCancellationRequested() { return cancellationRequested; },
                     onCancellationRequested: (listener: () => void) => {
@@ -277,6 +279,23 @@ function host(t: TestContext, compiler = 'process.stdout.write("compiled\\n");')
     return {
         cli, sketch, configurationPath, configuration, workspace, dependencies, statuses, progress, displayed, channel, commands, calls, cacheDeletes, inventories, outdatedInventories, platformInventories,
         compileStatusBarItem, target, compile, compileLogs, captureView,
+        configureManualUpload(options: {
+            mode?: SerialMonitorAfterUpload; platform?: NodeJS.Platform; port?: string; monitorPort?: string;
+            profile?: { port: string; baudRate: number };
+        } = {}) {
+            const { mode, platform = process.platform, port = 'COM7', monitorPort = port, profile } = options;
+            Object.assign(dependencies.os as object, { platform: () => platform });
+            Object.assign(workspace, { getConfiguration: (section: string) => ({
+                get: (key: string, fallback: string) => section === 'arduinoMakerWorkshop' && key === 'serialMonitorAfterUpload' ? mode ?? fallback : fallback,
+            }) });
+            Object.assign(extension.arduinoProject as object, {
+                getPort: () => port, getMonitorPortSettings: () => ({ port: monitorPort, baudRate: 115200 }),
+            });
+            Object.assign(extension.arduinoYaml as object, {
+                status: () => profile ? 'active' : 'inactive', getProfilePort: () => profile?.port, getProfileMonitorPortSettings: () => profile,
+            });
+            processHandler = async () => libraryProcessResult(null);
+        },
         async manualCompile(active: ProjectInspection) {
             Object.assign(workspace, { getConfiguration: () => ({ get: () => '' }) });
             Object.assign(extension.arduinoProject as object, { isConfigurationRequired: () => false });
@@ -1986,7 +2005,7 @@ test('assistant successful monitor handoff survives later client cancellation', 
 
 test('manual upload holds the shared lock through Serial Monitor release and acquisition', async t => {
     const f = host(t);
-    await new Promise(resolve => setImmediate(resolve));
+    f.configureManualUpload();
     let releaseStop!: () => void;
     const stopped = new Promise<void>(resolve => { releaseStop = resolve; });
     let releaseStart!: () => void;
@@ -1994,8 +2013,7 @@ test('manual upload holds the shared lock through Serial Monitor release and acq
     let uploaded = false;
     f.onStopMonitor(async () => { await stopped; return true; });
     f.onStartMonitor(async () => { await started; return {}; });
-    f.cli.getUploadFieldsForUpload = async () => ({});
-    f.cli.runArduinoCommand = async () => { uploaded = true; return ''; };
+    f.onProcess(async () => { uploaded = true; return libraryProcessResult(null); });
     const pending = f.cli.upload();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(uploaded, false, 'upload waits until the existing monitor releases the port');
@@ -2008,6 +2026,105 @@ test('manual upload holds the shared lock through Serial Monitor release and acq
     releaseStart();
     await pending;
     assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('manual uploads release the macOS alias before reusing the port and start monitoring by default', async t => {
+    const f = host(t);
+    const port = '/dev/cu.usbmodem1101';
+    const alias = '/dev/tty.usbmodem1101';
+    f.configureManualUpload({ platform: 'darwin', port, monitorPort: alias });
+    const monitored = new Set<string>();
+    f.onStopMonitor(async name => monitored.delete(name));
+    f.onStartMonitor(async settings => { monitored.add((settings as { port: string }).port); return {}; });
+    f.onProcess(async () => libraryProcessResult(null, { exitCode: monitored.size ? 1 : 0 }));
+    await f.cli.upload();
+    await f.cli.upload();
+    assert.deepEqual(f.commands, [['upload'], ['upload']]);
+    assert.deepEqual(f.stoppedMonitorPorts, [port, alias, port, alias]);
+    assert.deepEqual(f.startedMonitorSettings, [{ port: alias, baudRate: 115200 }, { port: alias, baudRate: 115200 }]);
+    assert.equal(f.statuses.at(-1)?.state, 'success');
+});
+
+test('manual upload in never mode still stops the profile port before uploading', async t => {
+    const f = host(t);
+    f.configureManualUpload({ mode: 'never', profile: { port: 'COM9', baudRate: 9600 } });
+    const events: string[] = [];
+    f.onStopMonitor(async port => { events.push('stop ' + port); return true; });
+    f.onProcess(async () => { events.push('upload'); return libraryProcessResult(null); });
+    await f.cli.upload();
+    assert.deepEqual(events, ['stop COM9', 'upload']);
+    assert.equal(f.statuses.at(-1)?.state, 'success');
+    assert.deepEqual(f.startedMonitorSettings, []);
+});
+
+test('manual upload in resume mode reopens only the monitor it stopped, leaving unrelated ports alone', async t => {
+    const f = host(t);
+    const port = '/dev/tty.usbmodem1101';
+    const alias = '/dev/cu.usbmodem1101';
+    f.configureManualUpload({ mode: 'resume', platform: 'darwin', port, monitorPort: '/dev/tty.usbmodem1102' });
+    await f.cli.upload();
+    assert.equal(f.statuses.at(-1)?.state, 'success');
+    assert.deepEqual(f.startedMonitorSettings, []);
+    f.onStopMonitor(async name => name === alias);
+    await f.cli.upload();
+    assert.deepEqual(f.stoppedMonitorPorts, [port, alias, port, alias]);
+    assert.deepEqual(f.startedMonitorSettings, [{ port: alias, baudRate: 115200 }]);
+});
+
+test('manual upload resumes an active profile monitor with its configured baud rate', async t => {
+    const f = host(t);
+    const profile = { port: '/dev/cu.usbmodem1101', baudRate: 9600 };
+    f.configureManualUpload({ mode: 'resume', platform: 'darwin', profile });
+    f.onStopMonitor(async () => true);
+    await f.cli.upload();
+    assert.deepEqual(f.stoppedMonitorPorts, [profile.port]);
+    assert.deepEqual(f.startedMonitorSettings, [profile]);
+});
+
+test('manual upload avoids touching either port if the profile changes during preparation', async t => {
+    const f = host(t);
+    f.configureManualUpload();
+    f.onPrepare(() => { f.configureManualUpload({ profile: { port: 'COM9', baudRate: 9600 } }); });
+    await f.cli.upload();
+    assert.deepEqual(f.stoppedMonitorPorts, []);
+    assert.deepEqual(f.commands, []);
+    assert.equal(f.statuses.at(-1)?.state, 'failure');
+    assert.equal(f.cli.compileOrUploadRunning, false);
+});
+
+test('manual upload requires a successful monitor release but tolerates a failed restart', async t => {
+    const f = host(t);
+    f.configureManualUpload();
+    f.onStopMonitor(async () => { throw new Error('Busy'); });
+    await f.cli.upload();
+    assert.deepEqual(f.commands, []);
+    assert.match(f.displayed.join(''), /Could not stop Serial Monitor on COM7/);
+    assert.equal(f.statuses.at(-1)?.state, 'failure');
+
+    f.onStopMonitor(async () => true);
+    f.onStartMonitor(async () => { throw new Error('Disconnected'); });
+    await f.cli.upload();
+    assert.deepEqual(f.commands, [['upload']]);
+    assert.equal(f.statuses.at(-1)?.state, 'success');
+    assert.match(f.channel.join(''), /Error starting serial monitor on COM7/);
+});
+
+test('failed and canceled manual uploads leave Serial Monitor stopped', async t => {
+    for (const state of ['failure', 'canceled']) {
+        const f = host(t);
+        f.configureManualUpload({ mode: 'always' });
+        f.onStopMonitor(async () => true);
+        f.onProcess(async () => {
+            if (state === 'canceled') { f.cancelUi(); }
+            return libraryProcessResult(null, { exitCode: 1, canceled: state === 'canceled' });
+        });
+        await f.cli.upload();
+        assert.deepEqual(f.stoppedMonitorPorts, ['COM7']);
+        assert.deepEqual(f.commands, [['upload']]);
+        assert.equal(f.statuses.at(-1)?.state, state);
+        assert.deepEqual(f.startedMonitorSettings, []);
+        assert.equal(f.cli.compileOrUploadRunning, false);
+    }
 });
 
 test('capture cancellation while waiting for Serial Monitor never opens the port later', async t => {

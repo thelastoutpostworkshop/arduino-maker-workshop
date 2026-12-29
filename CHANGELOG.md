@@ -4,6 +4,8 @@ All notable changes to the Arduino Maker Workshop extension will be documented i
 
 ## Version 1.2.0
 
+- Added **Serial Monitor After Upload** for manual uploads and build profiles. Choose **Always** (default), **Resume if previously running**, or **Never** from VS Code Settings.
+- Fixed repeated uploads on macOS when Serial Monitor uses `/dev/tty.*` and the uploader uses the matching `/dev/cu.*` port ([issue #126](https://github.com/thelastoutpostworkshop/arduino-maker-workshop/issues/126)).
 - Arduino Home, the compile and upload controls, and enabled AI connections now update when you create, rename, or delete the main `.ino` file in the active folder. You can add a sketch to an empty folder without reloading VS Code.
 - Updated the bundled Arduino CLI to 1.6.1.
 - Arduino Home now identifies the built-in, system, or configured CLI and shows its executable path when you hover over the version.

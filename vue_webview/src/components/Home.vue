@@ -41,6 +41,16 @@ const monitorPortSettings = ref({ port: "", baudRate: 115200, lineEnding: "\r\n"
 const selectedBuildProfile = ref("");
 const portsAvailable = computed(() => getAvailablePorts(store));
 const isProfileActive = computed(() => store.sketchProject?.buildProfileStatus === PROFILES_STATUS.ACTIVE);
+const monitorAfterUploadLabels = {
+  always: 'Always',
+  resume: 'Resume if previously running',
+  never: 'Never',
+};
+
+function openSerialMonitorSettings() {
+  store.sendMessage({ command: ARDUINO_MESSAGES.OPEN_SERIAL_MONITOR_SETTINGS, errorMessage: '', payload: '' });
+}
+
 const canBurnBootloader = computed(() =>
   !!store.projectInfo?.board &&
   !!programmer.value?.id &&
@@ -571,20 +581,28 @@ onMounted(() => {
             </div>
           </div>
           <v-card class="mt-5 pa-4"
-            v-if="store.projectStatus?.status == ARDUINO_ERRORS.NO_ERRORS && store.projectInfo?.board" color="primary"
+            v-if="store.projectStatus?.status == ARDUINO_ERRORS.NO_ERRORS && (store.projectInfo?.board || isProfileActive)" color="primary"
             prepend-icon="mdi-serial-port" rounded="lg">
-            <SerialMonitorSettings v-model:monitorPortSettings="monitorPortSettings" profile_name=""
-              :serialPortsAvailable="serialPortsAvailable" @update="updatePortSettings" @refreshPorts="refreshPorts" />
-
             <template #title>
               <h2 class="text-h6 font-weight-bold">Serial Monitor Extension Settings</h2>
             </template>
-            <template #subtitle>
-              <div class="text-wrap">
-                Settings to use when opening the serial monitor extension after an upload
+            <div class="d-flex flex-wrap align-center ga-3 mb-3">
+              <div class="flex-grow-1">
+                <div class="text-body-2">After manual upload</div>
+                <strong v-if="store.serialMonitorAfterUpload" data-testid="monitor-after-upload">
+                  {{ monitorAfterUploadLabels[store.serialMonitorAfterUpload] }}
+                </strong>
               </div>
-            </template>
-
+              <v-btn variant="text" prepend-icon="mdi-cog-outline" @click="openSerialMonitorSettings">
+                Change in VS Code Settings
+              </v-btn>
+            </div>
+            <p v-if="isProfileActive" class="text-body-2 mb-3">
+              The active build profile uses its own connection settings from Profiles Manager.
+              <span v-if="store.projectInfo?.board">The fields below apply when profiles are off.</span>
+            </p>
+            <SerialMonitorSettings v-if="store.projectInfo?.board" v-model:monitorPortSettings="monitorPortSettings" profile_name=""
+              :serialPortsAvailable="serialPortsAvailable" @update="updatePortSettings" @refreshPorts="refreshPorts" />
           </v-card>
         </v-col>
       </v-row>

@@ -44,6 +44,18 @@ All the platforms supported by the [Arduino CLI](https://arduino.github.io/ardui
 * You can opt in to an Arduino CLI network connection timeout override for slow board/tool downloads
 * You can enable or disable verbose compilation (default is verbose)
 
+### Serial Monitor After Upload
+
+On **Arduino Home**, go to **Serial Monitor Extension Settings** and click **Change in VS Code Settings**. You can also search VS Code Settings for `arduinoMakerWorkshop.serialMonitorAfterUpload`. Choose **User** to set your default or **Workspace** to override it for the current workspace.
+
+| Setting | After a successful manual upload |
+| --- | --- |
+| **Always** (`always`, default) | Start Serial Monitor on the configured monitor port. |
+| **Resume if previously running** (`resume`) | Reopen the port only if Arduino Maker Workshop stopped monitoring it for this upload. |
+| **Never** (`never`) | Leave monitoring stopped. You can start Serial Monitor manually. |
+
+Before uploading, Arduino Maker Workshop stops Serial Monitor on the upload port in all three modes. When starting or resuming, it uses the serial settings saved in Arduino Home or the active build profile. It does not start or resume monitoring after failed, canceled, or AI-assisted uploads.
+
 ### Pre-compile Command
 
 Set `arduinoMakerWorkshop.preCompileScript` in VS Code settings to run a shell command before compilation. Leave it blank to disable it. The command runs from the active sketch workspace folder (the first workspace folder), and `${workspaceFolder}` and the legacy `${workspaceRoot}` both expand to that folder.

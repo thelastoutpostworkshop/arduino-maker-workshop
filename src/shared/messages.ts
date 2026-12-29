@@ -105,6 +105,8 @@ export interface Updater {
   enable_notification: boolean;
 }
 
+export type SerialMonitorAfterUpload = 'always' | 'resume' | 'never';
+
 export interface PortSettings {
   port: string;
   baudRate: number;
@@ -606,6 +608,8 @@ export const ARDUINO_MESSAGES = {
   SET_BOARD_OPTIONS: 'setArduinoBoardOptions',
   SET_PORT: 'setArduinoPort',
   SET_MONITOR_PORT_SETTINGS: 'setMonitorPortSettings',
+  SERIAL_MONITOR_AFTER_UPLOAD: 'serialMonitorAfterUpload',
+  OPEN_SERIAL_MONITOR_SETTINGS: 'openSerialMonitorSettings',
   SET_PROGRAMMER: 'setArduinoProgrammer',
   SET_USE_PROGRAMMER: 'setArduinoUseProgrammer',
   SET_OPTIMIZE_FOR_DEBUG: 'setOptimizeForDebug',

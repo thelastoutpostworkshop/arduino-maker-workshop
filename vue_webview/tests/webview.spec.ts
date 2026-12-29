@@ -95,6 +95,31 @@ test.describe('webview dev server', () => {
     ).toBeChecked();
   });
 
+  test('Home opens the Serial Monitor preference and reflects changes without editing port settings', async ({ page }) => {
+    await page.goto('/');
+    const mode = page.getByTestId('monitor-after-upload');
+    await expect(mode).toHaveText('Always');
+    const messages = await page.evaluateHandle(() => {
+      const sent: string[] = [];
+      window.addEventListener('message', event => {
+        if (event.source === window && event.data?.command) { sent.push(event.data.command); }
+      });
+      return sent;
+    });
+    await page.getByRole('button', { name: 'Change in VS Code Settings' }).click();
+    await expect.poll(() => messages.jsonValue()).toContain(ARDUINO_MESSAGES.OPEN_SERIAL_MONITOR_SETTINGS);
+
+    for (const [value, label] of [['resume', 'Resume if previously running'], ['never', 'Never']]) {
+      await page.evaluate(async ({ command, value }) => {
+        const storeUrl = '/src/stores/useVsCodeStore.ts';
+        const { useVsCodeStore } = await import(storeUrl);
+        useVsCodeStore().handleMessage({ command, payload: value, errorMessage: '' });
+      }, { command: ARDUINO_MESSAGES.SERIAL_MONITOR_AFTER_UPLOAD, value });
+      await expect(mode).toHaveText(label);
+    }
+    expect(await messages.jsonValue()).not.toContain(ARDUINO_MESSAGES.SET_MONITOR_PORT_SETTINGS);
+  });
+
   test('updates the CLI source, version and executable path while Home is open', async ({ page }) => {
     await page.goto('/');
     const version = page.getByTestId('cli-version');
