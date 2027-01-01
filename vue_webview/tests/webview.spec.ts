@@ -187,6 +187,11 @@ test.describe('webview dev server', () => {
     await expect(
       page.getByText('ESP32 Partition Builder', { exact: true })
     ).toBeVisible();
+    const makerTools = page.getByText('Maker Tools', { exact: true });
+    await expect(makerTools).toBeVisible();
+    const openMakerTools = page.getByRole('listitem').filter({ has: makerTools }).getByRole('link', { name: 'Open' });
+    await expect(openMakerTools).toHaveAttribute('href', 'https://thelastoutpostworkshop.github.io/makertools/');
+    await expect(openMakerTools).toHaveAttribute('target', '_blank');
 
     await page
       .getByLabel('Paste ESP32 crash log from Serial Monitor')

@@ -26,6 +26,12 @@ const externalTools: ExternalTool[] = [
     url: ESP32_PARTITION_BUILDER_BASE_URL,
     icon: 'mdi-animation',
   },
+  {
+    name: 'Maker Tools',
+    description: 'Browse tools for your electronics projects.',
+    url: 'https://thelastoutpostworkshop.github.io/makertools/',
+    icon: 'mdi-toolbox-outline',
+  },
 ];
 
 const partitionBuilderUrl = computed(() => store.partitionBuilderUrl);
