@@ -47,7 +47,7 @@ All the platforms supported by the [Arduino CLI](https://arduino.github.io/ardui
 
 ### Serial Monitor After Upload
 
-On **Arduino Home**, go to **Serial Monitor Extension Settings** and click **Change in VS Code Settings**. You can also search VS Code Settings for `arduinoMakerWorkshop.serialMonitorAfterUpload`. Choose **User** to set your default or **Workspace** to override it for the current workspace.
+In VS Code Settings, search for `arduinoMakerWorkshop.serialMonitorAfterUpload`. Choose **User** to set your default or **Workspace** to override it for the current workspace. This setting applies to manual uploads with or without build profiles.
 
 | Setting | After a successful manual upload |
 | --- | --- |
@@ -55,7 +55,9 @@ On **Arduino Home**, go to **Serial Monitor Extension Settings** and click **Cha
 | **Resume if previously running** (`resume`) | Reopen the port only if Arduino Maker Workshop stopped monitoring it for this upload. |
 | **Never** (`never`) | Leave monitoring stopped. You can start Serial Monitor manually. |
 
-Before uploading, Arduino Maker Workshop stops Serial Monitor on the upload port in all three modes. When starting or resuming, it uses the serial settings saved in Arduino Home or the active build profile. It does not start or resume monitoring after failed, canceled, or AI-assisted uploads.
+With build profiles off, select a board on **Arduino Home** and expand **Serial Monitor** to configure the port and baud rate. With profiles active, Home hides this section. Open **Profiles Manager** and edit **Port Settings** in the active profile.
+
+Before uploading, Arduino Maker Workshop stops Serial Monitor on the upload port in all three modes. It does not start or resume monitoring after failed, canceled, or AI-assisted uploads.
 
 ### Pre-compile Command
 

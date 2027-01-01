@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { ARDUINO_ERRORS, ARDUINO_MESSAGES } from '../../src/shared/messages';
+import { ARDUINO_ERRORS, ARDUINO_MESSAGES, PROFILES_STATUS } from '../../src/shared/messages';
 import configuration from '../public/mock/arduino_configuration.json';
 import projectStatus from '../public/mock/project_status.json';
 
@@ -40,6 +40,7 @@ test.describe('webview dev server', () => {
     const board = page.getByTestId('board-name').locator('input').first();
     await refresh(ARDUINO_ERRORS.NO_ERRORS, { ...project, board: '', port: '', programmer: '' });
     await expect(page.getByRole('button', { name: 'Select your board' })).toBeVisible();
+    await expect(page.getByTestId('serial-monitor-settings')).toBeHidden();
     await expect(page.getByText('No sketch folder found')).toBeHidden();
     await refresh(ARDUINO_ERRORS.NO_ERRORS);
     await expect(board).toHaveValue('Arduino Uno');
@@ -81,24 +82,22 @@ test.describe('webview dev server', () => {
       page.getByTestId('upload-port').locator('input').first()
     ).toHaveValue('COM5');
 
-    await expect(
-      page.getByTestId('monitor-serial-port').locator('input').first()
-    ).toHaveValue('COM5');
-
-    await expect(
-      page.getByTestId('monitor-baud-rate').locator('input').first()
-    ).toHaveValue('9600');
-
     await expect(page.getByLabel('Use programmer')).toBeChecked();
     await expect(
       page.getByLabel('Optimize compile output for debugging, rather than for release')
     ).toBeChecked();
   });
 
-  test('Home opens the Serial Monitor preference and reflects changes without editing port settings', async ({ page }) => {
+  test('Home expands and collapses Serial Monitor without changing the saved settings', async ({ page }) => {
     await page.goto('/');
-    const mode = page.getByTestId('monitor-after-upload');
-    await expect(mode).toHaveText('Always');
+    const toggle = page.getByTestId('serial-monitor-toggle');
+    const port = page.getByTestId('monitor-serial-port');
+    const baudRate = page.getByTestId('monitor-baud-rate');
+    await expect(toggle).toHaveText('Serial Monitor');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(port).toBeHidden();
+    await expect(baudRate).toBeHidden();
+
     const messages = await page.evaluateHandle(() => {
       const sent: string[] = [];
       window.addEventListener('message', event => {
@@ -106,18 +105,44 @@ test.describe('webview dev server', () => {
       });
       return sent;
     });
-    await page.getByRole('button', { name: 'Change in VS Code Settings' }).click();
-    await expect.poll(() => messages.jsonValue()).toContain(ARDUINO_MESSAGES.OPEN_SERIAL_MONITOR_SETTINGS);
+    await toggle.click();
+    await expect(port).toBeVisible();
+    await expect(port.locator('input').first()).toHaveValue('COM5');
+    await expect(baudRate.locator('input').first()).toHaveValue('9600');
+    await toggle.click();
+    await expect(port).toBeHidden();
+    await expect(baudRate).toBeHidden();
+    expect(await messages.jsonValue()).not.toContain(ARDUINO_MESSAGES.SET_MONITOR_PORT_SETTINGS);
+  });
 
-    for (const [value, label] of [['resume', 'Resume if previously running'], ['never', 'Never']]) {
-      await page.evaluate(async ({ command, value }) => {
+  test('Home hides Serial Monitor while build profiles are active', async ({ page }) => {
+    await page.goto('/');
+    const panel = page.getByTestId('serial-monitor-settings');
+    const toggle = page.getByTestId('serial-monitor-toggle');
+    await toggle.click();
+    await expect(page.getByTestId('monitor-serial-port')).toBeVisible();
+    const refresh = (buildProfileStatus: PROFILES_STATUS, board = configuration.board) =>
+      page.evaluate(async ({ commands, buildProfileStatus, board }) => {
         const storeUrl = '/src/stores/useVsCodeStore.ts';
         const { useVsCodeStore } = await import(storeUrl);
-        useVsCodeStore().handleMessage({ command, payload: value, errorMessage: '' });
-      }, { command: ARDUINO_MESSAGES.SERIAL_MONITOR_AFTER_UPLOAD, value });
-      await expect(mode).toHaveText(label);
-    }
-    expect(await messages.jsonValue()).not.toContain(ARDUINO_MESSAGES.SET_MONITOR_PORT_SETTINGS);
+        const store = useVsCodeStore();
+        store.handleMessage({
+          command: commands.GET_BUILD_PROFILES, payload: { ...store.sketchProject, buildProfileStatus }, errorMessage: '',
+        });
+        store.handleMessage({
+          command: commands.ARDUINO_PROJECT_INFO, payload: { ...store.projectInfo, board }, errorMessage: '',
+        });
+      }, { commands: ARDUINO_MESSAGES, buildProfileStatus, board });
+
+    await refresh(PROFILES_STATUS.ACTIVE);
+    await expect(page.getByTestId('board-name')).toBeVisible();
+    await expect(panel).toBeHidden();
+    await refresh(PROFILES_STATUS.INACTIVE);
+    await expect(panel).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await refresh(PROFILES_STATUS.ACTIVE, '');
+    await expect(page.getByRole('button', { name: 'Select your board' })).toBeVisible();
+    await expect(panel).toBeHidden();
   });
 
   test('updates the CLI source, version and executable path while Home is open', async ({ page }) => {

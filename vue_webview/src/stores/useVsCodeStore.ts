@@ -2,7 +2,7 @@ import { defineStore } from 'pinia';
 import { ARDUINO_MESSAGES, ArduinoProjectConfiguration, BacktraceDecodeResult, BoardConfiguration, WebviewToExtensionMessage, PlatformsList, CorePlatforms, Libsearch, Liblist, BoardConnected, ArduinoProjectStatus, Outdated, ArduinoConfig, LibraryInformation, THEME_COLOR, SketchProjectFile, PROFILES_STATUS, ESP32_PARTITION_BUILDER_BASE_URL } from '@shared/messages';
 import { vscode } from '@/utilities/vscode';
 import * as yaml from 'yaml';
-import { AI_CONNECTION_TEST_PROMPT, type AiIntegrationState, type AiSetupClient, type SerialMonitorAfterUpload } from '@shared/messages';
+import { AI_CONNECTION_TEST_PROMPT, type AiIntegrationState, type AiSetupClient } from '@shared/messages';
 
 async function loadMockData(
     mockFile: string,
@@ -45,7 +45,6 @@ export const useVsCodeStore = defineStore('vsCode', {
         profileBoardOptionsName: "" as string,
         boards: null as PlatformsList | null,
         boardConnected: null as BoardConnected | null,
-        serialMonitorAfterUpload: null as SerialMonitorAfterUpload | null,
         platform: null as CorePlatforms | null,
         libraries: null as Libsearch | null,
         librariesInstalled: null as Liblist | null,
@@ -100,9 +99,6 @@ export const useVsCodeStore = defineStore('vsCode', {
             if (import.meta.env.DEV) {
                 await sleep(1000);  // Simulate delay
                 switch (message.command) {
-                    case ARDUINO_MESSAGES.WEBVIEW_READY:
-                        this.handleMessage({ command: ARDUINO_MESSAGES.SERIAL_MONITOR_AFTER_UPLOAD, payload: 'always', errorMessage: '' });
-                        break;
                     case ARDUINO_MESSAGES.AI_GET_STATE:
                     case ARDUINO_MESSAGES.AI_OPEN_FIRMWARE_TEST_SETTINGS:
                     case ARDUINO_MESSAGES.AI_SET_ENABLED:
@@ -393,9 +389,6 @@ export const useVsCodeStore = defineStore('vsCode', {
         },
         handleMessage(message: WebviewToExtensionMessage) {
             switch (message.command) {
-                case ARDUINO_MESSAGES.SERIAL_MONITOR_AFTER_UPLOAD:
-                    this.serialMonitorAfterUpload = message.payload;
-                    break;
                 case ARDUINO_MESSAGES.AI_GET_STATE:
                     this.aiIntegration = message.payload;
                     if (this.aiIntegration?.status !== 'ready') { this.aiTestPromptCopied = false; }
